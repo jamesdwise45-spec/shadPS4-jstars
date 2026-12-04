@@ -70,6 +70,19 @@ struct SessionConfig {
     int disconnect_ms = 3000;  // a silent PC is voted out after this
     int handshake_timeout_ms = 15000;
     int send_interval_us = 50000; // keepalive/ack cadence while not advancing (every advance sends at once)
+    // Mid-frame resend: while a peer has not acknowledged all of this PC's inputs, send again (every packet carries all
+    // unacknowledged inputs) once this many microseconds passed since the last packet to it. A lost packet then costs
+    // about this long instead of a whole tick. 0 = off (only the per-advance send and the keepalive).
+    int resend_unacked_us = 0;
+    int resend_max_per_frame = 2; // at most this many mid-frame resends between two advances (bounds the traffic)
+    // A delay lowering skips this PC's inputs for the overlapped frames. On: buttons pressed in a skipped input are
+    // added to the next stamped frame, so a tap moves one frame later instead of being eaten (sticks: newest wins).
+    bool keep_dropped_presses = false;
+    // Input suggestions: SuggestLocalInput sends the newest pad state at once (before it is stamped into a frame); the
+    // other PC predicts with it. Predictions only, so no correctness risk. Off: suggestions are neither sent nor used.
+    bool suggestions = false;
+    // Use Transport::LastArrivalUs for the round-trip and time-sync samples (falls back to now when unknown).
+    bool arrival_time = false;
 };
 
 struct SessionStats {
@@ -85,8 +98,12 @@ struct SessionStats {
     int max_resim_depth = 0;
     uint64_t packets_sent = 0, packets_received = 0, bytes_sent = 0, bytes_received = 0;
     uint64_t bad_packets = 0;
+    uint64_t resends = 0;             // mid-frame resends of unacknowledged inputs (resend_unacked_us)
     uint64_t delay_changes = 0, late_delay_changes = 0;
     uint64_t dropped_local_inputs = 0; // overlap after a delay lowering
+    uint64_t carried_presses = 0;      // dropped inputs whose new button presses went into the next frame
+    uint64_t suggestions_sent = 0;     // provisional inputs sent at once (SuggestLocalInput)
+    uint64_t suggested_predictions = 0;// predicted remote inputs taken from a suggestion
     uint64_t leave_conflicts = 0;      // must stay 0
     uint64_t desync_queries = 0;
     uint64_t checkpoints_agreed = 0;  // remote checkpoint chain values that matched ours (each covers every frame before it)
@@ -111,6 +128,13 @@ public:
     Status AdvanceFrame(int64_t now_us, std::vector<Request>& out);
     // Network and housekeeping only (call between ticks and while waiting).
     void Poll(int64_t now_us);
+    // The newest pad state of a local player between ticks (not stamped yet): if it differs from the last stamped
+    // input and the last suggestion, it goes out to every peer at once (cfg.suggestions). The real input still arrives
+    // stamped as usual; this only improves the other PC's prediction.
+    void SuggestLocalInput(int player, const Input8& in, int64_t now_us);
+    // Send-only housekeeping between ticks (no receive, no state change besides the send time): resends this PC's
+    // unacknowledged inputs to every peer whose last packet is resend_unacked_us old. Cheap; call it every few ms.
+    void ResendDue(int64_t now_us);
     // Emit a pending correction (Load + re-runs) without advancing (end of match, or while waiting).
     void SynchronizeState(std::vector<Request>& out);
     // Host's answer to a Checksum request. regions: optional per-region hashes (<= kMaxRegions).
@@ -141,6 +165,8 @@ public:
     bool IsLocalPlayer(int p) const { return (local_mask_ >> p) & 1; }
     const SessionStats& Stats() const { return stats_; }
     double RttMs(int peer) const;
+    // Spread of the last 32 round trips to `peer` (90th minus 10th percentile, ms): the link's jitter.
+    double RttJitterMs(int peer) const;
     double FrameOffset(int peer) const { return sync_.Offset(peer); }
     uint64_t ChainAt(Frame f) const;
     // Finalized checkpoint checksums with frame >= from (oldest first), from the retained history.
@@ -179,6 +205,7 @@ private:
         bool hello = false, has_mine = false;
         bool interrupted = false, gone = false;
         int64_t last_recv = 0, last_send = INT64_MIN / 2;
+        int resends_this_frame = 0;
         bool have_echo = false;
         uint32_t echo_ts = 0;
         int64_t echo_recv = 0;
@@ -220,6 +247,8 @@ private:
     void DesyncStep();
     void ProcessLeaves();
     void SendAll(bool force);
+    bool HasUnacked(int peer) const;
+    bool ResendIsDue(int peer) const;
     void SendGame(int peer);
     void SendHello(int peer);
     void SendReject(int address, uint8_t sender, Proto::RejectReason why);
@@ -263,6 +292,13 @@ private:
     std::array<Frame, kMaxPlayers> resolve_from_{};
     std::array<Input8, kMaxPlayers> staged_{};
     std::array<Frame, kMaxPlayers> last_stamped_{};
+    std::array<uint16_t, kMaxPlayers> carry_buttons_{}; // keep_dropped_presses
+    // suggestions: ours (from = kNoFrame: none pending) and the other PCs' newest
+    std::array<Input8, kMaxPlayers> sug_out_{};
+    std::array<Frame, kMaxPlayers> sug_out_from_{};
+    std::array<Input8, kMaxPlayers> sug_in_{};
+    std::array<Frame, kMaxPlayers> sug_in_from_{};
+    int64_t arrival_ = 0; // arrival time of the packet being handled
     std::vector<FrameRec> recs_;
     std::vector<HistEntry> hist_;
     std::vector<Frame> slots_;

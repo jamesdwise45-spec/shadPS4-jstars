@@ -29,6 +29,12 @@ struct TimeSyncParams {
     double max_fast = 0.01;    // at most 1 % faster
     double deadband = 0.05;    // frames: below this, no slew
     double ema = 0.08;         // smoothing of the per-peer offset
+    // Two-speed slew: while |offset| >= far_offset frames the slew is far_gain per frame of offset, capped at
+    // +-far_max (a 2-frame lead closes in ~1.5 s instead of ~7 s); below it the gentle +-1 % above applies.
+    // far_max = 0 (default) = one speed only.
+    double far_offset = 1.0;
+    double far_gain = 0.025;
+    double far_max = 0.0;
 };
 
 class TimeSync {
@@ -73,6 +79,10 @@ public:
         const double off = MeanOffset();
         if (std::fabs(off) < p_.deadband)
             return 0.0;
+        if (p_.far_max > 0 && std::fabs(off) >= p_.far_offset) {
+            const double f = -p_.far_gain * off;
+            return f < -p_.far_max ? -p_.far_max : (f > p_.far_max ? p_.far_max : f);
+        }
         double s = -p_.gain * off;
         if (s < -p_.max_slow)
             s = -p_.max_slow;
@@ -89,6 +99,48 @@ private:
     TimeSyncParams p_{};
     bool enabled_ = true;
     std::array<PeerSync, kMaxPeers> peers_{};
+};
+
+// Fallback for a large lead the slew closes too slowly (right after lockstep -> prediction, after a long stall): the PC
+// that stays `ahead_frames` or more ahead for `after_frames` frames holds one boundary (one tick), at most once per
+// `interval_frames`, preferably while its own input has been unchanged for `idle_frames` (a held boundary then shows
+// as one repeated frame nobody is acting in). Fed once per advanced frame; the host loop does the holding.
+struct HoldParams {
+    double ahead_frames = 0;   // 0 = off
+    int after_frames = 60;
+    int interval_frames = 60;
+    int idle_frames = 10;
+    int force_frames = 120;    // ahead this long: hold even when the input is not idle
+};
+
+class HoldAdvisor {
+public:
+    void Configure(const HoldParams& p) { p_ = p; }
+    bool Enabled() const { return p_.ahead_frames > 0; }
+    // One advanced frame: this PC's offset (frames ahead) and whether the local input equals the previous frame's.
+    // Returns true when the next boundary should be held.
+    bool Step(double offset, bool input_same) {
+        if (!Enabled())
+            return false;
+        ++since_hold_;
+        idle_ = input_same ? idle_ + 1 : 0;
+        ahead_ = offset >= p_.ahead_frames ? ahead_ + 1 : 0;
+        if (ahead_ >= p_.after_frames && since_hold_ >= p_.interval_frames &&
+            (idle_ >= p_.idle_frames || ahead_ >= p_.force_frames)) {
+            since_hold_ = 0;
+            ahead_ = 0;
+            ++holds_;
+            return true;
+        }
+        return false;
+    }
+    uint64_t Holds() const { return holds_; }
+
+private:
+    HoldParams p_{};
+    int ahead_ = 0, idle_ = 0;
+    int since_hold_ = 1 << 20;
+    uint64_t holds_ = 0;
 };
 
 } // namespace JStars::Netcore

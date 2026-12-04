@@ -472,6 +472,23 @@ ParseError DecodeGame(Reader& r, Game& g) {
             g.bye = true;
             break;
         }
+        case Section::Suggest: {
+            if (g.num_suggests >= kMaxPlayers)
+                break; // extra ones are ignored
+            Suggest& sg = g.suggests[g.num_suggests];
+            sg.player = s.U8();
+            sg.from = s.VarS();
+            uint8_t raw[8];
+            for (uint8_t& b : raw)
+                b = s.U8();
+            if (!s.Ok())
+                return ParseError::Truncated;
+            if (sg.player >= kMaxPlayers || !ValidFrame(sg.from))
+                return ParseError::BadValue;
+            sg.in = Input8::FromBytes(raw);
+            ++g.num_suggests;
+            break;
+        }
         default:
             break; // unknown section from a newer minor revision: skipped
         }
@@ -580,6 +597,28 @@ ParseError Decode(std::span<const uint8_t> data, Packet& out) {
     }
     }
     return ParseError::BadType;
+}
+
+size_t AppendSuggests(const Game& m, uint8_t* buf, size_t n, size_t cap) {
+    if (n == 0 || n > cap)
+        return n;
+    size_t end = n;
+    for (int i = 0; i < m.num_suggests && i < kMaxPlayers; ++i) {
+        Writer w(buf + end, cap - end);
+        {
+            SectionScope s(w, Section::Suggest);
+            const Suggest& sg = m.suggests[size_t(i)];
+            w.U8(sg.player);
+            w.VarS(sg.from);
+            uint8_t raw[8];
+            sg.in.ToBytes(raw);
+            w.Bytes(raw, 8);
+        }
+        if (!w.Ok())
+            break;
+        end += w.Size();
+    }
+    return end;
 }
 
 } // namespace Proto

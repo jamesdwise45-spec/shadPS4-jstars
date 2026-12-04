@@ -20,6 +20,10 @@ public:
     // Pop one received datagram into buf (truncated datagrams must be dropped by the transport).
     // Returns its length, or -1 when nothing is pending. `from` is the sender's address.
     virtual int Receive(int& from, uint8_t* buf, size_t cap) = 0;
+    // When the datagram the last Receive returned arrived (same clock as the session's now_us), or -1 if unknown.
+    // A transport with a receive thread stamps each datagram on arrival; the session can then measure round trips and
+    // the time-sync offset without the time it sat in a queue while the game was busy.
+    virtual int64_t LastArrivalUs() const { return -1; }
 };
 
 } // namespace JStars::Netcore

@@ -72,6 +72,8 @@ Session::Session(const SessionConfig& cfg, Transport& transport, DelayPolicy* po
     for (int p = 0; p < kMaxPlayers; ++p) {
         inputs_[size_t(p)].Reset(cfg_.initial_delay - 1);
         last_stamped_[size_t(p)] = cfg_.initial_delay - 1;
+        sug_out_from_[size_t(p)] = kNoFrame;
+        sug_in_from_[size_t(p)] = kNoFrame;
         resolve_from_[size_t(p)] = 0;
         agreed_leave_[size_t(p)] = kFrameMax;
         votes_[size_t(p)].fill(kFrameMax);
@@ -154,6 +156,8 @@ Session::Status Session::AdvanceFrame(int64_t now_us, std::vector<Request>& out)
             EvaluateDelay();
         eval_resims_ = eval_resim_ = 0;
     }
+    for (auto& r : peers_)
+        r.resends_this_frame = 0; // a new frame's packet goes out now: the resend budget starts again
     SendAll(true);
     return Status::Advanced;
 }
@@ -261,6 +265,13 @@ double Session::RttMs(int peer) const {
     return peers_[size_t(peer)].rtt.srtt;
 }
 
+double Session::RttJitterMs(int peer) const {
+    if (peer < 0 || peer >= cfg_.num_peers || peer == cfg_.local_peer)
+        return 0;
+    const Rtt& r = peers_[size_t(peer)].rtt;
+    return r.Pct(90, 32) - r.Pct(10, 32);
+}
+
 uint64_t Session::ChainAt(Frame f) const {
     const HistEntry* h = Hist(f);
     return h ? h->chain : 0;
@@ -338,7 +349,13 @@ void Session::EmitFrame(std::vector<Request>& out, bool resim) {
         if (inputs_[size_t(p)].Get(f, in)) {
             rec.in[size_t(p)] = in;
         } else {
-            rec.in[size_t(p)] = inputs_[size_t(p)].Pred().Predict(f, cfg_.prediction);
+            const Frame sf = sug_in_from_[size_t(p)];
+            if (cfg_.suggestions && sf != kNoFrame && sf > inputs_[size_t(p)].Contiguous() && f >= sf) {
+                rec.in[size_t(p)] = sug_in_[size_t(p)]; // the other PC's pad already shows this
+                ++stats_.suggested_predictions;
+            } else {
+                rec.in[size_t(p)] = inputs_[size_t(p)].Pred().Predict(f, cfg_.prediction);
+            }
             rec.predicted = uint8_t(rec.predicted | (1u << p));
         }
     }
@@ -424,10 +441,26 @@ void Session::StampLocalInputs() {
         Frame& last = last_stamped_[size_t(p)];
         if (target <= last) {
             ++stats_.dropped_local_inputs;
+            if (cfg_.keep_dropped_presses) {
+                // Presses not held in the newest stamped frame would be lost: carry them.
+                Input8 prev{};
+                inputs_[size_t(p)].Get(last, prev);
+                const uint16_t fresh = uint16_t(staged_[size_t(p)].buttons & ~prev.buttons);
+                if (fresh != 0) {
+                    carry_buttons_[size_t(p)] = uint16_t(carry_buttons_[size_t(p)] | fresh);
+                    ++stats_.carried_presses;
+                }
+            }
             continue;
         }
-        for (Frame g = last + 1; g <= target; ++g)
-            inputs_[size_t(p)].Confirm(g, staged_[size_t(p)]);
+        for (Frame g = last + 1; g <= target; ++g) {
+            Input8 in = staged_[size_t(p)];
+            if (g == last + 1 && carry_buttons_[size_t(p)] != 0) {
+                in.buttons = uint16_t(in.buttons | carry_buttons_[size_t(p)]);
+                carry_buttons_[size_t(p)] = 0;
+            }
+            inputs_[size_t(p)].Confirm(g, in);
+        }
         last = target;
     }
 }
@@ -753,6 +786,12 @@ void Session::Receive() {
         const int n = tr_.Receive(from, rx_.data(), rx_.size());
         if (n < 0)
             break;
+        arrival_ = now_;
+        if (cfg_.arrival_time) {
+            const int64_t at = tr_.LastArrivalUs();
+            if (at >= 0 && at <= now_ && now_ - at < 1'000'000)
+                arrival_ = at;
+        }
         HandlePacket(from, rx_.data(), size_t(n));
         if (state_ == State::Ended)
             break;
@@ -856,14 +895,14 @@ void Session::HandleGame(int peer, const Proto::Game& g) {
         Push(e);
     }
     if (g.flags & Proto::kFlagEcho) {
-        const uint32_t d = Ts32(now_) - g.echo_ts - uint32_t(g.echo_hold) * 64u;
+        const uint32_t d = Ts32(arrival_) - g.echo_ts - uint32_t(g.echo_hold) * 64u;
         const int32_t rt = int32_t(d);
         if (rt >= 0 && rt < 10'000'000)
             r.rtt.Add(rt / 1000.0);
     }
     r.have_echo = true;
     r.echo_ts = g.ts;
-    r.echo_recv = now_;
+    r.echo_recv = arrival_; // the hold we report includes the time the packet waited here
     for (int p = 0; p < g.num_acks && p < cfg_.num_players; ++p)
         r.ack[size_t(p)] = std::max(r.ack[size_t(p)], g.acks[size_t(p)]);
     for (int b = 0; b < g.num_blocks; ++b) {
@@ -877,7 +916,9 @@ void Session::HandleGame(int peer, const Proto::Game& g) {
     if (r.rtt.n > 0) {
         const double one_way = r.rtt.srtt * 0.5 * 1000.0 / double(kTickUs);
         const double remote_pos = double(g.frame) + g.phase / 256.0;
-        const double local_adv = LocalPos(now_) - (remote_pos + one_way);
+        // Our position when the packet arrived (it may have waited in the receive queue meanwhile).
+        const double waited = double(now_ - arrival_) * (1.0 + sync_.ClockRateAdjust()) / double(kTickUs);
+        const double local_adv = LocalPos(now_) - waited - (remote_pos + one_way);
         const double remote_adv = (g.flags & Proto::kFlagAdv) ? g.adv / 64.0 : std::nan("");
         sync_.Sample(peer, local_adv, remote_adv);
     }
@@ -939,6 +980,17 @@ void Session::HandleGame(int peer, const Proto::Game& g) {
     }
     for (int i = 0; i < g.num_leaves; ++i)
         ApplyLeave(g.leaves[size_t(i)].player, g.leaves[size_t(i)].frame);
+    if (cfg_.suggestions) {
+        for (int i = 0; i < g.num_suggests; ++i) {
+            const Proto::Suggest& sg = g.suggests[size_t(i)];
+            if (sg.player >= cfg_.num_players || !((r.players_mask >> sg.player) & 1))
+                continue; // only the owner suggests its players' inputs
+            if (sg.from >= sug_in_from_[sg.player]) {
+                sug_in_from_[sg.player] = sg.from;
+                sug_in_[sg.player] = sg.in;
+            }
+        }
+    }
     if (g.bye)
         MarkGone(peer);
 }
@@ -1000,10 +1052,69 @@ void Session::SendAll(bool force) {
     for (int i = 0; i < cfg_.num_peers; ++i) {
         if (i == cfg_.local_peer || peers_[size_t(i)].gone)
             continue;
-        if (force || now_ - peers_[size_t(i)].last_send >= cfg_.send_interval_us)
+        if (force || now_ - peers_[size_t(i)].last_send >= cfg_.send_interval_us) {
             SendGame(i);
+        } else if (ResendIsDue(i)) {
+            ++stats_.resends;
+            ++peers_[size_t(i)].resends_this_frame;
+            SendGame(i);
+        }
     }
     SendSpectators(force);
+}
+
+// This PC's inputs the peer has not acknowledged yet (the next Game packet carries all of them).
+bool Session::HasUnacked(int peer) const {
+    const Remote& r = peers_[size_t(peer)];
+    for (int p = 0; p < cfg_.num_players; ++p)
+        if (IsLocalPlayer(p) && inputs_[size_t(p)].Contiguous() > r.ack[size_t(p)])
+            return true;
+    return false;
+}
+
+bool Session::ResendIsDue(int peer) const {
+    const Remote& r = peers_[size_t(peer)];
+    return cfg_.resend_unacked_us > 0 && r.resends_this_frame < cfg_.resend_max_per_frame &&
+           now_ - r.last_send >= cfg_.resend_unacked_us && HasUnacked(peer);
+}
+
+void Session::SuggestLocalInput(int player, const Input8& in, int64_t now_us) {
+    if (!cfg_.suggestions || state_ != State::Running || player < 0 || player >= cfg_.num_players ||
+        !IsLocalPlayer(player))
+        return;
+    const size_t p = size_t(player);
+    Input8 stamped{};
+    inputs_[p].Get(last_stamped_[p], stamped);
+    // The aux byte is not a pad state (and never decides a re-run): carry the stamped one, compare without it.
+    Input8 sug = in;
+    sug.aux = stamped.aux;
+    const bool pending = sug_out_from_[p] != kNoFrame && sug_out_from_[p] > last_stamped_[p];
+    if (pending ? sug == sug_out_[p] : sug == stamped)
+        return; // nothing new
+    sug_out_[p] = sug;
+    sug_out_from_[p] = last_stamped_[p] + 1;
+    if (now_us > now_)
+        now_ = now_us;
+    ++stats_.suggestions_sent;
+    for (int i = 0; i < cfg_.num_peers; ++i)
+        if (i != cfg_.local_peer && !peers_[size_t(i)].gone)
+            SendGame(i);
+}
+
+void Session::ResendDue(int64_t now_us) {
+    if (state_ != State::Running || cfg_.resend_unacked_us <= 0)
+        return;
+    if (now_us > now_)
+        now_ = now_us;
+    for (int i = 0; i < cfg_.num_peers; ++i) {
+        if (i == cfg_.local_peer || peers_[size_t(i)].gone)
+            continue;
+        if (ResendIsDue(i)) {
+            ++stats_.resends;
+            ++peers_[size_t(i)].resends_this_frame;
+            SendGame(i);
+        }
+    }
 }
 
 void Session::SendGame(int peer) {
@@ -1105,7 +1216,23 @@ void Session::SendGame(int peer) {
     h.type = Proto::Type::Game;
     h.session_tag = tag_;
     h.sender = uint8_t(cfg_.local_peer);
-    SendRaw(r.address, Proto::EncodeGame(h, g, buf_.data(), buf_.size()));
+    if (cfg_.suggestions) {
+        for (int p = 0; p < cfg_.num_players; ++p) {
+            Frame& from = sug_out_from_[size_t(p)];
+            if (from == kNoFrame || !IsLocalPlayer(p))
+                continue;
+            if (last_stamped_[size_t(p)] >= from) {
+                from = kNoFrame; // stamped since: the real input travels in the block
+                continue;
+            }
+            g.suggests[g.num_suggests++] = {uint8_t(p), from, sug_out_[size_t(p)]};
+        }
+    }
+    const size_t reserve = size_t(g.num_suggests) * Proto::kSuggestBytes;
+    size_t n = Proto::EncodeGame(h, g, buf_.data(), buf_.size() - reserve);
+    if (g.num_suggests)
+        n = Proto::AppendSuggests(g, buf_.data(), n, buf_.size());
+    SendRaw(r.address, n);
     r.last_send = now_;
 }
 

@@ -38,6 +38,7 @@ enum class Section : uint8_t {
     Vote = 7,
     Leave = 8,
     Bye = 9,
+    Suggest = 10, // provisional local input (Session::SuggestLocalInput); appended by AppendSuggests
 };
 
 enum class RejectReason : uint8_t { Version = 1, Manifest = 2, Config = 3, Determinism = 4, Full = 5 };
@@ -76,6 +77,15 @@ struct InputBlock {
     Frame start = 0;
     std::array<Input8, kMaxBlockFrames> inputs;
 };
+
+// A PC's newest pad state for a player it owns, not yet stamped into a frame: it will apply from `from` on. The receiver
+// may predict with it; it is never confirmed from it.
+struct Suggest {
+    uint8_t player = 0;
+    Frame from = 0;
+    Input8 in{};
+};
+inline constexpr size_t kSuggestBytes = 3 + 1 + 5 + 8; // tag, length, player, from (varint), input
 
 struct CheckPoint {
     Frame frame = kNoFrame;
@@ -138,11 +148,14 @@ struct Game {
     uint8_t num_leaves = 0;
     std::array<LeaveAgreed, kMaxPlayers> leaves{};
     bool bye = false;
+    uint8_t num_suggests = 0; // decoded only; the sender appends them with AppendSuggests
+    std::array<Suggest, kMaxPlayers> suggests{};
     Frame bye_frame = 0;
 
     void Clear() {
         flags = 0;
         num_acks = num_blocks = num_checks = num_queries = num_answers = num_votes = num_leaves = 0;
+        num_suggests = 0;
         has_delay = has_stats = bye = false;
     }
 };
@@ -189,6 +202,10 @@ size_t EncodeReject(const Header& h, const Reject& m, uint8_t* buf, size_t cap);
 size_t EncodeGame(const Header& h, const Game& m, uint8_t* buf, size_t cap);
 size_t EncodeSpecFeed(const Header& h, const SpecFeed& m, uint8_t* buf, size_t cap);
 size_t EncodeSpecAck(const Header& h, const SpecAck& m, uint8_t* buf, size_t cap);
+
+// Appends m.suggests as Suggest sections to an encoded Game packet of n bytes in buf; returns the new size (n if they
+// do not fit: suggestions are optional). Encode the packet with cap - num_suggests * kSuggestBytes to leave room.
+size_t AppendSuggests(const Game& m, uint8_t* buf, size_t n, size_t cap);
 
 // Decode one datagram. On BadVersion the header is filled (so a Reject can name the versions).
 ParseError Decode(std::span<const uint8_t> data, Packet& out);
