@@ -57,6 +57,7 @@ static void OtherCpuRecip(const float in[4], float rc[4], float rs[4]) {
 int main(int argc, char** argv) {
     Check::Init(argc, argv);
     const HandshakeInfo h = Base(Role::Host), j = Base(Role::Join);
+    uint8_t buf0[512];
 
     CHECK(Compare(h, j).Ok() && Compare(j, h).Ok(), "equal infos accepted");
     CHECK(Compare(h, j).message.empty(), "no message when accepted");
@@ -103,6 +104,28 @@ int main(int argc, char** argv) {
         HandshakeInfo bj = h;
         bj.role = Role::Join;
         CHECK(Compare(bj, j).reason == Refusal::BothJoin, "both join");
+    }
+    // eboot hash unknown (could not be computed) on one or both PCs: the check is skipped, not refused (N3a)
+    {
+        HandshakeInfo unk = j;
+        unk.eboot_sha256 = kEbootUnknown;
+        CHECK(!EbootKnown(unk.eboot_sha256) && EbootKnown(h.eboot_sha256), "unknown marker");
+        CHECK(Compare(h, unk).Ok() && Compare(unk, h).Ok(), "one PC unknown: accepted both ways");
+        HandshakeInfo hu = h;
+        hu.eboot_sha256 = kEbootUnknown;
+        CHECK(Compare(hu, unk).Ok(), "both unknown: accepted");
+        // unknown does not hide the other checks
+        unk.config_digest = 8;
+        CHECK(Compare(h, unk).reason == Refusal::Config, "unknown eboot, other setting still compared");
+        // unknown survives the wire as unknown
+        const size_t n = EncodeHello(hu, false, buf0, sizeof buf0);
+        HandshakeInfo back;
+        bool hy = true;
+        CHECK(n > 0 && DecodeHello({buf0, n}, back, hy) && !EbootKnown(back.eboot_sha256), "unknown round trip");
+        // two real hashes that differ are still refused
+        HandshakeInfo d = j;
+        d.eboot_sha256[0] ^= 1;
+        CHECK(Compare(h, d).reason == Refusal::Eboot, "known and different: refused");
     }
     for (int r = 0; r <= int(Refusal::Timeout); ++r) {
         const std::string t = RefusalText(Refusal(r), h, j);

@@ -24,6 +24,7 @@
 #include "jstars/net/audio_gate.h"
 #include "jstars/net/det_time.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/netplay_profile.h"
 #include "jstars/pad_script.h"
 #include "jstars/resim/park.h"
 #include "jstars/resim/resim_driver.h"
@@ -182,14 +183,13 @@ bool LoadList(State& s) {
                            "the match stays in lockstep (no prediction)");
         return false;
     }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        LOG_ERROR(Lib_Pad, "jstars resim: cannot read {}; the match stays in lockstep", path);
+    // A file path, or builtin:v102 (the list in the exe; the default under netplay, net/netplay_profile.h).
+    std::string label, err;
+    if (!Net::Profile::LoadFightStateList(path, s.list_text, label, err)) {
+        LOG_ERROR(Lib_Pad, "jstars resim: fight-state list: {}; the match stays in lockstep", err);
         return false;
     }
-    std::stringstream buf;
-    buf << in.rdbuf();
-    s.list_text = buf.str();
+    LOG_INFO(Lib_Pad, "jstars resim: fight-state list {}", label);
     return true;
 }
 

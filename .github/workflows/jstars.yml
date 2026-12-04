@@ -1,0 +1,149 @@
+# J-Stars Victory VS+ PC: Windows build check of the fork plus the host test suites (no game, no GPU).
+# This workflow only builds and tests. It uploads nothing, makes no release, and uses no secrets.
+name: jstars
+
+on:
+  push:
+    branches-ignore: [main]
+    paths-ignore:
+      - "documents/**"
+      - "**/*.md"
+  pull_request:
+    branches: [jstars]
+    paths-ignore:
+      - "documents/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jstars-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TOOLS_REPO: jamesdwise45-spec/jstars-vsplus-pc
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout tools repo
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.TOOLS_REPO }}
+          ref: main
+          path: tools-repo
+          persist-credentials: false
+
+      - name: Runner CPU
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          Write-Host "CPU: $($cpu.Name.Trim()) ($($cpu.Manufacturer), $($cpu.NumberOfLogicalProcessors) threads)"
+          "RUNNER_CPU=$($cpu.Name.Trim())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup Visual Studio shell
+        uses: egor-tensin/vs-shell@v2
+        with:
+          arch: x64
+
+      - name: Use Visual Studio's own clang-cl
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $bin = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
+          if (-not (Test-Path (Join-Path $bin 'clang-cl.exe'))) { Write-Error "Visual Studio's C++ Clang tools are not installed ($bin)"; exit 1 }
+          & (Join-Path $bin 'clang-cl.exe') --version
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CLANG_CL=$((Join-Path $bin 'clang-cl.exe') -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VCVARS=$(Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # ccache checks every hit by content hash, so one stable key is safe; the action appends a
+      # timestamp and restores the newest cache with this prefix.
+      - name: Cache compiler output
+        uses: hendrikmuhs/ccache-action@v1.2.21
+        with:
+          key: jstars-windows-clangcl
+          max-size: 2G
+
+      # Same route as the local build (Build\dev): VS clang-cl + Ninja, RelWithDebInfo, Discord RPC off.
+      # Debug info is embedded in the objects (/Z7) so ccache can cache them.
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -B Build/dev -G Ninja `
+            -DCMAKE_C_COMPILER="$env:CLANG_CL" -DCMAKE_CXX_COMPILER="$env:CLANG_CL" `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
+            -DENABLE_DISCORD_RPC=OFF
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build Build/dev --parallel $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ccache --show-stats
+
+      # Host tests: the jstars pure-code suites from the tools repo, run against this checkout. Each suite
+      # compiles the fork's src\jstars\**\tests with clang-cl and fails on a compile error, a nonzero exit or
+      # zero checks. Every suite runs even if an earlier one failed.
+      - name: Host tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $t = Join-Path $env:RUNNER_TEMP 'jstars-tests'; New-Item -ItemType Directory -Force $t | Out-Null
+          $fork = $env:GITHUB_WORKSPACE
+          $tools = Join-Path $fork 'tools-repo\tools'
+          $std = @('-Fork', $fork, '-VcVars', $env:VCVARS, '-Temp', $t)
+          $suites = @(
+            @{ s = 'netplay\Test-Netcore.ps1';        a = $std },
+            @{ s = 'netplay\Test-Net.ps1';            a = $std },
+            @{ s = 'netplay\Test-Netplay.ps1';        a = $std },
+            @{ s = 'netplay\Test-Snapshot.ps1';       a = $std },
+            @{ s = 'netplay\Test-Resim.ps1';          a = $std },
+            @{ s = 'netplay\Test-PresentGate.ps1';    a = $std },
+            @{ s = 'launcher\Test-Launcher.ps1';      a = $std + @('-BuildDir', (Join-Path $fork 'Build\dev')) },
+            @{ s = 'online\Test-Online.ps1';          a = $std },
+            @{ s = 'profile\Test-Profile.ps1';        a = $std },
+            @{ s = 'ghost\Test-Ghost.ps1';            a = $std },
+            @{ s = 'bundle\Test-Bundle.ps1';          a = @('-Temp', $t) },
+            @{ s = 'jstest\Test-Compare-Hashes.ps1';  a = @() },
+            @{ s = 'jstest\Test-Analyze-Latency.ps1'; a = @() }
+          )
+          $failed = @(); $ran = 0; $measured = @()
+          foreach ($x in $suites) {
+            $p = Join-Path $tools $x.s
+            if (-not (Test-Path $p)) { Write-Host "skip (not in tools repo): $($x.s)"; continue }
+            Write-Host "::group::$($x.s)"
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $a = $x.a
+            $lines = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $p @a 2>&1 | ForEach-Object { "$_" })
+            $code = $LASTEXITCODE
+            $lines | Out-Host
+            Write-Host "::endgroup::"
+            $ran++
+            $measured += @($lines | Where-Object { $_ -match '^  \S+\s+\S' -and $_ -match 'digest|mxcsr|cpu|_fp_' } | ForEach-Object { "$($x.s): $($_.Trim())" })
+            $secs = [int]$clock.Elapsed.TotalSeconds
+            if ($code -ne 0) { $failed += $x.s; Write-Host "FAIL: $($x.s) (exit $code, $secs s)" }
+            else { Write-Host "ok: $($x.s) ($secs s)" }
+          }
+          # CPU-maths / determinism digests, outside the collapsed groups so they show in the plain log.
+          # Two PCs refuse to pair when these differ, so a runner CPU vs the dev PC's CPU is worth seeing.
+          Write-Host ""
+          Write-Host "==== CPU maths / determinism digests on $env:RUNNER_CPU ===="
+          if ($measured.Count) { $measured | ForEach-Object { Write-Host "  $_" } } else { Write-Host "  (no digest lines found)" }
+          @("### Digests on $env:RUNNER_CPU", '```') + $measured + @('```') | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          if ($ran -eq 0) { Write-Host "FAILED: no suites ran"; exit 1 }
+          if ($failed.Count) { Write-Host "FAILED: $($failed -join ', ')"; exit 1 }
+          Write-Host "All $ran host test suites passed."

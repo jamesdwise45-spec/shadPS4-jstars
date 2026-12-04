@@ -1,0 +1,273 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// netplay_profile_test.cpp -- the shipped netplay settings: which defaults apply (tester profile, netplay without a
+// profile, offline), explicit variables winning, the built-in fight-state list (no game bytes, same regions as the
+// research list), the config text and its refusal wording, the handshake's config text field, the build label.
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <string>
+
+#include "jstars/net/fightstate_v102.h"
+#include "jstars/net/handshake.h"
+#include "jstars/net/netplay_profile.h"
+#include "jstars/netcore/tests/check.h"
+
+using namespace JStars::Net;
+
+namespace {
+
+struct FakeEnv {
+    std::map<std::string, std::string> v;
+    Profile::GetEnvFn Fn() const {
+        return [this](const char* n) -> const char* {
+            const auto it = v.find(n);
+            return it == v.end() ? nullptr : it->second.c_str();
+        };
+    }
+};
+
+std::string Find(const Profile::EnvList& l, const std::string& k) {
+    for (const auto& [a, b] : l)
+        if (a == k)
+            return b;
+    return "<unset>";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Check::Init(argc, argv);
+    const std::string work = argc > 1 && argv[argc - 1][0] != '-' ? argv[argc - 1] : ".";
+
+    // ---- defaults
+    {
+        FakeEnv e;
+        CHECK(Profile::Defaults(e.Fn()).empty(), "offline: nothing set");
+        e.v["JSTARS_NETPLAY"] = "0";
+        CHECK(Profile::Defaults(e.Fn()).empty(), "JSTARS_NETPLAY=0: nothing set");
+        e.v["JSTARS_NETPLAY"] = "bogus";
+        CHECK(Profile::Defaults(e.Fn()).empty(), "bad role: nothing set");
+        e.v["JSTARS_NETPLAY_PROFILE"] = "tester";
+        CHECK(Profile::Defaults(e.Fn()).empty(), "profile without netplay: nothing set");
+
+        FakeEnv n;
+        n.v["JSTARS_NETPLAY"] = "host";
+        const auto d = Profile::Defaults(n.Fn());
+        CHECK(d.size() == 1 && Find(d, "JSTARS_FIGHTSTATE") == Profile::kBuiltinFightState,
+              "netplay without profile: only the built-in list (%zu)", d.size());
+        n.v["JSTARS_FIGHTSTATE"] = "D:\\x.json";
+        CHECK(Profile::Defaults(n.Fn()).empty(), "explicit list wins");
+
+        FakeEnv t;
+        t.v["JSTARS_NETPLAY"] = "join:ABCD";
+        t.v["JSTARS_NETPLAY_PROFILE"] = "tester";
+        const auto td = Profile::Defaults(t.Fn());
+        CHECK(Find(td, "JSTARS_NETPLAY_WINDOW") == "8", "tester window");
+        CHECK(Find(td, "JSTARS_NETPLAY_DET_TIME") == "1", "tester det time");
+        CHECK(Find(td, "JSTARS_NETPLAY_LOAD_SYNC") == "1", "tester load sync");
+        CHECK(Find(td, "JSTARS_NETPLAY_EPOCH") == std::to_string(Profile::kTesterEpochS), "tester epoch");
+        CHECK(Find(td, "JSTARS_NETPLAY_RESIM_SETTLE") == "1" && Find(td, "JSTARS_NETPLAY_RESIM_GPU") == "1",
+              "tester resim settle + GPU journal");
+        CHECK(Find(td, "JSTARS_FIGHTSTATE") == Profile::kBuiltinFightState, "tester list");
+        CHECK(Find(td, "JSTARS_NETPLAY_END_EXIT_S") == "8", "tester close after end");
+        CHECK(Find(td, "JSTARS_NETPLAY_PROFILE") == "<unset>", "profile var itself not re-set");
+        t.v["JSTARS_NETPLAY_WINDOW"] = "4";
+        t.v["JSTARS_NETPLAY_DET_TIME"] = "0";
+        const auto td2 = Profile::Defaults(t.Fn());
+        CHECK(Find(td2, "JSTARS_NETPLAY_WINDOW") == "<unset>" && Find(td2, "JSTARS_NETPLAY_DET_TIME") == "<unset>",
+              "explicit variables win over the profile");
+        CHECK(td2.size() == td.size() - 2, "the others still defaulted");
+
+        const auto env = Profile::TesterEnv();
+        CHECK(!env.empty() && env[0].first == "JSTARS_NETPLAY_PROFILE" && env[0].second == "tester",
+              "launcher env starts with the profile");
+        for (const auto& [k, v] : env)
+            CHECK(!v.empty() && k.rfind("JSTARS_", 0) == 0, "launcher env %s", k.c_str());
+        CHECK(Profile::NetplayRole("host") && Profile::NetplayRole("host:31500") && Profile::NetplayRole("join:x") &&
+                  !Profile::NetplayRole("join:") && !Profile::NetplayRole("") && !Profile::NetplayRole(nullptr),
+              "roles");
+    }
+
+    // ---- fight-state list
+    {
+        std::string text, label, err;
+        CHECK(Profile::LoadFightStateList("builtin:v102", text, label, err), "builtin loads: %s", err.c_str());
+        CHECK(label.rfind("builtin-v102-", 0) == 0 && label.size() == 21, "builtin label %s", label.c_str());
+        std::string t2, l2;
+        CHECK(Profile::LoadFightStateList("builtin", t2, l2, err) && l2 == label && t2 == text, "builtin alias");
+        CHECK(!Profile::LoadFightStateList("builtin:v999", t2, l2, err) && err.find("v102") != std::string::npos,
+              "unknown builtin refused: %s", err.c_str());
+        CHECK(!Profile::LoadFightStateList("", t2, l2, err), "empty refused");
+        CHECK(!Profile::LoadFightStateList(work + "/no_such_list.json", t2, l2, err), "missing file refused");
+        // only derived facts: names, kinds, offsets, sizes. No long hex runs (hashes) and only printable ASCII.
+        int run = 0, longest = 0;
+        bool ascii = true;
+        for (char c : text) {
+            ascii = ascii && ((c >= 0x20 && c < 0x7F) || c == '\n');
+            const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            run = hex ? run + 1 : 0;
+            longest = longest > run ? longest : run;
+        }
+        CHECK(ascii, "builtin list is plain text");
+        CHECK(longest < 16, "no hash-like hex run in the builtin list (longest %d)", longest);
+        CHECK(text.find("\"regions\"") != std::string::npos && text.find("all_cpu_writable") != std::string::npos &&
+                  text.find("main_stack") != std::string::npos,
+              "builtin regions present");
+        // the same regions as the research list (when that file is on this PC)
+        std::ifstream in("D:\\jstars-ps4\\research\\synctest_regions_v102.json", std::ios::binary);
+        if (in) {
+            std::string research((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::string r2;
+            for (char c : research)
+                if (c != '\r')
+                    r2 += c;
+            const auto regions = [](const std::string& s) {
+                const size_t a = s.find("\"regions\"");
+                const size_t b = s.find(']', a);
+                return a == std::string::npos || b == std::string::npos ? std::string() : s.substr(a, b - a);
+            };
+            CHECK(!regions(r2).empty() && regions(r2) == regions(text), "builtin regions == research list regions");
+        }
+        // a file: label from the text, CR ignored
+        const std::string p1 = work + "/list_lf.json", p2 = work + "/list_crlf.json";
+        std::ofstream(p1, std::ios::binary) << "{\n \"regions\": []\n}\n";
+        std::ofstream(p2, std::ios::binary) << "{\r\n \"regions\": []\r\n}\r\n";
+        std::string a, la, b, lb;
+        CHECK(Profile::LoadFightStateList(p1, a, la, err) && Profile::LoadFightStateList(p2, b, lb, err) && la == lb &&
+                  la.rfind("file-", 0) == 0 && la != label,
+              "file labels %s %s", la.c_str(), lb.c_str());
+        // N3c: the text itself comes back CR-free, so the manifest's region list hash (Fnv64 of the text, game_link)
+        // matches between a CRLF copy and an LF copy too, not only the handshake label
+        CHECK(a == b && a.find('\r') == std::string::npos && Profile::Fnv64(a) == Profile::Fnv64(b),
+              "CRLF and LF list files give the same text and digest");
+        // mixed endings normalise the same way
+        const std::string p3 = work + "/list_mixed.json";
+        std::ofstream(p3, std::ios::binary) << "{\r\n \"regions\": []\n}\r\n";
+        std::string c, lc;
+        CHECK(Profile::LoadFightStateList(p3, c, lc, err) && c == a && lc == la, "mixed endings");
+        // builtin:v102 is unaffected: its text is exactly the list compiled into the exe
+        std::string bt, bl;
+        CHECK(Profile::LoadFightStateList("builtin:v102", bt, bl, err) &&
+                  bt == std::string(FightState::kBuiltinV102) && bl == label,
+              "builtin text unchanged");
+    }
+
+    // ---- config text and the refusal
+    {
+        FakeEnv e;
+        e.v["JSTARS_NETPLAY"] = "host";
+        e.v["JSTARS_NETPLAY_PROFILE"] = "tester";
+        for (const auto& [k, v] : Profile::Defaults(e.Fn()))
+            e.v[k] = v;
+        const std::string base = Profile::ConfigText(e.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
+        std::printf("  config text (%zu bytes): %s\n", base.size(), base.c_str());
+        CHECK(base.size() <= kMaxConfigText, "fits the Hello field (%zu)", base.size());
+        for (const char* k : {"mode=base", "build=tb1-1a2b3c4", "window=8", "det_time=1", "load_sync=1",
+                              "fightstate=builtin-v102-00000000", "epoch=1764800000"})
+            CHECK(base.find(k) != std::string::npos, "has %s", k);
+        CHECK(base.find("profile") == std::string::npos, "the profile name itself is not compared");
+        const std::string enh = Profile::ConfigText(e.Fn(), "enhanced", "tb1-1a2b3c4", "builtin-v102-00000000");
+        CHECK(Profile::Fnv64(base) != Profile::Fnv64(enh), "mode changes the digest");
+        const std::string why = ConfigDifferenceText(base, enh);
+        CHECK(why.find("game mode differs (theirs enhanced, yours base)") != std::string::npos, "mode text: %s",
+              why.c_str());
+        FakeEnv w = e;
+        w.v["JSTARS_NETPLAY_WINDOW"] = "4";
+        const std::string w4 = Profile::ConfigText(w.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
+        CHECK(ConfigDifferenceText(base, w4).find("prediction window setting differs (theirs 4, yours 8)") !=
+                  std::string::npos,
+              "window text: %s", ConfigDifferenceText(base, w4).c_str());
+        FakeEnv d = e;
+        d.v["JSTARS_NETPLAY_LOAD_SYNC"] = "2";
+        CHECK(ConfigDifferenceText(base, Profile::ConfigText(d.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000"))
+                      .find("load sync") != std::string::npos,
+              "load sync named");
+        CHECK(ConfigDifferenceText(base, Profile::ConfigText(e.Fn(), "base", "tb1-1a2b3c4", "file-12345678"))
+                      .find("fight-state list differs") != std::string::npos,
+              "list named");
+        CHECK(ConfigDifferenceText(base, Profile::ConfigText(e.Fn(), "base", "tb1-9999999", "builtin-v102-00000000"))
+                      .find("build differs") != std::string::npos,
+              "build named");
+        CHECK(ConfigDifferenceText(base, base).empty() && ConfigDifferenceText("", base).empty(), "nothing to name");
+        // unset DET_TIME reads as 0, unset LOAD_SYNC as 1 (their real defaults)
+        FakeEnv bare;
+        bare.v["JSTARS_NETPLAY"] = "host";
+        const std::string bt = Profile::ConfigText(bare.Fn(), "base", "dev-x", "none");
+        CHECK(bt.find("det_time=0") != std::string::npos && bt.find("load_sync=1") != std::string::npos &&
+                  bt.find("window=0") != std::string::npos && bt.find("state_sync=1") != std::string::npos,
+              "effective defaults: %s", bt.c_str());
+
+        // through the handshake
+        HandshakeInfo a;
+        a.role = Role::Host;
+        a.core_protocol = 3;
+        a.build_id = 1;
+        a.game_version = 102;
+        a.session_nonce = 77;
+        a.config_text = base;
+        a.config_digest = Profile::Fnv64(base);
+        HandshakeInfo b = a;
+        b.role = Role::Join;
+        b.config_text = enh;
+        b.config_digest = Profile::Fnv64(enh);
+        const Verdict v = Compare(a, b);
+        CHECK(v.reason == Refusal::Config && v.message.find("Match settings differ") != std::string::npos &&
+                  v.message.find("Base or Enhanced") != std::string::npos,
+              "refusal names the mode: %s", v.message.c_str());
+        CHECK(Compare(b, a).reason == Refusal::Config, "symmetric");
+        uint8_t buf[600];
+        const size_t n = EncodeHello(a, true, buf, sizeof buf);
+        HandshakeInfo back;
+        bool hy = false;
+        CHECK(n > 0 && n <= 512 && DecodeHello({buf, n}, back, hy) && back.config_text == a.config_text,
+              "config text round trip (%zu bytes)", n);
+        HandshakeInfo plain = a;
+        plain.config_text.clear();
+        const size_t n0 = EncodeHello(plain, false, buf, sizeof buf);
+        CHECK(n0 > 0 && n0 < n && DecodeHello({buf, n0}, back, hy) && back.config_text.empty(),
+              "Hello without the field still decodes");
+        HandshakeInfo big = a;
+        big.config_text = std::string(400, 'k');
+        const size_t nb = EncodeHello(big, false, buf, sizeof buf);
+        CHECK(nb > 0 && DecodeHello({buf, nb}, back, hy) && back.config_text.size() == kMaxConfigText, "long text cut");
+        a.config_text = "mode=base x=\x01";
+        const size_t nc = EncodeHello(a, false, buf, sizeof buf);
+        CHECK(nc > 0 && DecodeHello({buf, nc}, back, hy) && back.config_text == "mode=base x=?", "text sanitized");
+        CHECK(!DecodeHello({buf, nc - 1}, back, hy), "cut config text refused");
+    }
+
+    // ---- build label
+    {
+        CHECK(Profile::BuildLabel("{\"flavor\": \"tb1\", \"build_id\": \"tb1-1a2b3c4\"}", "abcdef0123") == "tb1-1a2b3c4",
+              "from BUILD.json");
+        CHECK(Profile::BuildLabel("", "abcdef0123") == "dev-abcdef0", "dev fallback");
+        CHECK(Profile::BuildLabel("{\"build_id\": \"\"}", "abc") == "dev-abc", "empty id");
+        CHECK(Profile::BuildLabel("{\"build_id\": \"has space\"}", "abc") == "dev-abc", "bad id");
+        // N3b: BUILD.json is read next to the exe, whatever the working directory is
+        namespace fs = std::filesystem;
+        const fs::path exe_dir = fs::absolute(fs::path(work) / "exe dir");
+        fs::create_directories(exe_dir);
+        std::ofstream(exe_dir / "BUILD.json", std::ios::binary) << "{\"build_id\": \"tb1-5e5e5e5\"}";
+        const fs::path elsewhere = fs::absolute(fs::path(work) / "start in");
+        fs::create_directories(elsewhere);
+        std::ofstream(elsewhere / "BUILD.json", std::ios::binary) << "{\"build_id\": \"tb1-wrong00\"}";
+        const fs::path old_cwd = fs::current_path();
+        fs::current_path(elsewhere); // a shortcut with another "Start in"
+        const auto u8 = exe_dir.u8string();
+        const std::string dir(u8.begin(), u8.end());
+        CHECK(Profile::BuildLabelInDir(dir, "abcdef0123") == "tb1-5e5e5e5", "label from the exe's folder");
+        CHECK(Profile::BuildLabelInDir(dir + "/", "abcdef0123") == "tb1-5e5e5e5", "trailing separator");
+        fs::current_path(old_cwd);
+        CHECK(Profile::BuildLabelInDir(fs::absolute(fs::path(work) / "no build here").string(), "abcdef0123") ==
+                  "dev-abcdef0",
+              "no BUILD.json: dev fallback");
+        CHECK(Profile::BuildLabelInDir("", "abcdef0123") == "dev-abcdef0", "no exe folder: dev fallback");
+    }
+    return Check::Finish("netplay_profile_test");
+}
