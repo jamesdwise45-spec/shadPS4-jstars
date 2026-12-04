@@ -10,7 +10,8 @@
 //
 // Pages:
 //   OnlineOff      fresh installs. What going online does; Go online (asks first, default No), Settings, Back.
-//   Play           Quick Play, Rank Match, Join with Code, Direct Connection (2x2 tiles). OM1: only Rank Match is live.
+//   Play           the lobby home: Quick Match, Create Room, Room List, Join by Code, Recent Players (one column); each opens the
+//                  lobby flow (lobby_flow.h) through ActionKind::OpenLobby. Greyed with a reason: no server / Enhanced only.
 //   Profile        Player Card, Fighters, Match History, Feats & Titles, Rivals (OM1: coming soon), Switch profile, Create profile.
 //   Watch, Ghosts  disabled tabs (coming soon).
 //   Settings       inner tabs Connection | Netcode | Profile | About, edited on a working copy, saved when you leave.
@@ -65,6 +66,20 @@ namespace JStars::Online::Hub {
     X(DescJoinCode, "Join a friend's room by its code.")                                                                               \
     X(ItemDirect, "Direct Connection")                                                                                                 \
     X(DescDirect, "Play on this network or on this PC.")                                                                               \
+    X(ItemQuickMatch, "Quick Match")                                                                                                   \
+    X(DescQuickMatch, "Meet the next player who is looking for a match.")                                                              \
+    X(ItemCreateRoom, "Create Room")                                                                                                   \
+    X(DescCreateRoom, "Make a room and give its code to a friend.")                                                                    \
+    X(ItemRoomList, "Room List")                                                                                                       \
+    X(DescRoomList, "Browse open rooms and join one.")                                                                                 \
+    X(ItemJoinByCode, "Join by Code")                                                                                                  \
+    X(DescJoinByCode, "Join a friend's room with its code.")                                                                           \
+    X(ItemRecentPlayers, "Recent Players")                                                                                             \
+    X(DescRecentPlayers, "The players you met lately.")                                                                                \
+    X(DescLobbyNoLauncher, "Start the game from the launcher to play online.")                                                         \
+    X(DescLobbyNoServer, "No lobby server is set. Choose one in the launcher's Online settings.")                                      \
+    X(DescLobbyEnhanced, "Enhanced mode only. In Base mode, play with Create Room and Join by Code.")                                  \
+    X(ValEnhancedOnly, "Enhanced only")                                                                                                \
     X(ItemPlayerCard, "Player Card")                                                                                                   \
     X(ItemFighters, "Fighters")                                                                                                        \
     X(ItemHistory, "Match History")                                                                                                    \
@@ -239,7 +254,9 @@ enum class ActionKind : uint8_t {
     EnableOnline,       // go online with `settings` (the saved ones); answer set_online(true) or server_unreachable()
     DisableOnline,      // go offline; answer set_online(false)
     SaveSettings,       // write `settings`; answer save_result()
-    OpenGameRankMatch,  // show the game's own Rank Match (by data, never by presses)
+    OpenGameRankMatch,  // show the game's own Rank Match (by data, never by presses); not on the Play page for now
+    OpenLobby,          // open the lobby flow (lobby_flow.h) at entry `lobby` (Lobby::Entry order: Quick Match, Create Room,
+                        // Room List, Join by Code, Recent Players); the hub shows it until the flow closes
     CreateProfile,      // create a profile named `name`; answer profile_result()
     SelectProfile,      // bind controller `pad` (1..4) to `profile_id` ("" = Guest)
 };
@@ -249,6 +266,7 @@ struct Action {
     std::string name;
     int pad = 0;
     std::string profile_id;
+    int lobby = 0;
 };
 
 // The caller's profile rules (the profile lane owns them). All optional.
@@ -269,12 +287,19 @@ struct Config {
     std::string server_status;           // About: status text; "" = Unknown
     Hooks hooks;
     bool soon_focusable = false;         // see the header comment
+    // The lobby home (Play page). Base / Enhanced gating as lobby_flow.h available(): the room list and Quick Match are
+    // Enhanced only (owner 2026-12-04; Quick Match in Base: lobby_quick_in_base), everything but Recent needs a server.
+    bool lobby_enhanced = true;
+    bool lobby_server = true;
+    bool lobby_quick_in_base = false;
+    bool lobby_launcher = true;   // the launcher started the game (it carries out the linked relaunch, LOBBY_REVIEW F9)
 };
 
 // ---- the view the renderer reads -------------------------------------------------------------------------------------------------
 enum class ItemId : uint16_t {
     None, GoOnline, OpenSettings, Back,
     QuickPlay, RankMatch, JoinWithCode, DirectConnection,
+    QuickMatch, CreateRoom, RoomList, JoinByCode, RecentPlayers,
     PlayerCard, Fighters, MatchHistory, FeatsTitles, Rivals, SwitchProfile, CreateProfile,
     Server, Relay, UdpPort, Upnp, GoOffline, RestoreDefaults, InputDelay, NetcodeLabel, DefaultProfile, Build, ServerStatus,
     Pad1, Pad2, Pad3, Pad4, Done,
@@ -430,12 +455,13 @@ public:
     explicit Model(Config c = {})
         : hooks_(std::move(c.hooks)), soon_focusable_(c.soon_focusable), online_(c.online), saved_(c.saved), work_(c.saved),
           profiles_(std::move(c.profiles)), bindings_(c.bindings), pads_(c.pads_connected), build_(std::move(c.build)),
-          status_(std::move(c.server_status))
+          status_(std::move(c.server_status)), lobby_enhanced_(c.lobby_enhanced), lobby_server_(c.lobby_server),
+          lobby_quick_base_(c.lobby_quick_in_base), lobby_launcher_(c.lobby_launcher)
     {
         page_ = online_ ? Page::Play : Page::OnlineOff;
         page_focus_.fill(ItemId::None);
         set_focus_.fill(ItemId::None);
-        page_focus_[idx(Page::Play)] = ItemId::RankMatch;
+        page_focus_[idx(Page::Play)] = ItemId::QuickMatch;
         fix_focus();
     }
 
@@ -451,6 +477,7 @@ public:
     void set_binding(int pad, const std::string& id) { if (pad >= 1 && pad <= kPads) bindings_[pad - 1] = id; }
     void set_pads_connected(uint8_t mask) { pads_ = mask; fix_focus(); }
     void set_status(const std::string& build, const std::string& server_status) { build_ = build, status_ = server_status; }
+    void set_lobby(bool enhanced, bool server, bool quick_in_base) { lobby_enhanced_ = enhanced, lobby_server_ = server, lobby_quick_base_ = quick_in_base; fix_focus(); }
 
     // read-only state for the caller and tests
     Page page() const { return page_; }
@@ -487,7 +514,7 @@ private:
     }
 
     std::vector<Item> items() const;
-    int cols() const { return page_ == Page::Play ? 2 : 1; }
+    int cols() const { return 1; }
     ItemId& focus_ref() { return page_ == Page::Settings ? set_focus_[static_cast<int>(set_tab_)] : page_focus_[idx(page_)]; }
     ItemId focus() const { return page_ == Page::Settings ? set_focus_[static_cast<int>(set_tab_)] : page_focus_[idx(page_)]; }
     void fix_focus();
@@ -528,6 +555,7 @@ private:
     std::array<std::string, kPads> bindings_{};
     uint8_t pads_ = 1;
     std::string build_, status_;
+    bool lobby_enhanced_ = true, lobby_server_ = true, lobby_quick_base_ = false, lobby_launcher_ = true;
 
     Page page_ = Page::OnlineOff;
     Page settings_ret_ = Page::OnlineOff, create_ret_ = Page::Profile, whos_ret_ = Page::Profile;
@@ -562,12 +590,20 @@ inline std::vector<Model::Item> Model::items() const
         add(ItemId::OpenSettings, Text::ItemSettings, Text::DescSettings);
         add(ItemId::Back, Text::ItemBack, Text::DescBack);
         break;
-    case Page::Play:   // 2x2: Quick Play, Rank Match / Join with Code, Direct Connection
-        soon(ItemId::QuickPlay, Text::ItemQuickPlay);
-        add(ItemId::RankMatch, Text::ItemRankMatch, Text::DescRankMatch);
-        soon(ItemId::JoinWithCode, Text::ItemJoinCode);
-        soon(ItemId::DirectConnection, Text::ItemDirect);
+    case Page::Play: {   // the lobby home
+        auto lobby = [&](ItemId id, Text label, Text desc, bool needs_server, bool enhanced_only) {
+            if (needs_server && !lobby_launcher_) add(id, label, Text::DescLobbyNoLauncher, false);
+            else if (needs_server && !lobby_server_) add(id, label, Text::DescLobbyNoServer, false);
+            else if (enhanced_only && !lobby_enhanced_) add(id, label, Text::DescLobbyEnhanced, false, false, Text::ValEnhancedOnly);
+            else add(id, label, desc);
+        };
+        lobby(ItemId::QuickMatch, Text::ItemQuickMatch, Text::DescQuickMatch, true, !lobby_quick_base_);
+        lobby(ItemId::CreateRoom, Text::ItemCreateRoom, Text::DescCreateRoom, true, false);
+        lobby(ItemId::RoomList, Text::ItemRoomList, Text::DescRoomList, true, true);
+        lobby(ItemId::JoinByCode, Text::ItemJoinByCode, Text::DescJoinByCode, true, false);
+        lobby(ItemId::RecentPlayers, Text::ItemRecentPlayers, Text::DescRecentPlayers, false, false);
         break;
+    }
     case Page::Profile:
         soon(ItemId::PlayerCard, Text::ItemPlayerCard);
         soon(ItemId::Fighters, Text::ItemFighters);
@@ -1023,6 +1059,10 @@ inline Action Model::input(Input in)
             for (const auto& it : items())
                 if (it.id == f && it.soon && !it.enabled) { open_dialog(Dialog::ComingSoon, 0); return a; }
             if (f == ItemId::RankMatch) a.kind = ActionKind::OpenGameRankMatch;
+            else if (f >= ItemId::QuickMatch && f <= ItemId::RecentPlayers) {
+                a.kind = ActionKind::OpenLobby;
+                a.lobby = static_cast<int>(f) - static_cast<int>(ItemId::QuickMatch);
+            }
             else if (f == ItemId::SwitchProfile) { whos_ret_ = page_; page_ = Page::WhosPlaying; }
             else if (f == ItemId::CreateProfile) start_create(page_);
             break;

@@ -211,6 +211,8 @@ std::vector<std::pair<std::string, std::string>> NetplayEnv(const NetplayProfile
     put("JSTARS_NETPLAY_ONLINE", "1"); // listen on the network, not only on this PC
     put("JSTARS_NETPLAY_HOST_IP", p.role == NetplayProfile::Role::Host ? p.host_ip : std::string());
     put("JSTARS_NETPLAY_CODE_FILE", p.role == NetplayProfile::Role::Host ? p.code_file : std::string());
+    put("JSTARS_NETPLAY_STATUS_FILE", p.status_file);
+    put("JSTARS_SIGNAL_URL", p.signal_url);
     put("JSTARS_NETPLAY_WINDOW", std::to_string(std::clamp(p.window, 0, 24)));
     put("JSTARS_NETPLAY_DET_TIME", p.det_time ? "1" : "0");
     put("JSTARS_NETPLAY_LOAD_SYNC", std::to_string(std::clamp(p.load_sync, 0, 2)));
@@ -218,7 +220,9 @@ std::vector<std::pair<std::string, std::string>> NetplayEnv(const NetplayProfile
     put("JSTARS_FIGHTSTATE", p.fightstate);
     // developer switches that must never reach a tester's match
     for (const char* k : {"JSTARS_NETPLAY_TEST_LAG_MS", "JSTARS_NETPLAY_TEST_LOSS_PCT",
-                          "JSTARS_NETPLAY_TEST_SEED", "JSTARS_NETPLAY_TEST_LAG_WHEN"}) {
+                          "JSTARS_NETPLAY_TEST_SEED", "JSTARS_NETPLAY_TEST_LAG_WHEN",
+                          // lobby sessions only (the lobby sets them itself)
+                          "JSTARS_NETPLAY_NONCE", "JSTARS_NETPLAY_SID", "JSTARS_NETPLAY_TOKEN"}) {
         env.emplace_back(k, std::string());
     }
     return env;

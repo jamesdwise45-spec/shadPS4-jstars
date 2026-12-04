@@ -10,12 +10,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "jstars/launcher/firewall_prime.h"
 #include "jstars/launcher/game_check.h"
 #include "jstars/launcher/launcher_model.h"
 #include "jstars/launcher/launcher_session.h"
@@ -134,6 +136,10 @@ int main(int argc, char** argv) {
         const std::string out = DumpSettings(t, ps);
         const auto j = nlohmann::json::parse(out);
         CHECK(j.at("mode") == "enhanced", "mode written");
+        CHECK(s.signal_url.empty() && j.at("signal_url") == "", "no meeting server by default");
+        Settings u = s;
+        u.signal_url = "https://meet.example.workers.dev";
+        CHECK(ParseSettings(DumpSettings(u, ps)).signal_url == u.signal_url, "signal_url kept");
         CHECK(j.at("online") == false, "online written");
         CHECK(j.contains("future_key") && j.at("future_key").at("a").size() == 2, "unknown key kept");
         CHECK(j.at("schema") == 1 && j.at("keep_sessions") == 3, "schema, keep");
@@ -155,6 +161,141 @@ int main(int argc, char** argv) {
         const auto jn = nlohmann::json::parse(DumpSettings(Settings{}, "{oops"));
         CHECK(jn.at("game").is_null() && jn.at("mode") == "base" && jn.at("online") == false,
               "dump over a bad file starts fresh");
+
+        // the meeting Worker and the install id (in-game lobby): empty by default, only https kept
+        CHECK(fresh.signal_url.empty() && fresh.install_id.empty(), "fresh: no lobby server, no install id");
+        const Settings lob = ParseSettings(
+            R"({"signal_url":"https://meet.example.workers.dev","install_id":"0123456789abcdef0123456789abcdef"})");
+        CHECK(lob.signal_url == "https://meet.example.workers.dev" && lob.install_id.size() == 32, "lobby keys read");
+        const Settings lob_bad = ParseSettings(R"({"signal_url":"http://example.com","install_id":"XYZ"})");
+        CHECK(lob_bad.signal_url.empty() && lob_bad.install_id.empty(), "plain http / bad id refused");
+        CHECK(ParseSettings(R"({"signal_url":"http://127.0.0.1.evil.example"})").signal_url.empty(),
+              "a look-alike of the local test Worker is refused");
+        CHECK(ParseSettings(R"({"signal_url":"http://127.0.0.1:8787"})").signal_url == "http://127.0.0.1:8787",
+              "the local test Worker is kept");
+        // the release's lobby server (release_defaults.json beside the exe, filled in by the packager)
+        CHECK(ReleaseSignalUrl(R"({"signal_url":"https://meet.example.workers.dev"})") == "https://meet.example.workers.dev",
+              "release default read");
+        CHECK(ReleaseSignalUrl(R"({"signal_url":""})").empty() && ReleaseSignalUrl("").empty() &&
+                  ReleaseSignalUrl("{oops").empty(), "source-tree file (empty) / missing / bad: none");
+        CHECK(ReleaseSignalUrl(R"({"signal_url":"http://127.0.0.1.evil.example"})").empty(), "release default checked too");
+        Settings rel;
+        rel.release_signal_url = "https://release.example.workers.dev";
+        CHECK(EffectiveSignalUrl(rel) == rel.release_signal_url, "empty launcher.json value: the release's");
+        rel.signal_url = "http://127.0.0.1:8787";
+        CHECK(EffectiveSignalUrl(rel) == "http://127.0.0.1:8787", "the player's own wins");
+        rel.signal_url.clear();
+        CHECK(DumpSettings(rel).find("release.example") == std::string::npos, "the release's never goes into launcher.json");
+        CHECK(ParseSettings(DumpSettings(rel)).release_signal_url.empty(), "and is not read back from it");
+        {
+            std::ifstream tree(std::filesystem::path(__FILE__).parent_path().parent_path() / "release_defaults.json");
+            std::string t((std::istreambuf_iterator<char>(tree)), std::istreambuf_iterator<char>());
+            CHECK(!t.empty() && ReleaseSignalUrl(t).empty() && t.find("signal_url") != std::string::npos,
+                  "source tree: release_defaults.json present and empty");
+        }
+        const Settings lob_back = ParseSettings(DumpSettings(lob, ps));
+        CHECK(lob_back.signal_url == lob.signal_url && lob_back.install_id == lob.install_id, "lobby keys round trip");
+    }
+
+    // ---- the firewall prompt before a linked relaunch (LOBBY_REVIEW F10) -------------------------
+    {
+        namespace F = JStars::Launcher::Firewall;
+        F::Status fresh_pc;   // firewall on, prompts on, no rule yet
+        fresh_pc.known = true;
+        CHECK(F::Decide(true, fresh_pc, false).decision == F::Decision::Prime, "no rule yet: ask with the launcher in front");
+        CHECK(F::Decide(false, fresh_pc, false).decision == F::Decision::Skip, "online off: never");
+        F::Status ruled = fresh_pc;
+        ruled.rule = true;
+        CHECK(F::Decide(true, ruled, false).decision == F::Decision::Skip, "rule exists: skip");
+        F::Status off = fresh_pc;
+        off.enabled = false;
+        CHECK(F::Decide(true, off, false).decision == F::Decision::Skip, "firewall off: skip");
+        F::Status quiet = fresh_pc;
+        quiet.notifications = false;
+        CHECK(F::Decide(true, quiet, false).decision == F::Decision::Skip, "no prompts shown: skip");
+        F::Status unknown;
+        CHECK(F::Decide(true, unknown, false).decision == F::Decision::Prime &&
+                  F::Decide(true, unknown, true).decision == F::Decision::Skip,
+              "unreadable firewall: once per run");
+        CHECK(!F::Decide(true, fresh_pc, false).why.empty(), "a reason for the log");
+
+        F::Prime p;
+        CHECK(!p.Active() && p.Step(0.0, false), "idle prime is done");
+        p.Start(100.0);
+        CHECK(p.Active() && !p.Step(101.0, false) && !p.Step(129.9, false), "waits for an answer");
+        CHECK(p.Step(110.0, true) && p.Answered() && !p.Active(), "answered: done at once");
+        p.Start(200.0);
+        CHECK(!p.Step(229.0, false) && p.Step(230.0, false) && !p.Answered(), "30 s cap");
+
+        // a block rule: one clear message, never "skip" and never a prompt
+        F::Status blocked = fresh_pc;
+        blocked.rule = blocked.blocked = true;
+        CHECK(F::Decide(true, blocked, false).decision == F::Decision::Blocked, "block rule: say so");
+        CHECK(F::Decide(true, blocked, true).decision == F::Decision::Blocked, "block rule: every time");
+        CHECK(F::Decide(false, blocked, false).decision == F::Decision::Skip, "online off: still never");
+        F::Status blocked_off = blocked;
+        blocked_off.enabled = false;
+        CHECK(F::Decide(true, blocked_off, false).decision == F::Decision::Skip, "firewall off: a block rule does nothing");
+        const std::string bt = F::BlockedText();
+        CHECK(bt.find("Allow an app through Windows Firewall") != std::string::npos &&
+                  bt.find("shadps4.exe") != std::string::npos && bt.find("Private and Public") != std::string::npos,
+              "blocked text names the steps");
+        // the "could not reach" text names the firewall when a block rule exists
+        const std::string reach = "Could not reach the other player. Check the join code. Over the internet the host "
+                                  "must forward the UDP port.";
+        CHECK(F::WithBlockHint(reach, false) == reach, "no block rule: unchanged");
+        const std::string hinted = F::WithBlockHint(reach, true);
+        CHECK(hinted.rfind("Could not reach the other player.", 0) == 0 &&
+                  hinted.find("Windows Firewall is blocking J-Stars") != std::string::npos &&
+                  hinted.find("join code") == std::string::npos,
+              "block rule: firewall named: %s", hinted.c_str());
+        CHECK(F::WithBlockHint("Match settings differ.", true) == "Match settings differ.", "other reasons unchanged");
+        CHECK(F::WithBlockHint("", true).empty(), "empty stays empty");
+
+        // the launcher page: Back is the default, Try anyway starts the match
+        Model fm(Settings{}, ModelConfig{true, false, "tb1-test"});
+        fm.SetBusy("Starting");
+        fm.FirewallBlocked();
+        View fv = fm.BuildView();
+        CHECK(fv.dialog == DialogKind::FirewallBlocked && fv.dialog_title == F::BlockedTitle() &&
+                  fv.dialog_text.size() == 1 && fv.buttons.size() == 2 && !fm.Busy(),
+              "blocked dialog");
+        CHECK(fv.buttons[0].label == "Try anyway" && fv.buttons[1].label == "Back" && fv.buttons[1].focused,
+              "Back focused");
+        CHECK(fm.Feed(Input::Confirm) == Action::LinkBack && fm.GetDialog() == DialogKind::None, "Back");
+        fm.FirewallBlocked();
+        CHECK(fm.Feed(Input::Back) == Action::LinkBack, "Circle / Esc = Back");
+        fm.FirewallBlocked();
+        fm.Feed(Input::Left);
+        CHECK(fm.Feed(Input::Confirm) == Action::LinkAnyway, "Try anyway");
+        // one firewall question for every first online action: before the first lobby match too (Action::LinkCheck)
+        {
+            Model lm(Settings{}, ModelConfig{true, false, "tb1-test"});
+            CHECK(!lm.FirewallAskDue() && lm.AskFirewallBefore(Action::LinkCheck) == Action::LinkCheck,
+                  "rule present: the lobby match goes straight to the fallback checks");
+            lm.SetFirewallNeeded(true);
+            CHECK(lm.FirewallAskDue(), "no rule yet: the question is due");
+            CHECK(lm.AskFirewallBefore(Action::LinkCheck) == Action::None &&
+                      lm.GetDialog() == DialogKind::ConfirmFirewall,
+                  "asked before the lobby match");
+            CHECK(!lm.FirewallAskDue(), "asked once");
+            CHECK(lm.Feed(Input::Confirm) == Action::AllowFirewall, "Allow: the one UAC prompt");
+            CHECK(lm.FirewallDone(true) == Action::LinkCheck && !lm.FirewallAskDue(), "rule added: the match goes on");
+            Model ln(Settings{}, ModelConfig{true, false, "tb1-test"});
+            ln.SetFirewallNeeded(true);
+            ln.AskFirewallBefore(Action::LinkCheck);
+            CHECK(ln.Feed(Input::Back) == Action::LinkCheck, "Not now: the fallback checks (prompt / block message)");
+            Model lr(Settings{}, ModelConfig{true, false, "tb1-test"});
+            lr.SetFirewallNeeded(true);
+            lr.AskFirewallBefore(Action::LinkCheck);
+            lr.Feed(Input::Confirm);
+            CHECK(lr.FirewallDone(false) == Action::LinkCheck && lr.FirewallAskDue(),
+                  "UAC refused: the match goes on through the fallback, asked again next time");
+        }
+        const std::string br = F::BackReason();
+        CHECK(br.size() <= 200 && br.find("Windows Firewall") != std::string::npos, "Back reason fits the lobby notice");
+        std::string t = F::PromptText();
+        CHECK(t.find("Allow") != std::string::npos && t.find("ollback") == std::string::npos, "prompt text");
     }
 
     // ---- the game folder check ----------------------------------------------------------------

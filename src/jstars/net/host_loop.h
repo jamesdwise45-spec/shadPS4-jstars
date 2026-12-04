@@ -251,7 +251,7 @@ private:
     };
     std::vector<StatSample> stat_samples_; // one per >= 1 s, last ~60 s
     std::array<uint8_t, 2048> rx_{};
-    std::array<uint8_t, 512> tx_{}; // the largest: a Hello with its config text (< 400 bytes)
+    std::array<uint8_t, 1200> tx_{}; // the largest: a Hello with its config text (<= 1140 bytes, kVpnSafeDatagram)
 };
 
 const char* EndKindName(EndKind k);

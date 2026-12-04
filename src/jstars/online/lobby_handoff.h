@@ -1,0 +1,215 @@
+// SPDX-FileCopyrightText: Copyright 2026 jamesdwise45-spec
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// lobby_handoff.h -- the hand-off between the in-game lobby, the launcher and the linked game (research INGAME_LOBBY_DESIGN.md
+// section 1b): the file lobby_handoff.json and the environment the launcher gives the relaunched game. Pure code (no files, no
+// processes): the glue reads / writes the text. Host test: tests/lobby_handoff_test.cpp.
+//   kind "link":   the lobby's room started a session: relaunch linked (role, nonce, sid from the room's session).
+//   kind "return": a linked lobby session ended: relaunch unlinked with the hub open at the lobby (and, when the reason allows,
+//                  back into a room with the same player: rematch).
+// Rules (LOBBY_REVIEW F9): the file lives only in the launcher's session folder (JSTARS_SESSION_DIR; no fallback path: without
+// the launcher the lobby is off); it is bound to the launch that wrote it (launch_id = JSTARS_LAUNCH_ID) and is fresh for
+// kMaxAgeMs; it holds no names and no address; the launcher uses its own signal_url, never one from the file; the launcher
+// deletes it after reading. The nonce is in the file for the few seconds of the relaunch; the launcher deletes the file before
+// any bundle can pick it up.
+#ifndef JSTARS_ONLINE_LOBBY_HANDOFF_H
+#define JSTARS_ONLINE_LOBBY_HANDOFF_H
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "lobby_wire.h"
+#include "mini_json.h"
+
+namespace JStars::Online::Lobby {
+
+inline constexpr const char* kHandoffFile = "lobby_handoff.json";
+inline constexpr int kHandoffVersion = 1;
+inline constexpr int kHostPort = 31415;      // = launcher Session::kNetplayPort
+inline constexpr int64_t kMaxAgeMs = 30000;  // older files are refused (a launcher that died between write and read)
+inline constexpr int64_t kQuitGraceMs = 8000; // the launcher ends the game by PID this long after a hand-off file appeared
+
+// Environment names (INGAME_LOBBY_DESIGN 1b; LOBBY_ROOMS_API "The linked relaunch").
+inline constexpr const char* kEnvNonce = "JSTARS_NETPLAY_NONCE";
+inline constexpr const char* kEnvSid = "JSTARS_NETPLAY_SID";
+inline constexpr const char* kEnvSignal = "JSTARS_SIGNAL_URL";
+inline constexpr const char* kEnvAutostart = "JSTARS_NETPLAY_AUTOSTART";
+inline constexpr const char* kEnvLobbySession = "JSTARS_LOBBY_SESSION";
+inline constexpr const char* kEnvLobbyRoom = "JSTARS_LOBBY_ROOM";
+inline constexpr const char* kEnvLobbyOpen = "JSTARS_LOBBY_OPEN";
+inline constexpr const char* kEnvLobbyReason = "JSTARS_LOBBY_REASON";
+inline constexpr const char* kEnvLobbyRematch = "JSTARS_LOBBY_REMATCH";   // the sid of the session to rematch
+inline constexpr const char* kEnvLaunchId = "JSTARS_LAUNCH_ID";
+inline constexpr const char* kEnvSessionDir = "JSTARS_SESSION_DIR";
+
+enum class HandoffKind : uint8_t { Link, Return };
+
+struct Handoff {
+    HandoffKind kind = HandoffKind::Link;
+    std::string launch_id;   // the JSTARS_LAUNCH_ID of the game that wrote it (16 hex)
+    int64_t made_ms = 0;     // the PC's steady clock (ms) when written; the reader is on the same PC
+    bool host = false;
+    std::string nonce, sid, room;
+    Mode mode = Mode::Base;
+    std::string build;
+    std::string reason;      // return: plain words ("" = the player left)
+    bool rematch = false;    // return: offer the same opponent again (sid names the session)
+};
+
+inline bool is_hex(const std::string& s, size_t n)
+{
+    if (s.size() != n) return false;
+    for (char c : s) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
+}
+
+// Cuts at a character boundary.
+inline std::string utf8_cut(const std::string& s, size_t max_bytes)
+{
+    if (s.size() <= max_bytes) return s;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) n--;
+    return s.substr(0, n);
+}
+
+inline std::string handoff_json(const Handoff& h)
+{
+    Json::Value j = Json::Value::object();
+    j.set("v", Json::Value::number(kHandoffVersion));
+    j.set("kind", Json::Value::string(h.kind == HandoffKind::Link ? "link" : "return"));
+    j.set("launch_id", Json::Value::string(h.launch_id));
+    j.set("made_ms", Json::Value::number(static_cast<double>(h.made_ms)));
+    j.set("mode", Json::Value::string(mode_key(h.mode)));
+    j.set("build", Json::Value::string(h.build));
+    if (h.kind == HandoffKind::Link) {
+        j.set("role", Json::Value::string(h.host ? "host" : "join"));
+        j.set("nonce", Json::Value::string(h.nonce));
+        j.set("sid", Json::Value::string(h.sid));
+        j.set("room", Json::Value::string(h.room));
+    } else {
+        j.set("reason", Json::Value::string(utf8_cut(h.reason, 200)));
+        if (h.rematch && is_hex(h.sid, 32)) {
+            j.set("rematch", Json::Value::boolean(true));
+            j.set("sid", Json::Value::string(h.sid));
+        }
+    }
+    return Json::dump(j) + "\n";
+}
+
+// "" on success, otherwise why the file was refused (for the log). expect_launch: the launch id the launcher gave the game
+// that ended; now_ms: the reader's steady clock (ms, same clock as made_ms).
+inline std::string parse_handoff(const std::string& text, const std::string& expect_launch, int64_t now_ms, Handoff* out)
+{
+    Json::Value j;
+    if (!Json::parse(text, j) || !j.is_object()) return "not JSON";
+    if (static_cast<int>(j.get_num("v")) != kHandoffVersion) return "unknown version";
+    Handoff h;
+    const std::string kind = j.get_str("kind");
+    if (kind == "link") h.kind = HandoffKind::Link;
+    else if (kind == "return") h.kind = HandoffKind::Return;
+    else return "unknown kind";
+    h.launch_id = j.get_str("launch_id");
+    if (expect_launch.empty() || h.launch_id != expect_launch) return "another launch's file";
+    h.made_ms = static_cast<int64_t>(j.get_num("made_ms"));
+    if (now_ms - h.made_ms > kMaxAgeMs || h.made_ms - now_ms > 5000) return "stale";
+    if (!mode_from(j.get_str("mode"), &h.mode)) return "bad mode";
+    h.build = j.get_str("build");
+    if (h.kind == HandoffKind::Link) {
+        const std::string role = j.get_str("role");
+        if (role != "host" && role != "join") return "bad role";
+        h.host = role == "host";
+        h.nonce = j.get_str("nonce");
+        h.sid = j.get_str("sid");
+        h.room = j.get_str("room");
+        if (!is_hex(h.nonce, 16)) return "bad nonce";
+        if (!is_hex(h.sid, 32)) return "bad sid";
+        if (h.room.size() > 32) return "bad room";
+    } else {
+        h.reason = utf8_cut(j.get_str("reason"), 200);
+        h.rematch = j.get_bool("rematch") && is_hex(j.get_str("sid"), 32);
+        if (h.rematch) h.sid = j.get_str("sid");
+    }
+    *out = h;
+    return {};
+}
+
+// What the launcher does with a handoff, given its own mode. "" = go ahead; otherwise the player-facing reason it refuses (it
+// never switches mode on its own). The build is not compared: the game is the launcher's own exe.
+inline std::string handoff_refusal(const Handoff& h, Mode launcher_mode)
+{
+    if (h.mode != launcher_mode)
+        return std::string("The room was in ") + mode_name(h.mode) + " mode, but the launcher is set to " + mode_name(launcher_mode) + ".";
+    return {};
+}
+
+// The lobby-specific variables of the relaunched game. The launcher adds its usual netplay settings (NetplayEnv: window,
+// det time, load sync, epoch, fight state, JSTARS_NETPLAY_ONLINE=1) and the tester profile for a Link, its own signal_url
+// (JSTARS_SIGNAL_URL) and a new JSTARS_LAUNCH_ID; for a Return it clears the netplay ones. An empty value means "unset it".
+// JSTARS_NETPLAY_AUTOSTART=charsel asks link-autostart for the route to character select; whether it runs a route or lands
+// both players on the title is that lane's switch (owner decision D1, LOBBY_REVIEW F5).
+inline std::vector<std::pair<std::string, std::string>> handoff_env(const Handoff& h)
+{
+    std::vector<std::pair<std::string, std::string>> e;
+    const bool link = h.kind == HandoffKind::Link;
+    e.emplace_back("JSTARS_NETPLAY", link ? (h.host ? "host:" + std::to_string(kHostPort) : std::string("join:lobby")) : std::string());
+    e.emplace_back(kEnvNonce, link ? h.nonce : std::string());
+    e.emplace_back(kEnvSid, link ? h.sid : std::string());
+    e.emplace_back(kEnvAutostart, link ? "charsel" : std::string());
+    e.emplace_back(kEnvLobbySession, link ? "1" : std::string());
+    e.emplace_back(kEnvLobbyRoom, link ? h.room : std::string());
+    e.emplace_back(kEnvLobbyOpen, link ? std::string() : "1");
+    e.emplace_back(kEnvLobbyReason, link ? std::string() : h.reason);
+    e.emplace_back(kEnvLobbyRematch, (!link && h.rematch) ? h.sid : std::string());
+    e.emplace_back("JSTARS_MODE", mode_key(h.mode));
+    e.emplace_back("JSTARS_HUB", "1");
+    return e;
+}
+
+// The handoff for a room whose session started (the lobby side). False when the room has no usable session.
+inline bool handoff_from_room(const Room& r, const std::string& build, Handoff* out)
+{
+    if (!r.session.present || r.you < 0 || !is_hex(r.session.sid, 32)) return false;
+    Handoff h;
+    h.kind = HandoffKind::Link;
+    h.host = r.session.host;
+    h.nonce = r.session.nonce;
+    h.sid = r.session.sid;
+    h.room = r.id;
+    h.mode = r.mode;
+    h.build = build;
+    *out = h;
+    return true;
+}
+
+// The launcher will not start this side of a linked session (the player went back): tell the Worker at once, so the
+// other PC's ladder sees `bye` and its player is told the other player left (LOBBY_ROOMS_API "Signalling":
+// POST /v1/s/<sid>/<role>/bye {nonce}). Proof is the session nonce from the hand-off. False when the link is unusable.
+inline bool req_bye(const Handoff& link, Request* out)
+{
+    if (link.kind != HandoffKind::Link || !is_hex(link.sid, 32) || !is_hex(link.nonce, 16)) return false;
+    Json::Value b = Json::Value::object();
+    b.set("nonce", Json::Value::string(link.nonce));
+    *out = Request{"POST", "/v1/s/" + link.sid + "/" + (link.host ? "host" : "join") + "/bye", Json::dump(b)};
+    return true;
+}
+
+// Back to the in-game lobby instead of a linked session (the launcher's own decision, e.g. the firewall dialog's Back):
+// the same as a "return" hand-off from the linked game, with the reason shown once in the lobby. No rematch: the other
+// player was told this side left.
+inline Handoff back_to_lobby(const Handoff& link, const std::string& reason)
+{
+    Handoff h;
+    h.kind = HandoffKind::Return;
+    h.launch_id = link.launch_id;
+    h.made_ms = link.made_ms;
+    h.mode = link.mode;
+    h.build = link.build;
+    h.reason = utf8_cut(reason, 200);
+    return h;
+}
+
+} // namespace JStars::Online::Lobby
+
+#endif

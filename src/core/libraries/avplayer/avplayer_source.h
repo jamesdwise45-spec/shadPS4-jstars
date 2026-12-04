@@ -262,6 +262,8 @@ private:
     u64 m_det_pause_frame = 0;
     u64 m_det_paused_frames = 0;
     bool m_det_first_frame_logged = false;
+    // JSTARS linked autostart: the opening movie ends at once (net/glue/autostart_glue.h SkipMovie); set at Init.
+    bool m_skip = false;
     std::atomic_bool m_video_decoder_done = false;
 };
 

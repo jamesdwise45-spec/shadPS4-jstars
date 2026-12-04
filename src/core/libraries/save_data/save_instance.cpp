@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <iostream>
 
 #include <magic_enum/magic_enum.hpp>
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/singleton.h"
 #include "core/emulator_settings.h"
@@ -46,15 +48,32 @@ static const std::unordered_map<int, std::string> default_title = {
 
 namespace Libraries::SaveData {
 
+fs::path SaveInstance::MakeUserSaveRoot(Libraries::UserService::OrbisUserServiceUserId user_id) {
+    // Read once: the players' own saves are never touched by a game started with the redirect.
+    static const fs::path redirect = [] {
+        const char* v = std::getenv("JSTARS_NETPLAY_SAVE_ROOT"); // UTF-8 (the exe's code page)
+        if (v == nullptr || *v == '\0') {
+            return fs::path();
+        }
+        const std::string s(v);
+        fs::path p(std::u8string(s.begin(), s.end()));
+        LOG_INFO(Lib_SaveData, "jstars: save data redirected to the session copy {}", s);
+        return p;
+    }();
+    if (!redirect.empty()) {
+        return redirect;
+    }
+    return EmulatorSettings.GetHomeDir() / std::to_string(user_id) / "savedata";
+}
+
 fs::path SaveInstance::MakeTitleSavePath(Libraries::UserService::OrbisUserServiceUserId user_id,
                                          std::string_view game_serial) {
-    return EmulatorSettings.GetHomeDir() / std::to_string(user_id) / "savedata" / game_serial;
+    return MakeUserSaveRoot(user_id) / game_serial;
 }
 
 fs::path SaveInstance::MakeDirSavePath(OrbisUserServiceUserId user_id, std::string_view game_serial,
                                        std::string_view dir_name) {
-    return EmulatorSettings.GetHomeDir() / std::to_string(user_id) / "savedata" / game_serial /
-           dir_name;
+    return MakeUserSaveRoot(user_id) / game_serial / dir_name;
 }
 
 uint64_t SaveInstance::GetMaxBlockFromSFO(const PSF& psf) {

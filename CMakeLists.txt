@@ -685,6 +685,14 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/overlay/hub_controller.cpp
             src/jstars/overlay/hub_controller.h
             src/jstars/online/hub_model.h
+            src/jstars/online/lobby_flow.h
+            src/jstars/online/lobby_handoff.h
+            src/jstars/online/lobby_wire.h
+            src/jstars/online/mini_json.h
+            src/jstars/overlay/lobby_controller.cpp
+            src/jstars/overlay/lobby_controller.h
+            src/jstars/online/session_save.cpp
+            src/jstars/online/session_save.h
             src/jstars/profile/profile_store.cpp
             src/jstars/profile/profile_store.h
             src/jstars/overlay/hub_bridge.cpp
@@ -708,7 +716,10 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/mode/mode.cpp
             src/jstars/mode/mode.h
             src/jstars/mode/mode_runtime.cpp
+            src/jstars/launcher/firewall.cpp
+            src/jstars/launcher/firewall.h
             src/jstars/launcher/game_check.cpp
+            src/jstars/launcher/firewall_prime.h
             src/jstars/launcher/game_check.h
             src/jstars/launcher/join_check.h
             src/jstars/launcher/launcher.h
@@ -783,11 +794,15 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/voice_agree.h
             src/jstars/voice_hook.cpp
             src/jstars/cri_clock_hook.cpp
+            src/jstars/net/autostart_core.cpp
+            src/jstars/net/autostart_core.h
             src/jstars/net/fightstate_v102.h
             src/jstars/net/fixed_layout.cpp
             src/jstars/net/fixed_layout.h
             src/jstars/net/game_link.cpp
             src/jstars/net/game_link.h
+            src/jstars/net/glue/autostart_glue.cpp
+            src/jstars/net/glue/autostart_glue.h
             src/jstars/net/glue/match_glue.cpp
             src/jstars/net/glue/match_glue.h
             src/jstars/net/handshake.cpp
@@ -798,6 +813,25 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/host_loop.h
             src/jstars/net/join_code.cpp
             src/jstars/net/join_code.h
+            src/jstars/net/traversal/connect.cpp
+            src/jstars/net/traversal/connect.h
+            src/jstars/net/traversal/crypto.cpp
+            src/jstars/net/traversal/crypto.h
+            src/jstars/net/traversal/ladder.cpp
+            src/jstars/net/traversal/ladder.h
+            src/jstars/net/traversal/ladder_code.cpp
+            src/jstars/net/traversal/ladder_code.h
+            src/jstars/net/traversal/port_map.cpp
+            src/jstars/net/traversal/port_map.h
+            src/jstars/net/traversal/signal.cpp
+            src/jstars/net/traversal/signal.h
+            src/jstars/net/traversal/status.h
+            src/jstars/net/traversal/stun.cpp
+            src/jstars/net/traversal/stun.h
+            src/jstars/net/traversal/sys_net.cpp
+            src/jstars/net/traversal/sys_net.h
+            src/jstars/net/traversal/wire.cpp
+            src/jstars/net/traversal/wire.h
             src/jstars/net/load_hooks.h
             src/jstars/net/load_sync.cpp
             src/jstars/net/load_sync.h
@@ -805,6 +839,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/match_files.h
             src/jstars/net/media_gate.cpp
             src/jstars/net/media_gate.h
+            src/jstars/net/menu_probe.cpp
+            src/jstars/net/menu_probe.h
             src/jstars/net/netplay_profile.cpp
             src/jstars/net/netplay_profile.h
             src/jstars/net/replay_file.cpp
@@ -1672,7 +1708,7 @@ target_link_libraries(shadps4 PRIVATE libprotobuf)
 target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
 target_link_libraries(shadps4 PRIVATE zstd::libzstd)
 if (WIN32)
-    target_link_libraries(shadps4 PRIVATE ws2_32)
+    target_link_libraries(shadps4 PRIVATE ws2_32 iphlpapi winhttp)
 endif()
 target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
 

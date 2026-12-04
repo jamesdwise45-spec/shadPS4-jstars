@@ -11,6 +11,7 @@
 #include "core/libraries/avplayer/avplayer_handle_streamer.h"
 #include "core/libraries/avplayer/avplayer_source.h"
 #include "core/libraries/videodec/video_utils.h"
+#include "jstars/net/glue/autostart_glue.h"
 #include "core/memory/kernel.h"
 #include "jstars/net/media_gate.h"
 
@@ -57,6 +58,7 @@ AvPlayerSource::~AvPlayerSource() {
 
 bool AvPlayerSource::Init(const AvPlayerInitData& init_data, std::string_view path) {
     m_memory_replacement = init_data.memory_replacement;
+    m_skip = JStars::Net::AutostartGlue::SkipMovie(path);
     m_max_num_video_framebuffers =
         std::min(std::max(2, init_data.num_output_video_framebuffers), 16);
 
@@ -525,7 +527,7 @@ u64 AvPlayerSource::CurrentTime() {
     if (!m_start_time.has_value()) {
         return 0;
     }
-    if (m_det) {
+    if (m_det && !m_skip) {
         // Netplay frame clock (media_gate.h): netplay frames since Start, pauses excluded.
         const u64 now = m_is_paused.load() ? m_det_pause_frame : JStars::Net::MediaGate::Frame();
         const u64 from = m_det_start_frame + m_det_paused_frames;
@@ -560,7 +562,7 @@ u64 AvPlayerSource::CurrentTime() {
 }
 
 bool AvPlayerSource::IsActive() {
-    if (m_det && m_start_time.has_value() && m_duration != 0) {
+    if (m_det && !m_skip && m_start_time.has_value() && m_duration != 0) {
         // Netplay frame clock: active until the movie time reaches the duration (not "until the queues drain").
         return CurrentTime() < m_duration;
     }
@@ -614,7 +616,8 @@ void AvPlayerSource::DemuxerThread(std::stop_token stop) {
     }
     LOG_INFO(Lib_AvPlayer, "Demuxer Thread started");
 
-    while (!stop.stop_requested()) {
+    // a skipped movie reads no packet: straight to the end-of-file path below (decoders drain, OnEOF)
+    while (!m_skip && !stop.stop_requested()) {
         if (m_video_packets.Size() > 30 &&
             (!m_audio_stream_index.has_value() || m_audio_packets.Size() > 8)) {
             std::this_thread::sleep_for(milliseconds(5));

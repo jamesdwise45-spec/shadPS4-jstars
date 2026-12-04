@@ -40,6 +40,7 @@
 #include "jstars/net/pace.h"
 #include "jstars/net/voice_agree.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/glue/autostart_glue.h"
 #include "jstars/pad_script.h"
 #include "jstars/net/handshake.h"
 #include "jstars/net/host_effects.h"
@@ -54,6 +55,9 @@
 #include "jstars/net/state_sync.h"
 #include "jstars/net/udp_transport.h"
 #include "jstars/netcore/hash.h"
+#include "jstars/net/traversal/connect.h"
+#include "jstars/net/traversal/ladder_code.h"
+#include "jstars/net/traversal/signal.h"
 #include "jstars/mode/mode.h"
 #include "jstars/resim/resim_driver.h"
 #include "jstars/resim/rewind_common.h"
@@ -128,6 +132,17 @@ struct Options {
     std::string replay_path;
     bool replay_stop = false;    // JSTARS_REPLAY_STOP=1: end at the first mismatch
     int replay_exit_s = 5;       // JSTARS_REPLAY_EXIT_S: close the game this long after the replay ended (0 = stay)
+    // Connection ladder (traversal/connect.h): online games find their path before the handshake. JSTARS_NETPLAY_LADDER=0
+    // turns it off (then the join code holds one address, as before).
+    bool ladder = false;
+    bool lobby = false;          // JSTARS_NETPLAY=join:lobby, or host with JSTARS_NETPLAY_SID (a lobby session)
+    std::string sid;             // JSTARS_NETPLAY_SID: must equal SessionId(nonce)
+    std::string signal_url;      // JSTARS_SIGNAL_URL ("" = no meeting server: the ladder's own steps only)
+    std::string signal_token;    // JSTARS_NETPLAY_TOKEN: the lobby member token
+    std::string stun_server;     // JSTARS_STUN_SERVER (default stun.cloudflare.com:3478)
+    bool port_map = true;        // JSTARS_NETPLAY_PORT_MAP=0: no router port mapping while hosting
+    std::string status_file;     // JSTARS_NETPLAY_STATUS_FILE (default: net_status.txt next to the join code)
+    std::string events_file;     // JSTARS_NETPLAY_EVENTS_FILE: one JSON line about the chosen path ("" = none)
 };
 
 constexpr s64 kWaitTimeoutUs = 2000; // event wait: wake at least this often (sends, timeouts, the load gate)
@@ -154,6 +169,7 @@ struct State {
     std::atomic<s64> last_game_call_us{0};
     std::thread keepalive;
     bool resim_attached = false;
+    u64 ladder_nonce = 0; // the session nonce the connection ladder used
     int pred_limit = -1; // SetPredictionLimit (resim mode); applied when the loop is created
     double resim_sim_ms = 0, resim_budget_ms = 0; // SetResimCost; applied when the loop is created
     std::unique_ptr<StateSync> sync;
@@ -305,6 +321,38 @@ void ParseTraceOptions(Options& o) {
     o.replay_exit_s = int(EnvLong("JSTARS_REPLAY_EXIT_S", 5, 0, 3600));
 }
 
+std::string EnvText(const char* n) {
+    const char* v = std::getenv(n);
+    return v != nullptr ? std::string(v) : std::string();
+}
+
+// The connection ladder's switches (online only).
+void ParseLadderOptions(Options& o) {
+    o.ladder = o.online && EnvText("JSTARS_NETPLAY_LADDER") != "0";
+    if (const std::string v = EnvText("JSTARS_NETPLAY_NONCE"); !v.empty()) {
+        char* end = nullptr;
+        const u64 n = std::strtoull(v.c_str(), &end, 16);
+        if (end != v.c_str() && *end == '\0' && n != 0) {
+            o.session_nonce = n;
+        } else {
+            LOG_ERROR(Lib_Pad, "jstars netplay: JSTARS_NETPLAY_NONCE must be 1-16 hex digits (not zero)");
+        }
+    }
+    o.sid = EnvText("JSTARS_NETPLAY_SID");
+    if (!o.sid.empty()) {
+        o.lobby = true;
+    }
+    o.signal_url = EnvText("JSTARS_SIGNAL_URL");
+    o.signal_token = EnvText("JSTARS_NETPLAY_TOKEN");
+    o.stun_server = EnvText("JSTARS_STUN_SERVER");
+    o.port_map = EnvText("JSTARS_NETPLAY_PORT_MAP") != "0";
+    o.status_file = EnvText("JSTARS_NETPLAY_STATUS_FILE");
+    if (o.status_file.empty()) {
+        o.status_file = (std::filesystem::path(o.code_file).parent_path() / "net_status.txt").string();
+    }
+    o.events_file = EnvText("JSTARS_NETPLAY_EVENTS_FILE");
+}
+
 Options ParseOptions() {
     Options o;
     const char* v = std::getenv("JSTARS_NETPLAY");
@@ -317,6 +365,9 @@ Options ParseOptions() {
         if (text.size() > 5 && text[4] == ':') {
             o.port = static_cast<u16>(std::strtoul(text.c_str() + 5, nullptr, 10));
         }
+    } else if (text == "join:lobby") {
+        o.role = Role::Join;
+        o.lobby = true;
     } else if (text.rfind("join:", 0) == 0) {
         o.role = Role::Join;
         o.code = text.substr(5);
@@ -350,6 +401,7 @@ Options ParseOptions() {
     ParseTraceOptions(o);
     const char* f = std::getenv("JSTARS_NETPLAY_CODE_FILE");
     o.code_file = f != nullptr ? f : "user/jstars/join_code.txt";
+    ParseLadderOptions(o);
     if (const char* w = std::getenv("JSTARS_NETPLAY_WINDOW"); w != nullptr) {
         o.window = std::clamp(static_cast<int>(std::strtol(w, nullptr, 10)), 0,
                               Netcore::kMaxPredictionLimit);
@@ -1185,7 +1237,8 @@ Netcore::Input8 LivePad(State& s) {
     std::memcpy(b, &v, 8);
     Netcore::Input8 in = Netcore::Input8::FromBytes(b);
     auto* pad = (*Common::Singleton<Input::GameControllers>::Instance())[0];
-    if (pad != nullptr) {
+    // The linked autostart masks the player's pad until character select: no live press may leak past it.
+    if (pad != nullptr && !AutostartGlue::MaskingLocalPad()) {
         const u32 live = static_cast<u32>(pad->ReadState().buttonsState) & 0xFFFF;
         in.buttons = static_cast<u16>(in.buttons | live);
     }
@@ -1205,8 +1258,82 @@ bool Setup(State& s) {
         why = s.status;
     }
     Glue::ShowEnd(why.empty() ? std::string("The online match could not start (see the log)") : why, true);
+    AutostartGlue::OnLinkFailed(why, s.opt.end_exit_s);
     Glue::CloseGameAfter(s.opt.end_exit_s);
     return false;
+}
+
+// Online: the connection ladder finds the path (traversal/connect.h) and says where the game's socket goes. Fills
+// cfg and, for a joiner, *peer. False with the reason in the status line.
+bool RunLadder(State& s, UdpConfig& cfg, NetAddress* peer) {
+    namespace T = Traversal;
+    T::ConnectOptions co;
+    co.joiner = s.opt.role == Role::Join;
+    co.lobby = s.opt.lobby;
+    if (co.joiner && !s.opt.lobby) {
+        T::LadderCode code;
+        const JoinCodeError e = T::DecodeLadderCode(s.opt.code, code);
+        if (e != JoinCodeError::Ok) {
+            LOG_ERROR(Lib_Pad, "jstars netplay: {}", JoinCodeErrorText(e));
+            SetStatus(s, JoinCodeErrorText(e));
+            return false;
+        }
+        co.nonce = code.nonce;
+        co.remote = code.cands;
+    } else {
+        if (s.opt.session_nonce == 0) {
+            if (s.opt.lobby) {
+                SetStatus(s, "The lobby did not pass the match details to the game. Start the match again.");
+                return false;
+            }
+            s.opt.session_nonce = Random64();
+        }
+        co.nonce = s.opt.session_nonce;
+    }
+    if (s.opt.lobby) {
+        if (s.opt.sid != T::SessionId(co.nonce)) {
+            LOG_ERROR(Lib_Pad, "jstars netplay: the lobby session id does not match its nonce; not connecting");
+            SetStatus(s, "The lobby's match details do not match. Start the match again.");
+            return false;
+        }
+        if (s.opt.signal_url.empty()) {
+            SetStatus(s, "The lobby server is not set. Start the match from the lobby again.");
+            return false;
+        }
+    }
+    co.port = co.joiner ? 0 : s.opt.port;
+    co.signal_url = s.opt.signal_url;
+    co.token = s.opt.signal_token;
+    if (!s.opt.stun_server.empty()) {
+        co.stun_server = s.opt.stun_server;
+    }
+    co.code_file = s.opt.code_file;
+    co.status_file = s.opt.status_file;
+    co.events_file = s.opt.events_file;
+    co.port_map = s.opt.port_map;
+    co.on_status = [&s](const std::string& line) { SetStatus(s, line); };
+    LOG_INFO(Lib_Pad, "jstars netplay: connecting ({}{}; meeting server {})", co.joiner ? "joining" : "hosting",
+             s.opt.lobby ? ", lobby" : "", co.signal_url.empty() ? "not set" : "set");
+    const T::ConnectPlan plan = T::Connect(co);
+    LOG_INFO(Lib_Pad, "jstars netplay: paths: {}", plan.detail);
+    LOG_INFO(Lib_Pad, "jstars net event: {}", plan.event_json);
+    if (!plan.ok) {
+        LOG_ERROR(Lib_Pad, "jstars netplay: {}", plan.reason); // the launcher shows this line as is
+        SetStatus(s, plan.reason);
+        return false;
+    }
+    LOG_INFO(Lib_Pad, "jstars netplay: connected by {} ({} ms)", plan.path, plan.rtt_ms);
+    if (!co.joiner) {
+        s.opt.session_nonce = co.nonce;
+    }
+    s.ladder_nonce = co.nonce;
+    cfg.port = plan.port;
+    cfg.online = !plan.loopback;
+    cfg.ipv6 = plan.ipv6;
+    cfg.allow_fallback = false;
+    cfg.has_bind = false;
+    *peer = plan.peer;
+    return true;
 }
 
 bool SetupLink(State& s) {
@@ -1216,7 +1343,12 @@ bool SetupLink(State& s) {
     cfg.online = s.opt.online;
     cfg.has_bind = s.opt.has_bind;
     cfg.bind = s.opt.bind_ip;
-    if (!HostAddressOk(s)) {
+    NetAddress ladder_peer;
+    if (s.opt.ladder) {
+        if (!RunLadder(s, cfg, &ladder_peer)) {
+            return false;
+        }
+    } else if (!HostAddressOk(s)) {
         return false;
     }
     if (!s.udp.Open(cfg, &err)) {
@@ -1259,7 +1391,19 @@ bool SetupLink(State& s) {
     info.input_delay = s.opt.window > 0 ? 1 : 2;
     HostLoopConfig lc;
     FillMatchInfo(s, info, lc);
-    if (s.opt.role == Role::Host) {
+    if (s.opt.ladder) {
+        // The ladder wrote the join code (host) and found the other PC (joiner).
+        info.session_nonce = s.ladder_nonce;
+        if (s.opt.role == Role::Host) {
+            lc.peer_address = 1;
+            lc.handshake_timeout_ms = 0;
+            LOG_INFO(Lib_Pad, "jstars netplay: hosting; linked, starting the handshake");
+        } else {
+            s.udp.SetPeer(0, ladder_peer);
+            lc.peer_address = 0;
+            LOG_INFO(Lib_Pad, "jstars netplay: joining; linked, starting the handshake");
+        }
+    } else if (s.opt.role == Role::Host) {
         info.session_nonce = s.opt.session_nonce != 0 ? s.opt.session_nonce : Random64();
         JoinInfo ji;
         // The address the joiner dials: JSTARS_NETPLAY_HOST_IP (the launcher's pick), else the bound adapter.
@@ -1683,6 +1827,8 @@ void Finish(State& s) {
     EndMatchFiles(s, e);
     TraceEnd(s, e, true);
     Glue::ShowEnd(EndLine(e), e.kind != EndKind::LocalQuit);
+    // Lobby session: the return hand-off and a close even when end_exit_s is 0 (first CloseGameAfter wins).
+    AutostartGlue::OnLinkEnded(static_cast<int>(e.kind), e.kind == EndKind::LocalQuit, EndLine(e), s.opt.end_exit_s);
     Glue::CloseGameAfter(s.opt.end_exit_s);
 }
 
@@ -2847,6 +2993,20 @@ void OnResimAudio(Netcore::Frame frame, bool resim, bool predicting, int reader)
     AudioStep(s, static_cast<s64>(frame), resim, reader);
 }
 
+bool Leave() {
+    if (!Enabled()) {
+        return false;
+    }
+    auto& s = Get();
+    if (!s.loop_ready.load(std::memory_order_acquire) || s.phase.load() != Phase::Linked) {
+        return false;
+    }
+    LOG_INFO(Lib_Pad, "jstars netplay: the local player leaves the session");
+    std::lock_guard lk(s.loop_mutex);
+    s.loop->Quit(); // the game thread's next tick ends the match (Finish)
+    return true;
+}
+
 void OnExit() {
     auto& s = Get();
     if (OfflineRecordOn()) {
@@ -2864,9 +3024,16 @@ void OnExit() {
     if (!Profile::NetplayRole(np) || !Enabled()) {
         return;
     }
+    // Stops a ladder still connecting, the relay proxy and the router port mapping; says bye to the meeting server.
+    // Runs after the match notice below would be too late for a ladder that never linked, so it goes first for those;
+    // a linked match keeps its relay until the end notice went out.
     if (!s.loop_ready.load(std::memory_order_acquire)) {
+        Traversal::Shutdown();
         return;
     }
+    struct ShutdownAfter {
+        ~ShutdownAfter() { Traversal::Shutdown(); }
+    } shutdown_after;
     if (s.phase.load() == Phase::Linked) {
         // The player closed the window mid-match: tell the other PC (it ends there at once instead of waiting for
         // the link to time out), and keep the files of this side.

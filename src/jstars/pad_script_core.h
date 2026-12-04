@@ -24,6 +24,9 @@
 //                               op == != < > <= >=) matches at a boundary; zero = the next boundary (as ZERO_WATCH)
 //   fight                       "when" on the fight timer's elapsed-frame counter >= 1 (FIGHT_STATE_MAP.md section 6):
 //                               zero = fight frame 0, a game event identical on both netplay copies
+//   screen <name>               the menu probe (net/menu_probe.h: title press save menu fb charsel) reads that screen
+//                               and it takes input; zero = the next boundary. (A "when" whose spec starts "screen:".)
+// Types: u8 u16 u32 s32 f32, and eoff (a u64 pointer as an offset into eboot.bin, e.g. a vtable).
 // Any gate may end with "max <N>": after N boundaries armed it fires anyway and logs a timeout (the run goes on and the
 // MARK shots show where it went wrong, instead of a silent stall to the runner's timeout).
 #pragma once
@@ -46,6 +49,8 @@ enum class GateKind : std::uint8_t { Plain, Now, Quiet, When };
 
 // The fight timer's elapsed-frame counter (status of the battle timer object), v1.02.
 inline constexpr const char* kFightSpec = "eboot+0x7f1bd0->0xf0->0x10->0x10->0x188->0x80->0x30";
+// "screen <name>" gates: When on the pseudo spec "screen:<name>" (the glue asks the menu probe).
+inline constexpr const char* kScreenSpecPrefix = "screen:";
 
 struct Gate {
     GateKind kind = GateKind::Plain;

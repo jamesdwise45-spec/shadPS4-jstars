@@ -23,6 +23,9 @@ void Init();
 bool Feed(Bridge::Input input);
 /// Picks up answers from background work. Call once per drawn frame.
 void Poll();
+/// After a "return" relaunch that offers a rematch (JSTARS_LOBBY_REMATCH): opens the lobby back into a room with the
+/// same player. Does nothing otherwise, and only once.
+void OpenLobbyRematch();
 /// The model's current view.
 Online::Hub::View View();
 

@@ -1,0 +1,264 @@
+// SPDX-FileCopyrightText: Copyright 2026 jamesdwise45-spec
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// session_save.h -- the shared save of a linked lobby session (LOBBY_REVIEW F3). Both PCs of a lobby match boot from
+// the same save: the HOST's own save, sent once through the meeting Worker. The players' own saves are never read by
+// the linked game and never written: the linked game's save folder is a temporary copy.
+//
+//   host lobby (game)   MakeBlob(<home>/<user>/savedata, serial) -> "save_blob" in Ready / session start (Worker lane:
+//                       optional, at most kMaxBlobChars, held in memory only, deleted when the session starts)
+//   both lobbies (game) the session start carries save_blob -> StashBlob(JSTARS_SESSION_DIR, blob) before writing the
+//                       link hand-off (lobby_handoff.json)
+//   launcher            StartGame: PrepareRoot(previous session folder, ...) reads and deletes the stash, writes the
+//                       files into <user>/jstars/session_save/root and gives the game JSTARS_NETPLAY_SAVE_ROOT=<that>.
+//                       No stash: the copy is removed (a "return" relaunch, an offline start). Join-by-code links use
+//                       the release's minimal save (user/minimal_save) when one is shipped. Launcher start: CleanUp.
+//   game                save_instance.cpp / savedata.cpp: JSTARS_NETPLAY_SAVE_ROOT stands in for <home>/<user>/savedata
+//                       (every user id shares it; only player 1's user saves in this game).
+//
+// Blob = base64(zlib(Pack(files))). Files = everything under <savedata>/<serial>/ except pictures (icon0.png is 32 KB of
+// PNG; without it the save dialog shows the game's own sce_sys/save_data.png). A fresh save is 2 files, ~760 bytes
+// compressed, ~1020 characters of base64.
+//
+// This header is pure (no files, no zlib): the archive, base64 and the path rules. Host test:
+// tests/session_save_test.cpp. Files and zlib: session_save.cpp (in the exe only).
+#ifndef JSTARS_ONLINE_SESSION_SAVE_H
+#define JSTARS_ONLINE_SESSION_SAVE_H
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace JStars::Online::SessionSave {
+
+inline constexpr const char* kEnvSaveRoot = "JSTARS_NETPLAY_SAVE_ROOT";
+inline constexpr const char* kStashFile = "session_save.b64"; // in the lobby game's JSTARS_SESSION_DIR
+inline constexpr size_t kMaxBlobChars = 4096;                 // = the Worker's save_blob limit
+inline constexpr size_t kMaxRawBytes = 1u << 20;              // unpacked, all files
+inline constexpr size_t kMaxFiles = 16;
+inline constexpr size_t kMaxPath = 160;
+inline constexpr char kMagic[4] = {'J', 'S', 'S', '1'};
+
+struct File {
+    std::string path;  // relative, '/' separated: "<serial>/<dir>/<file>"
+    std::string bytes;
+};
+
+// A Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9) in any case, with or without an extension, with or
+// without trailing dots / spaces: "nul", "Com1.txt", "LPT9.a.b", "aux . " all open the device, not a file.
+inline bool WindowsDeviceName(const std::string& part) {
+    std::string base = part.substr(0, part.find('.'));
+    while (!base.empty() && (base.back() == ' ' || base.back() == '.'))
+        base.pop_back();
+    for (char& c : base)
+        if (c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - 'a' + 'A');
+    if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL")
+        return true;
+    return base.size() == 4 && (base.compare(0, 3, "COM") == 0 || base.compare(0, 3, "LPT") == 0) && base[3] >= '1' &&
+           base[3] <= '9';
+}
+
+// A relative path made of plain names: letters, digits, '_', '-', '.', separated by single '/'; no "." or ".."
+// part, no part ending in '.' (Windows drops it: "a." would be "a"), no Windows device name, no drive, no leading
+// '/', at most kMaxPath bytes.
+inline bool SafeRelPath(const std::string& p) {
+    if (p.empty() || p.size() > kMaxPath || p.front() == '/' || p.back() == '/')
+        return false;
+    size_t start = 0;
+    while (start <= p.size()) {
+        size_t end = p.find('/', start);
+        if (end == std::string::npos)
+            end = p.size();
+        const std::string part = p.substr(start, end - start);
+        if (part.empty() || part == "." || part == ".." || part.back() == '.' || part.back() == ' ' ||
+            WindowsDeviceName(part))
+            return false;
+        for (char c : part) {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+                            c == '-' || c == '.';
+            if (!ok)
+                return false;
+        }
+        start = end + 1;
+    }
+    return true;
+}
+
+// Files of the save that travel: no pictures, no emulator markers.
+inline bool Travels(const std::string& rel) {
+    const auto ends = [&](const char* s) {
+        const std::string e(s);
+        if (rel.size() < e.size())
+            return false;
+        for (size_t i = 0; i < e.size(); ++i) {
+            char c = rel[rel.size() - e.size() + i];
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+            if (c != e[i])
+                return false;
+        }
+        return true;
+    };
+    return SafeRelPath(rel) && !ends(".png") && !ends("/corrupted");
+}
+
+inline void PutU32(std::string& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i)
+        out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+}
+
+inline bool GetU32(const std::string& in, size_t& at, uint32_t* v) {
+    if (at > in.size() || in.size() - at < 4)
+        return false;
+    uint32_t r = 0;
+    for (int i = 0; i < 4; ++i)
+        r |= static_cast<uint32_t>(static_cast<unsigned char>(in[at + i])) << (8 * i);
+    at += 4;
+    *v = r;
+    return true;
+}
+
+// "JSS1", u32 count, then per file u32 path length, path, u32 size, bytes (little endian).
+inline std::string Pack(const std::vector<File>& files) {
+    std::string out(kMagic, 4);
+    PutU32(out, static_cast<uint32_t>(files.size()));
+    for (const File& f : files) {
+        PutU32(out, static_cast<uint32_t>(f.path.size()));
+        out += f.path;
+        PutU32(out, static_cast<uint32_t>(f.bytes.size()));
+        out += f.bytes;
+    }
+    return out;
+}
+
+// "" on success, otherwise why the archive was refused.
+inline std::string Unpack(const std::string& in, std::vector<File>* out) {
+    out->clear();
+    if (in.size() < 8 || in.compare(0, 4, std::string(kMagic, 4)) != 0)
+        return "not a save archive";
+    size_t at = 4;
+    uint32_t count = 0;
+    GetU32(in, at, &count);
+    if (count == 0 || count > kMaxFiles)
+        return "bad file count";
+    size_t total = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t plen = 0, size = 0;
+        if (!GetU32(in, at, &plen) || plen > kMaxPath || in.size() - at < plen)
+            return "cut short";
+        File f;
+        f.path = in.substr(at, plen);
+        at += plen;
+        if (!Travels(f.path))
+            return "bad path";
+        for (const File& g : *out)
+            if (g.path.size() == f.path.size() &&
+                std::equal(g.path.begin(), g.path.end(), f.path.begin(), [](char x, char y) {
+                    return (x >= 'A' && x <= 'Z' ? x - 'A' + 'a' : x) == (y >= 'A' && y <= 'Z' ? y - 'A' + 'a' : y);
+                }))
+                return "same path twice"; // Windows names ignore case: "a" and "A" are one file
+        if (!GetU32(in, at, &size) || in.size() - at < size)
+            return "cut short";
+        total += size;
+        if (total > kMaxRawBytes)
+            return "too large";
+        f.bytes = in.substr(at, size);
+        at += size;
+        out->push_back(std::move(f));
+    }
+    if (at != in.size())
+        return "trailing bytes";
+    return {};
+}
+
+inline std::string Base64Encode(const std::string& in) {
+    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((in.size() + 2) / 3 * 4);
+    size_t i = 0;
+    for (; i + 2 < in.size(); i += 3) {
+        const uint32_t v = (static_cast<unsigned char>(in[i]) << 16) | (static_cast<unsigned char>(in[i + 1]) << 8) |
+                           static_cast<unsigned char>(in[i + 2]);
+        out += k[(v >> 18) & 63];
+        out += k[(v >> 12) & 63];
+        out += k[(v >> 6) & 63];
+        out += k[v & 63];
+    }
+    if (i < in.size()) {
+        uint32_t v = static_cast<unsigned char>(in[i]) << 16;
+        if (i + 1 < in.size())
+            v |= static_cast<unsigned char>(in[i + 1]) << 8;
+        out += k[(v >> 18) & 63];
+        out += k[(v >> 12) & 63];
+        out += i + 1 < in.size() ? k[(v >> 6) & 63] : '=';
+        out += '=';
+    }
+    return out;
+}
+
+// Strict: the standard alphabet, padded, no whitespace.
+inline bool Base64Decode(const std::string& in, std::string* out) {
+    out->clear();
+    if (in.empty() || in.size() % 4 != 0)
+        return false;
+    const auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z')
+            return c - 'A';
+        if (c >= 'a' && c <= 'z')
+            return c - 'a' + 26;
+        if (c >= '0' && c <= '9')
+            return c - '0' + 52;
+        if (c == '+')
+            return 62;
+        if (c == '/')
+            return 63;
+        return -1;
+    };
+    for (size_t i = 0; i < in.size(); i += 4) {
+        const bool last = i + 4 == in.size();
+        int v[4];
+        for (int j = 0; j < 4; ++j) {
+            const char c = in[i + j];
+            if (c == '=') {
+                if (!last || j < 2 || (j == 2 && in[i + 3] != '='))
+                    return false;
+                v[j] = 0;
+            } else if ((v[j] = val(c)) < 0) {
+                return false;
+            }
+        }
+        const uint32_t w = (v[0] << 18) | (v[1] << 12) | (v[2] << 6) | v[3];
+        out->push_back(static_cast<char>((w >> 16) & 0xFF));
+        if (in[i + 2] != '=')
+            out->push_back(static_cast<char>((w >> 8) & 0xFF));
+        if (in[i + 3] != '=')
+            out->push_back(static_cast<char>(w & 0xFF));
+    }
+    return true;
+}
+
+// ---- files and zlib (session_save.cpp, exe only) ----
+
+/// The host's blob from its save folder (<home>/<user>/savedata; only <serial>/ travels). "" when there is no save,
+/// it is over kMaxBlobChars, or it cannot be read; *why says which (for the log).
+std::string MakeBlob(const std::filesystem::path& savedata_dir, const std::string& serial, std::string* why);
+/// The lobby game, on session start: keeps the blob for the launcher's relaunch. False: not written.
+bool StashBlob(const std::filesystem::path& session_dir, const std::string& blob);
+/// Blob -> files under `root` (the old copy is removed first). "" on success, otherwise why.
+std::string WriteRoot(const std::string& blob, const std::filesystem::path& root);
+/// The launcher, before starting a game. `prev_session_dir`: the folder of the game that just ended (its stash);
+/// `work`: <user>/jstars/session_save; `minimal`: the release's minimal save folder (holds <serial>/...), used when
+/// `linked` and there is no stash. The stash is always deleted, and only used when `linked`. Returns the save root to give the game, or an empty path (no redirect, and the
+/// old copy is removed). *note: what happened, for the log.
+std::filesystem::path PrepareRoot(const std::filesystem::path& prev_session_dir, const std::filesystem::path& work,
+                                  const std::filesystem::path& minimal, bool linked, std::string* note);
+/// Launcher start: the temporary copy and any stash left in old session folders go.
+void CleanUp(const std::filesystem::path& work, const std::filesystem::path& sessions_dir);
+
+} // namespace JStars::Online::SessionSave
+
+#endif

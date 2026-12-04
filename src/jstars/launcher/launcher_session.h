@@ -63,6 +63,10 @@ inline constexpr std::uint16_t kNetplayPort = 31415;
 /// Everything the game needs to start a linked 1v1. Today these are developer environment
 /// variables read by net/game_link.cpp, net/det_time.cpp, net/load_sync.cpp and
 /// resim/resim_link.cpp; NetplayEnv is the one place that turns a profile into them.
+/// The connection ladder's event lines of an online start, in its session folder (JSTARS_NETPLAY_EVENTS_FILE; the
+/// support bundle collects it).
+inline constexpr const char* kNetEventsFile = "net_events.jsonl";
+
 struct NetplayProfile {
     enum class Role : std::uint8_t { Off, Host, Join };
     Role role = Role::Off;
@@ -70,6 +74,8 @@ struct NetplayProfile {
     std::string host_ip;               // host: the address written into the join code (IPv4)
     std::string code;                  // join: the host's join code
     std::string code_file;             // host: where the game writes its join code (UTF-8 path)
+    std::string status_file;           // both: where the game writes its connection status (traversal/status.h)
+    std::string signal_url;            // both: the meeting server ("" = none)
     // The match settings (both PCs must use the same ones; they are part of the handshake).
     int window = 8;                     // JSTARS_NETPLAY_WINDOW: frames of prediction (0 = none)
     bool det_time = true;               // JSTARS_NETPLAY_DET_TIME

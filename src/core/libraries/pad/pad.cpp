@@ -23,6 +23,7 @@
 #include "jstars/m0/m0.h"
 #include "jstars/overlay/hub_bridge.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/glue/autostart_glue.h"
 #include "jstars/net/host_effects.h"
 #include "jstars/resim/present_gate.h"
 #include "jstars/resim/resim_link.h"
@@ -494,6 +495,20 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
                 pData[i].touchData.touchNum = 0;
             }
         }
+    }
+    if (JStars::Net::AutostartGlue::Enabled()) {
+        // Linked autostart (lobby sessions only): the route's presses go into the local pad (controller 0) and the
+        // player's own pad is masked, before the link below takes this read as this PC's input.
+        auto& all = *Common::Singleton<GameControllers>::Instance();
+        int pad_index = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (all[i] == &controller) {
+                pad_index = i;
+                break;
+            }
+        }
+        const u32 raw = ret_num > 0 ? static_cast<u32>(states[ret_num - 1].buttonsState) : 0u;
+        JStars::Net::AutostartGlue::OnPadRead(pad_index, boundary, pData, result, raw);
     }
     if (JStars::Net::GameLink::Enabled()) {
         // Netplay (developer switch, off by default): both players' synchronized inputs.

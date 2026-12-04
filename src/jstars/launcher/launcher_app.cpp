@@ -6,7 +6,10 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <netfw.h>
 #pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 #else
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -40,6 +43,7 @@
 #include <vector>
 
 #include <SDL3/SDL.h>
+#include <httplib.h>
 #include <imgui.h>
 #include <nlohmann/json.hpp>
 #include <stb_image.h>
@@ -53,6 +57,9 @@
 #include "imgui/renderer/font_stack.h"
 #include "jstars/assets/hub_art_builder.h"
 #include "jstars/assets/hub_art_job.h"
+#include "jstars/online/lobby_handoff.h"
+#include "jstars/launcher/firewall.h"
+#include "jstars/launcher/firewall_prime.h"
 #include "jstars/launcher/game_check.h"
 #include "jstars/launcher/join_check.h"
 #include "jstars/launcher/launcher.h"
@@ -60,6 +67,7 @@
 #include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
 #include "jstars/net/netplay_profile.h"
+#include "jstars/online/session_save.h"
 #include "jstars/mode/mode.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_painter.h"
@@ -357,6 +365,137 @@ DoctorLine CheckGameFiles(const std::string& dir_utf8) {
 }
 
 /// Reads what the game appended to its log since the last call (the log is shared for reading).
+// ---- the firewall prompt before a linked relaunch (firewall_prime.h, LOBBY_REVIEW F10) -----------------------------
+
+#ifdef _WIN32
+/// What Windows Firewall says about this program. Reading needs no admin rights; nothing is changed.
+Firewall::Status QueryFirewall(const fs::path& exe) {
+    Firewall::Status st;
+    const HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninit = SUCCEEDED(ci);
+    INetFwPolicy2* pol = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER,
+                                   __uuidof(INetFwPolicy2), reinterpret_cast<void**>(&pol))) &&
+        pol != nullptr) {
+        long types = 0;
+        pol->get_CurrentProfileTypes(&types);
+        bool any_on = false, any_notify = false;
+        for (const NET_FW_PROFILE_TYPE2 p :
+             {NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC}) {
+            if ((types & p) == 0) {
+                continue;
+            }
+            VARIANT_BOOL on = VARIANT_FALSE, off = VARIANT_TRUE;
+            if (SUCCEEDED(pol->get_FirewallEnabled(p, &on)) && on == VARIANT_TRUE) {
+                any_on = true;
+                if (SUCCEEDED(pol->get_NotificationsDisabled(p, &off)) && off == VARIANT_FALSE) {
+                    any_notify = true;
+                }
+            }
+        }
+        st.enabled = any_on;
+        st.notifications = any_notify;
+        std::error_code ec;
+        const std::wstring want = fs::weakly_canonical(exe, ec).wstring();
+        INetFwRules* rules = nullptr;
+        if (SUCCEEDED(pol->get_Rules(&rules)) && rules != nullptr) {
+            IUnknown* unk = nullptr;
+            if (SUCCEEDED(rules->get__NewEnum(&unk)) && unk != nullptr) {
+                IEnumVARIANT* en = nullptr;
+                if (SUCCEEDED(unk->QueryInterface(__uuidof(IEnumVARIANT), reinterpret_cast<void**>(&en))) &&
+                    en != nullptr) {
+                    st.known = true;
+                    VARIANT v;
+                    VariantInit(&v);
+                    ULONG got = 0;
+                    while (en->Next(1, &v, &got) == S_OK && got == 1) {
+                        if (v.vt == VT_DISPATCH && v.pdispVal != nullptr) {
+                            INetFwRule* r = nullptr;
+                            if (SUCCEEDED(v.pdispVal->QueryInterface(__uuidof(INetFwRule),
+                                                                     reinterpret_cast<void**>(&r))) &&
+                                r != nullptr) {
+                                BSTR app = nullptr;
+                                if (SUCCEEDED(r->get_ApplicationName(&app)) && app != nullptr) {
+                                    if (_wcsicmp(app, want.c_str()) == 0) {
+                                        st.rule = true;
+                                        VARIANT_BOOL on = VARIANT_FALSE;
+                                        NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_OUT;
+                                        NET_FW_ACTION act = NET_FW_ACTION_ALLOW;
+                                        if (SUCCEEDED(r->get_Enabled(&on)) && on == VARIANT_TRUE &&
+                                            SUCCEEDED(r->get_Direction(&dir)) && dir == NET_FW_RULE_DIR_IN &&
+                                            SUCCEEDED(r->get_Action(&act)) && act == NET_FW_ACTION_BLOCK) {
+                                            st.blocked = true;
+                                        }
+                                    }
+                                    SysFreeString(app);
+                                }
+                                r->Release();
+                            }
+                        }
+                        VariantClear(&v);
+                    }
+                    en->Release();
+                }
+                unk->Release();
+            }
+            rules->Release();
+        }
+        pol->Release();
+    }
+    if (uninit) {
+        CoUninitialize();
+    }
+    return st;
+}
+
+/// Opens the match's UDP port on every interface (the next free one if it is taken) and starts a receive, which is
+/// what makes Windows ask. Returns INVALID_SOCKET when it could not.
+SOCKET OpenPrimeSocket() {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return INVALID_SOCKET;
+    }
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        WSACleanup();
+        return INVALID_SOCKET;
+    }
+    BOOL excl = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons(Session::kNetplayPort);
+    if (::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        a.sin_port = 0;
+        if (::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+            closesocket(s);
+            WSACleanup();
+            return INVALID_SOCKET;
+        }
+    }
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    char b[16];
+    recv(s, b, sizeof(b), 0); // nothing arrives; the call is what counts
+    return s;
+}
+
+void ClosePrimeSocket(SOCKET s) {
+    if (s != INVALID_SOCKET) {
+        closesocket(s);
+        WSACleanup();
+    }
+}
+#else
+Firewall::Status QueryFirewall(const fs::path&) {
+    Firewall::Status st; // no firewall prompt outside Windows
+    st.known = true;
+    st.enabled = false;
+    return st;
+}
+#endif
+
 struct LogTail {
     fs::path path;
     std::uintmax_t offset = 0;
@@ -538,7 +677,16 @@ private:
     void Save();
     void ShowPicker();
     void StartCheck(const std::string& picked_utf8);
-    void StartGame(Session::NetplayProfile::Role role = Session::NetplayProfile::Role::Off);
+    void StartGame(Session::NetplayProfile::Role role = Session::NetplayProfile::Role::Off,
+                   const JStars::Online::Lobby::Handoff* lobby = nullptr);
+    bool TakeLobbyHandoff(); // after a game exit: lobby_handoff.json -> relaunch (INGAME_LOBBY_DESIGN 1b)
+    void WatchHandoff();     // a game that wrote its hand-off but does not end is ended by PID (LOBBY_REVIEW F9)
+    void ClearStaleHandoffs();
+    void PollFirewallPrime(); // the firewall prompt before a linked relaunch (firewall_prime.h)
+    void SendBye(const JStars::Online::Lobby::Handoff& link); // tells the Worker this side will not come
+    bool ContinueLink(const JStars::Online::Lobby::Handoff& h);
+    void FrontForChoice();
+    bool pads_up_ = false; // FrontForChoice opened the pads (StartGame lets them go again)
     Session::NetplayProfile NetplayProfileFor(Session::NetplayProfile::Role role) const;
     void WatchGame();
     void PollLink();
@@ -589,6 +737,17 @@ private:
     // an online session: the launcher stays up (code, Connecting) until the match runs
     bool watching_ = false;
     bool stop_requested_ = false;
+    std::string launch_id_;     // JSTARS_LAUNCH_ID of the running game: its hand-off must name it (LOBBY_REVIEW F9)
+    double handoff_seen_ = 0.0; // when the running game's hand-off file appeared (0 = not yet)
+    // the firewall prompt before a linked relaunch (LOBBY_REVIEW F10)
+    Firewall::Prime prime_;
+    bool primed_run_ = false;
+    bool link_blocked_ = false; // the running linked game started while a block rule existed
+    std::optional<JStars::Online::Lobby::Handoff> prime_handoff_;
+    double prime_next_query_ = 0.0;
+#ifdef _WIN32
+    SOCKET prime_socket_ = INVALID_SOCKET;
+#endif
     fs::path code_file_;
     std::vector<LogTail> log_tails_;
     Session::NetplayLog link_;
@@ -596,6 +755,11 @@ private:
     bool text_input_ = false;
     // Check this PC
     std::future<DoctorReport> doctor_;
+    // the connection ladder: the game's status file, the firewall rule
+    fs::path status_file_;
+    double net_t0_ = 0.0;
+    std::future<bool> firewall_check_; // does the rule exist (startup)
+    std::future<bool> firewall_add_;   // the elevated helper ran (after Allow)
 };
 
 void SDLCALL App::OnPicked(void* userdata, const char* const* files, int) {
@@ -613,6 +777,8 @@ void App::LoadState(const char* argv0) {
     settings_path_ = user_ / "jstars" / "launcher.json";
     std::error_code ec;
     fs::create_directories(user_ / "jstars", ec);
+    // a linked session's save copy (and any stash) never outlives the launcher that made it (session_save.h)
+    JStars::Online::SessionSave::CleanUp(user_ / "jstars" / "session_save", user_ / "jstars" / "sessions");
     if (const char* v = std::getenv("JSTARS_ART_DIR"); v != nullptr && *v != '\0') {
         art_dir_ = fs::path(v);
         art_env_ = true;
@@ -635,6 +801,11 @@ void App::LoadState(const char* argv0) {
     if (!note.empty()) {
         LOG_WARNING(Frontend, "jstars launcher: {}", note);
     }
+    // the release's lobby server, beside the exe (the packager fills it in; empty in the source tree)
+    s.release_signal_url =
+        ReleaseSignalUrl(ReadText(exe_.parent_path() / kReleaseDefaultsFile).value_or(std::string()));
+    LOG_INFO(Frontend, "jstars launcher: lobby server: {}",
+             !s.signal_url.empty() ? "launcher.json" : !s.release_signal_url.empty() ? "release default" : "none");
     bool folder_gone = false;
     if (!s.game_dir.empty() && !Exists(FromUtf8(s.game_dir) / "eboot.bin")) {
         s.game_dir.clear();
@@ -653,7 +824,13 @@ void App::LoadState(const char* argv0) {
     }
     c.online_available = flavor != "tb0";
     c.check_code = &JoinCheck;
+    if (const char* l = std::getenv("JSTARS_NETPLAY_LADDER"); l == nullptr || std::string_view(l) != "0") {
+        c.ladder = true;
+    }
     model_ = std::make_unique<Model>(s, c);
+    if (c.online_available && c.ladder) {
+        firewall_check_ = std::async(std::launch::async, [] { return !Firewall::RuleExists(); });
+    }
     if (folder_gone) {
         model_->Notice("The game folder chosen before can't be found. Choose it again.");
     }
@@ -920,8 +1097,44 @@ void App::Handle(Action a) {
             SDL_KillProcess(game_, true);
         }
         break;
+    case Action::LinkAnyway:
+        if (prime_handoff_) {
+            const JStars::Online::Lobby::Handoff h = *prime_handoff_;
+            prime_handoff_.reset();
+            LOG_INFO(Frontend, "jstars launcher: firewall block rule present; linked relaunch anyway");
+            link_blocked_ = true;
+            using Role = Session::NetplayProfile::Role;
+            StartGame(h.host ? Role::Host : Role::Join, &h);
+        }
+        break;
+    case Action::LinkCheck:
+        if (prime_handoff_) {
+            const JStars::Online::Lobby::Handoff h = *prime_handoff_;
+            prime_handoff_.reset();
+            ContinueLink(h);
+        }
+        break;
+    case Action::LinkBack:
+        if (prime_handoff_) {
+            // the other player is told at once (bye), and this player goes back to the in-game lobby
+            const JStars::Online::Lobby::Handoff link = *prime_handoff_;
+            prime_handoff_.reset();
+            LOG_INFO(Frontend, "jstars launcher: firewall block rule present; the player went back");
+            SendBye(link);
+            const JStars::Online::Lobby::Handoff back =
+                JStars::Online::Lobby::back_to_lobby(link, Firewall::BackReason());
+            StartGame(Session::NetplayProfile::Role::Off, &back);
+        }
+        break;
     case Action::RunDoctor:
         StartDoctor();
+        break;
+    case Action::AllowFirewall:
+        if (!firewall_add_.valid()) {
+            model_->SetBusy("Waiting for Windows to confirm...");
+            const std::string exe = Utf8(exe_);
+            firewall_add_ = std::async(std::launch::async, [exe] { return Firewall::AddRule(exe); });
+        }
         break;
     }
     if (model_->WantsAddresses()) {
@@ -964,6 +1177,10 @@ Session::NetplayProfile App::NetplayProfileFor(Session::NetplayProfile::Role rol
         p.code_file = Utf8(code_file_);
     } else if (role == Session::NetplayProfile::Role::Join) {
         p.code = model_->JoinCode();
+    }
+    if (role != Session::NetplayProfile::Role::Off) {
+        p.status_file = Utf8(status_file_);
+        p.signal_url = EffectiveSignalUrl(model_->GetSettings()); // launcher.json, else the release default
     }
     return p;
 }
@@ -1044,6 +1261,16 @@ void App::PollJobs() {
             bundle_thread_.join();
         }
         model_->BundleMade(bundle_result_.path, bundle_result_.error);
+    }
+    if (firewall_check_.valid() &&
+        firewall_check_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        model_->SetFirewallNeeded(firewall_check_.get());
+    }
+    if (firewall_add_.valid() && firewall_add_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        const bool ok = firewall_add_.get();
+        LOG_INFO(Frontend, "jstars launcher: firewall rule {}", ok ? "added" : "not added");
+        model_->SetBusy("");
+        Handle(model_->FirewallDone(ok));
     }
     if (doctor_.valid() && doctor_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         const DoctorReport r = doctor_.get();
@@ -1214,8 +1441,9 @@ void App::PaintPreparing() {
     p.Text(std::to_string(secs) + " s", 1800, 550, 32, kDim, 1.0f);
 }
 
-void App::StartGame(Session::NetplayProfile::Role role) {
+void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lobby::Handoff* lobby) {
     using Role = Session::NetplayProfile::Role;
+    const bool lobby_link = lobby != nullptr && lobby->kind == JStars::Online::Lobby::HandoffKind::Link;
     const Settings& s = model_->GetSettings();
     const fs::path game_dir = FromUtf8(s.game_dir);
     const fs::path eboot = game_dir / "eboot.bin";
@@ -1235,19 +1463,39 @@ void App::StartGame(Session::NetplayProfile::Role role) {
     session_.record_perf = s.record_perf;
     session_.mode = Mode::Key(s.mode);
     session_.netplay = role == Role::Host ? "host" : role == Role::Join ? "join" : "";
+    // the shared save of a linked session (session_save.h): the lobby game that just ended left the host's save in
+    // its session folder; a linked start runs on a copy of it, every other start removes the copy
+    std::string save_note;
+    const fs::path save_root = JStars::Online::SessionSave::PrepareRoot(
+        session_dir_, user_ / "jstars" / "session_save", root_ / "user" / "minimal_save", role != Role::Off,
+        &save_note);
+    LOG_INFO(Frontend, "jstars launcher: save: {}", save_note);
     session_dir_ = sessions / Session::Stamp(session_.started);
     std::error_code ec;
     fs::create_directories(session_dir_, ec);
     session_since_ = fs::file_time_type::clock::now();
     code_file_ = session_dir_ / "join_code.txt";
     fs::remove(code_file_, ec);
-    const Session::NetplayProfile profile = NetplayProfileFor(role);
+    fs::remove(session_dir_ / JStars::Online::Lobby::kHandoffFile, ec);
+    launch_id_ = RandomId();
+    handoff_seen_ = 0.0;
+    status_file_ = session_dir_ / "net_status.txt";
+    fs::remove(status_file_, ec);
+    net_t0_ = Now();
+    Session::NetplayProfile profile = NetplayProfileFor(role);
+    if (lobby_link) {
+        // the lobby's room: no address and no join code; the connection ladder meets the other PC through the
+        // session id (LOBBY_ROOMS_API "The linked relaunch")
+        profile.host_ip.clear();
+        profile.code = "lobby";
+    }
     if (role != Role::Off && profile.window > 0 && profile.fightstate.empty()) {
         LOG_WARNING(Frontend, "jstars launcher: no fight-state region list for the online match yet");
     }
 
     SDL_Environment* env = SDL_CreateEnvironment(true);
     SDL_SetEnvironmentVariable(env, "JSTARS_SESSION_DIR", Utf8(session_dir_).c_str(), true);
+    SDL_SetEnvironmentVariable(env, JStars::Online::Lobby::kEnvLaunchId, launch_id_.c_str(), true);
     if (s.record_perf) {
         SDL_SetEnvironmentVariable(env, "JSTARS_PERF_FILE", Utf8(session_dir_ / "perf.csv").c_str(),
                                    true);
@@ -1288,6 +1536,32 @@ void App::StartGame(Session::NetplayProfile::Role role) {
     } else {
         netplay_env.emplace_back(JStars::Net::Profile::kProfileVar, std::string());
     }
+    // the meeting Worker for the lobby (rooms) and the connection ladder; the install id when launcher.json has one
+    if (const std::string& url = EffectiveSignalUrl(s); !url.empty()) {
+        netplay_env.emplace_back(JStars::Online::Lobby::kEnvSignal, url);
+    }
+    if (!s.install_id.empty()) {
+        netplay_env.emplace_back("JSTARS_INSTALL_ID", s.install_id);
+    }
+    // the connection ladder's events of every online start, beside the session's logs (the support bundle takes it)
+    netplay_env.emplace_back("JSTARS_NETPLAY_EVENTS_FILE",
+                             role != Role::Off ? Utf8(session_dir_ / Session::kNetEventsFile) : std::string());
+    if (lobby != nullptr) {
+        // the lobby's own variables last, so they win (role, nonce, sid, autostart, lobby open / reason)
+        for (auto& kv : JStars::Online::Lobby::handoff_env(*lobby)) {
+            netplay_env.emplace_back(std::move(kv));
+        }
+    } else {
+        for (const char* k : {JStars::Online::Lobby::kEnvNonce, JStars::Online::Lobby::kEnvSid,
+                              JStars::Online::Lobby::kEnvAutostart, JStars::Online::Lobby::kEnvLobbySession,
+                              JStars::Online::Lobby::kEnvLobbyRoom, JStars::Online::Lobby::kEnvLobbyOpen,
+                              JStars::Online::Lobby::kEnvLobbyReason, JStars::Online::Lobby::kEnvLobbyRematch,
+                              "JSTARS_LOBBY_PEER"}) {
+            netplay_env.emplace_back(k, std::string());
+        }
+    }
+    // the linked session's shared save (session_save.h)
+    netplay_env.emplace_back(JStars::Online::SessionSave::kEnvSaveRoot, save_root.empty() ? "" : Utf8(save_root));
     for (const auto& [key, value] : netplay_env) {
         if (value.empty()) {
             SDL_UnsetEnvironmentVariable(env, key.c_str());
@@ -1305,6 +1579,7 @@ void App::StartGame(Session::NetplayProfile::Role role) {
     // The game opens the pads itself; the launcher lets go of them while it runs.
     ClosePads();
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    pads_up_ = false;
     game_ = SDL_CreateProcessWithProperties(props);
     SDL_DestroyProperties(props);
     SDL_DestroyEnvironment(env);
@@ -1323,7 +1598,11 @@ void App::StartGame(Session::NetplayProfile::Role role) {
     stop_requested_ = false;
     link_ = {};
     log_tails_.clear();
-    if (role != Role::Off) {
+    if (lobby != nullptr) {
+        // a lobby relaunch: the game draws its own Connecting cover; the launcher stays out of sight and
+        // reads the next hand-off when this game ends
+        SDL_HideWindow(window_);
+    } else if (role != Role::Off) {
         // stay up: the host copies the code here, the joiner sees Connecting and the reason if
         // the link does not come up
         const fs::path logs = Common::FS::GetUserPath(Common::FS::PathType::LogDir);
@@ -1356,6 +1635,11 @@ void App::PollLink() {
             }
         }
     }
+    if (!session_.netplay.empty()) {
+        if (const auto text = ReadText(status_file_)) {
+            model_->SetNetStatus(JStars::Net::Traversal::ParseNetStatus(*text), static_cast<int>(Now() - net_t0_));
+        }
+    }
     for (auto& t : log_tails_) {
         const std::string text = t.Read();
         if (!text.empty()) {
@@ -1379,6 +1663,7 @@ void App::WatchGame() {
         OnGameExit(code);
         return;
     }
+    WatchHandoff();
     PollLink();
 }
 
@@ -1389,6 +1674,7 @@ void App::WaitForGame() {
     }
     int code = 0;
     if (!SDL_WaitProcess(game_, false, &code)) {
+        WatchHandoff();
         SDL_Delay(100);
         return;
     }
@@ -1397,7 +1683,192 @@ void App::WaitForGame() {
     OnGameExit(code);
 }
 
+void App::WatchHandoff() {
+    namespace LB = JStars::Online::Lobby;
+    if (game_ == nullptr || stop_requested_) {
+        return;
+    }
+    if (handoff_seen_ == 0.0) {
+        std::error_code ec;
+        if (fs::exists(session_dir_ / LB::kHandoffFile, ec)) {
+            handoff_seen_ = Now();
+            LOG_INFO(Frontend, "jstars launcher: lobby hand-off written; waiting for the game to end");
+        }
+        return;
+    }
+    if (Now() - handoff_seen_ >= static_cast<double>(LB::kQuitGraceMs) / 1000.0) {
+        // shutdown hangs must not strand the player (the other side waits): end it by PID. The save write was
+        // already finished before the game wrote the file.
+        LOG_WARNING(Frontend, "jstars launcher: the game did not end {} s after its lobby hand-off; ending it",
+                    LB::kQuitGraceMs / 1000);
+        SDL_KillProcess(game_, true);
+        handoff_seen_ = Now() + 3600.0; // once
+    }
+}
+
+// Hand-off files left by a launcher that died between write and read: never read, removed at start (LOBBY_REVIEW F9).
+void App::ClearStaleHandoffs() {
+    std::error_code ec;
+    const fs::path sessions = user_ / "jstars" / "sessions";
+    for (auto it = fs::directory_iterator(sessions, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code e2;
+        fs::remove(it->path() / JStars::Online::Lobby::kHandoffFile, e2);
+    }
+}
+
+int64_t SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+bool App::TakeLobbyHandoff() {
+    namespace LB = JStars::Online::Lobby;
+    const fs::path file = session_dir_ / LB::kHandoffFile;
+    const auto text = ReadText(file);
+    if (!text) {
+        return false;
+    }
+    std::error_code ec;
+    fs::remove(file, ec); // used once
+    LB::Handoff h;
+    if (const std::string why = LB::parse_handoff(*text, launch_id_, SteadyMs(), &h); !why.empty()) {
+        LOG_ERROR(Frontend, "jstars launcher: lobby hand-off refused: {}", why);
+        return false;
+    }
+    const LB::Mode mine = model_->GetSettings().mode == Mode::Mode::Enhanced ? LB::Mode::Enhanced : LB::Mode::Base;
+    // The game is this same exe, so its build always matches; only the mode can differ.
+    if (const std::string why = LB::handoff_refusal(h, mine); !why.empty()) {
+        LOG_ERROR(Frontend, "jstars launcher: lobby hand-off refused (mode)");
+        model_->Notice(why);
+        return false;
+    }
+    using Role = Session::NetplayProfile::Role;
+    if (h.kind == LB::HandoffKind::Link) {
+        if (model_->GetSettings().online && model_->FirewallAskDue()) {
+            // the first online action of this PC: the launcher's one "Allow J-Stars through Windows Firewall?"
+            // question (one UAC prompt), as before a first Host / Join; then ContinueLink (Action::LinkCheck)
+            prime_handoff_ = h;
+            FrontForChoice();
+            Handle(model_->AskFirewallBefore(Action::LinkCheck));
+            return true;
+        }
+        return ContinueLink(h);
+    } else {
+        LOG_INFO(Frontend, "jstars launcher: lobby hand-off: back to the lobby");
+        if (link_blocked_ || QueryFirewall(exe_).blocked) {
+            h.reason = Firewall::WithBlockHint(h.reason, true);
+        }
+        link_blocked_ = false;
+        StartGame(Role::Off, &h);
+    }
+    return game_ != nullptr;
+}
+
+// The fallback checks before a linked relaunch (firewall_prime.h): a block rule -> one message (Try anyway / Back);
+// no rule yet (the player chose "Not now", or the rule went away) -> the port opened with the launcher in front; then
+// the relaunch. True when the game started or a choice / wait is pending.
+bool App::ContinueLink(const JStars::Online::Lobby::Handoff& h) {
+    using Role = Session::NetplayProfile::Role;
+    {
+        const Firewall::Plan plan = Firewall::Decide(model_->GetSettings().online, QueryFirewall(exe_), primed_run_);
+        LOG_INFO(Frontend, "jstars launcher: firewall before the linked relaunch: {} ({})",
+                 plan.decision == Firewall::Decision::Prime ? "ask now" : "skip", plan.why);
+        if (plan.decision == Firewall::Decision::Blocked) {
+            // one clear message in the launcher's own page; the player decides, the rule is never touched
+            prime_handoff_ = h;
+            FrontForChoice();
+            model_->FirewallBlocked();
+            return true; // Action::LinkAnyway / LinkBack decide
+        }
+#ifdef _WIN32
+        if (plan.decision == Firewall::Decision::Prime) {
+            prime_socket_ = OpenPrimeSocket();
+            if (prime_socket_ != INVALID_SOCKET) {
+                // the launcher in front, the port open: Windows' own prompt shows over this window
+                prime_handoff_ = h;
+                prime_.Start(Now());
+                prime_next_query_ = Now() + 0.5;
+                model_->SetBusy(Firewall::PromptText());
+                SDL_ShowWindow(window_);
+                SDL_RaiseWindow(window_);
+                return true; // PollFirewallPrime relaunches
+            }
+            LOG_WARNING(Frontend, "jstars launcher: the port for the firewall prompt could not be opened");
+        }
+#endif
+        LOG_INFO(Frontend, "jstars launcher: lobby hand-off: linked relaunch as {}", h.host ? "host" : "join");
+        StartGame(h.host ? Role::Host : Role::Join, &h);
+    }
+    return game_ != nullptr;
+}
+
+// The launcher comes to the front for a choice between two games (pads open once, window up).
+void App::FrontForChoice() {
+    if (!pads_up_) {
+        SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+        OpenPads();
+        pads_up_ = true;
+    }
+    SDL_ShowWindow(window_);
+    SDL_RaiseWindow(window_);
+}
+
+void App::SendBye(const JStars::Online::Lobby::Handoff& link) {
+    JStars::Online::Lobby::Request req;
+    // the launcher's own Worker (launcher.json or the release's), never one from the hand-off
+    const std::string base = EffectiveSignalUrl(model_->GetSettings());
+    if (base.empty() || !JStars::Online::Lobby::req_bye(link, &req)) {
+        LOG_WARNING(Frontend, "jstars launcher: no bye sent (no lobby server or no session)");
+        return;
+    }
+    // a short background call: the relaunch does not wait for it
+    std::thread([base, req] {
+        httplib::Client cli(base);
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(5, 0);
+        cli.set_write_timeout(5, 0);
+        const httplib::Headers headers{{"User-Agent", "jstars-launcher/1"}};
+        const auto res = cli.Post(req.path, headers, req.body, "application/json");
+        LOG_INFO(Frontend, "jstars launcher: bye sent ({})", res ? std::to_string(res->status) : "no answer");
+    }).detach();
+}
+
+void App::PollFirewallPrime() {
+    if (!prime_.Active()) {
+        return;
+    }
+    bool rule = false;
+    if (Now() >= prime_next_query_) {
+        prime_next_query_ = Now() + 0.5;
+        rule = QueryFirewall(exe_).rule;
+    }
+    if (!prime_.Step(Now(), rule)) {
+        return;
+    }
+#ifdef _WIN32
+    ClosePrimeSocket(prime_socket_);
+    prime_socket_ = INVALID_SOCKET;
+#endif
+    primed_run_ = true;
+    model_->SetBusy("");
+    LOG_INFO(Frontend, "jstars launcher: firewall prompt {}; linked relaunch",
+             prime_.Answered() ? "answered" : "not answered in 30 s");
+    if (!prime_handoff_) {
+        return;
+    }
+    const JStars::Online::Lobby::Handoff h = *prime_handoff_;
+    prime_handoff_.reset();
+    using Role = Session::NetplayProfile::Role;
+    StartGame(h.host ? Role::Host : Role::Join, &h);
+}
+
 void App::OnGameExit(int code) {
+    {
+        // the linked game's save copy goes with it (a lobby relaunch rebuilds it from the stash in StartGame)
+        std::error_code ec;
+        fs::remove_all(user_ / "jstars" / "session_save", ec);
+    }
     session_.ended = Session::Clock::now();
     session_.exit_code = code;
     const int logs = Session::CollectLogs(Common::FS::GetUserPath(Common::FS::PathType::LogDir),
@@ -1406,6 +1877,10 @@ void App::OnGameExit(int code) {
     Session::Prune(user_ / "jstars" / "sessions", model_->GetSettings().keep_sessions);
     LOG_INFO(Frontend, "jstars launcher: game ended, exit {} ({} log files kept)",
              Session::ExitHex(session_.exit_code), logs);
+    // a fresh hand-off of this launch counts whatever the exit code (a crash in shutdown, or ended by PID above)
+    if (!stop_requested_ && TakeLobbyHandoff()) {
+        return; // the next game of the lobby session is starting
+    }
     SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     OpenPads();
     SDL_ShowWindow(window_);
@@ -1418,8 +1893,10 @@ void App::OnGameExit(int code) {
         if (const auto text = ReadText(session_dir_ / "shad_log.txt")) {
             MergeLog(link_, Session::ScanNetplayLog(*text));
         }
-        const std::string why =
-            Session::NetplayEndText(link_, Mode::Name(model_->GetSettings().mode));
+        const std::string why = Firewall::WithBlockHint(
+            Session::NetplayEndText(link_, Mode::Name(model_->GetSettings().mode)),
+            link_blocked_ || QueryFirewall(exe_).blocked);
+        link_blocked_ = false;
         LOG_INFO(Frontend, "jstars launcher: online session ended (linked {}, reason given {})",
                  link_.linked, !why.empty());
         model_->SetLink(link_);
@@ -1532,6 +2009,7 @@ int App::Run(const char* argv0) {
     ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
     ImGui_ImplSDLRenderer3_Init(renderer_);
     Art::SetImageLoader(LoadSdlImage);
+    ClearStaleHandoffs();
 
     while (!quit_) {
         if (game_ != nullptr && !watching_) {
@@ -1554,6 +2032,7 @@ int App::Run(const char* argv0) {
                 SDL_StopTextInput(window_);
             }
         }
+        PollFirewallPrime();
         PollJobs();
         EnsureArt();
         ImGui_ImplSDLRenderer3_NewFrame();
@@ -1575,6 +2054,12 @@ int App::Run(const char* argv0) {
     }
     if (doctor_.valid()) {
         doctor_.wait();
+    }
+    if (firewall_check_.valid()) {
+        firewall_check_.wait();
+    }
+    if (firewall_add_.valid()) {
+        firewall_add_.wait();
     }
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();

@@ -1,0 +1,366 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// autostart_core_test.cpp -- the linked autostart's route over a toy front end that behaves like the game's: logos and
+// an opening movie (skippable by a press after a while), loads with guest file reads, fade-ins that drop early presses,
+// a main menu and the Free Battle dialog with cursors, screens off the route, character select with "2P join".
+// Two Routes (host = player 1, joiner = player 2) feed ONE toy game through a link of `delay` boundaries, as the
+// netplay input stream does on both PCs. Checked:
+//   * probe mode reaches character select with player 2 joined and hands over, with and without a cursor probe;
+//   * a press the game drops (fade, a lost press) is repeated; a screen off the route is backed out of;
+//   * nothing is pressed on a screen that is not ready, and no press of one screen lands on the next;
+//   * the joiner never navigates; masks stay on until Done / Failed; give-ups (timeout, stuck) unmask;
+//   * timeline mode (no probe) reaches character select on the same toy game;
+//   * ParseTarget.
+
+#include <cstdio>
+#include <deque>
+#include <string>
+
+#include "jstars/net/autostart_core.h"
+#include "jstars/netcore/tests/check.h"
+
+using namespace JStars::Net;
+using namespace JStars::Net::Autostart;
+using MenuProbe::Screen;
+
+namespace {
+
+// ---- toy front end ---------------------------------------------------------------------------------------------
+
+struct ToyOptions {
+    int logos = 600;          // boundaries of logos (no skip)
+    int movie = 1000;         // opening movie; a P1 press skips it after `movie_skip_after`
+    int movie_skip_after = 60;
+    bool movie_skippable = true;
+    int load = 50;            // each load: a file read every 4 boundaries
+    int fade = 40;            // fade-in: presses dropped
+    int drop_first_title = 0; // the first N accepted-looking presses on Title are lost
+    bool menu_wraps = false;
+    int menu_items = 7;
+    bool start_cursor_1 = false; // main menu opens with the cursor on item 1 (remembered cursor)
+};
+
+struct Toy {
+    enum class S { Logos, Movie, Load, Title, Press, Save, Menu, Fb, Charsel, Other };
+    ToyOptions o;
+    S s = S::Logos;
+    S after_load = S::Title;
+    int t = 0;           // boundaries on this state
+    int cursor = 0;
+    bool p2_joined = false;
+    uint64_t reads = 0;
+    uint16_t prev1 = 0, prev2 = 0;
+    int dropped = 0;
+    int dropped_join = 0;
+    int presses_not_ready = 0; // presses made on a screen still fading in (the route must not make them)
+    int other_visits = 0;
+    S other_from = S::Menu;
+    std::string history;
+
+    void Go(S n) {
+        s = n;
+        t = 0;
+        history += Name(n);
+        history += ' ';
+    }
+    void Load(S n) {
+        after_load = n;
+        Go(S::Load);
+    }
+    static const char* Name(S n) {
+        switch (n) {
+        case S::Logos: return "logos";
+        case S::Movie: return "movie";
+        case S::Load: return "load";
+        case S::Title: return "title";
+        case S::Press: return "press";
+        case S::Save: return "save";
+        case S::Menu: return "menu";
+        case S::Fb: return "fb";
+        case S::Charsel: return "charsel";
+        case S::Other: return "other";
+        }
+        return "?";
+    }
+    bool Ready() const {
+        return s != S::Logos && s != S::Movie && s != S::Load && t >= o.fade;
+    }
+    // One boundary with both players' inputs (as the link delivers them).
+    void Tick(uint16_t p1, uint16_t p2) {
+        const uint16_t e1 = p1 & ~prev1, e2 = p2 & ~prev2;
+        prev1 = p1;
+        prev2 = p2;
+        ++t;
+        const bool menu_screen = s != S::Logos && s != S::Movie && s != S::Load;
+        if (menu_screen && !Ready() && (e1 | e2) != 0) {
+            ++presses_not_ready;
+        }
+        switch (s) {
+        case S::Logos:
+            if (t % 8 == 0) ++reads;
+            if (t >= o.logos) Go(S::Movie);
+            break;
+        case S::Movie:
+            if (t % 8 == 0) ++reads; // streaming
+            if (t >= o.movie || (o.movie_skippable && t >= o.movie_skip_after && (e1 & kCross))) Load(S::Title);
+            break;
+        case S::Load:
+            if (t % 4 == 0) ++reads;
+            if (t >= o.load) {
+                Go(after_load);
+                if (after_load == S::Menu) cursor = o.start_cursor_1 ? 1 : 0;
+                if (after_load == S::Fb) cursor = 0;
+            }
+            break;
+        case S::Title:
+            if (Ready() && (e1 & kCross)) {
+                if (dropped < o.drop_first_title) { ++dropped; break; }
+                Load(S::Press);
+            }
+            break;
+        case S::Press:
+            if (Ready() && (e1 & kCross)) Load(S::Save);
+            break;
+        case S::Save:
+            if (Ready() && (e1 & kCross)) Load(S::Menu);
+            break;
+        case S::Menu:
+            if (!Ready()) break;
+            if (e1 & kDown) cursor = o.menu_wraps ? (cursor + 1) % o.menu_items : std::min(cursor + 1, o.menu_items - 1);
+            if (e1 & kUp) cursor = std::max(cursor - 1, 0);
+            if (e1 & kCross) {
+                if (cursor == 3) Load(S::Fb);
+                else { other_from = S::Menu; ++other_visits; Load(S::Other); }
+            }
+            break;
+        case S::Fb:
+            if (!Ready()) break;
+            if (e1 & kDown) cursor = std::min(cursor + 1, 1);
+            if (e1 & kUp) cursor = std::max(cursor - 1, 0);
+            if (e1 & kCross) {
+                if (cursor == 1) Load(S::Charsel);
+                else { other_from = S::Fb; ++other_visits; Load(S::Other); }
+            }
+            break;
+        case S::Other:
+            if (Ready() && (e1 & kCircle)) Load(other_from);
+            break;
+        case S::Charsel:
+            if (Ready() && (e2 & kCross)) {
+                if (dropped_join < drop_first_join) { ++dropped_join; break; }
+                p2_joined = true;
+            }
+            break;
+        }
+    }
+    bool join_probe = true;
+    int drop_first_join = 0;
+    MenuProbe::Reading Probe(bool cursor_probe) const {
+        MenuProbe::Reading r;
+        switch (s) {
+        case S::Title: r.screen = Screen::Title; break;
+        case S::Press: r.screen = Screen::Press; break;
+        case S::Save: r.screen = Screen::Save; break;
+        case S::Menu: r.screen = Screen::Menu; break;
+        case S::Fb: r.screen = Screen::Fb; break;
+        case S::Charsel: r.screen = Screen::Charsel; break;
+        default: r.screen = Screen::Unknown; break;
+        }
+        r.ready = Ready();
+        if (cursor_probe && (s == S::Menu || s == S::Fb)) r.cursor = cursor;
+        if (join_probe && s == S::Charsel) r.joined = p2_joined;
+        return r;
+    }
+};
+
+struct Result {
+    bool host_done = false, join_done = false;
+    bool host_failed = false, join_failed = false;
+    uint64_t done_at = 0;
+    bool joined = false;
+    bool join_navigated = false;      // the joiner pressed anything before character select
+    bool mask_dropped_early = false;  // a route unmasked while still running
+    int presses_not_ready = 0;
+    int other_visits = 0;
+    std::string history, fail;
+};
+
+Result Run(const ToyOptions& to, bool probe, bool cursor_probe, int delay = 4, int64_t limit = 20000,
+           Tuning tune = {}, bool join_probe = true, int drop_first_join = 0) {
+    Toy g;
+    g.o = to;
+    g.join_probe = join_probe;
+    g.drop_first_join = drop_first_join;
+    MenuProbe::Config cfg; // targets 3 / 1 by default
+    Route host(Role::Host, probe, cfg, tune), join(Role::Join, probe, cfg, tune);
+    std::deque<uint16_t> q1(delay, 0), q2(delay, 0); // the link's input delay
+    Result r;
+    for (int64_t b = 0; b < limit; ++b) {
+        Observation ob;
+        ob.boundary = static_cast<uint64_t>(b);
+        ob.file_reads = g.reads;
+        ob.reading = g.Probe(cursor_probe);
+        const Output oh = host.Step(ob);
+        const Output oj = join.Step(ob);
+        if (oj.buttons != 0 && g.s != Toy::S::Charsel) r.join_navigated = true;
+        if ((!oh.mask && !host.Finished()) || (!oj.mask && !join.Finished())) r.mask_dropped_early = true;
+        q1.push_back(oh.buttons);
+        q2.push_back(oj.buttons);
+        g.Tick(q1.front(), q2.front());
+        q1.pop_front();
+        q2.pop_front();
+        if (host.Finished() && join.Finished()) {
+            r.done_at = static_cast<uint64_t>(b);
+            break;
+        }
+    }
+    r.host_done = host.GetPhase() == Phase::Done;
+    r.join_done = join.GetPhase() == Phase::Done;
+    r.host_failed = host.GetPhase() == Phase::Failed;
+    r.join_failed = join.GetPhase() == Phase::Failed;
+    r.fail = host.FailReason() + "|" + join.FailReason();
+    r.joined = g.p2_joined;
+    r.presses_not_ready = g.presses_not_ready;
+    r.other_visits = g.other_visits;
+    r.history = g.history;
+    return r;
+}
+
+void ExpectCharsel(const Result& r, const char* what) {
+    CHECK(r.host_done && r.join_done, "%s: both done (fail: %s; screens: %s)", what, r.fail.c_str(),
+          r.history.c_str());
+    CHECK(r.joined, "%s: player 2 joined on character select", what);
+    CHECK(!r.join_navigated, "%s: the joiner never navigates", what);
+    CHECK(!r.mask_dropped_early, "%s: pads masked until the route ends", what);
+}
+
+void TestParseTarget() {
+    Target t;
+    CHECK(ParseTarget(nullptr, &t) && t == Target::Off, "unset");
+    CHECK(ParseTarget("", &t) && t == Target::Off, "empty");
+    CHECK(ParseTarget("0", &t) && t == Target::Off, "0");
+    CHECK(ParseTarget("off", &t) && t == Target::Off, "off");
+    CHECK(ParseTarget("charsel", &t) && t == Target::Charsel, "charsel");
+    CHECK(!ParseTarget("fight", &t) && t == Target::Off, "unknown -> off, false");
+}
+
+void TestProbeBasic() {
+    for (int cursor = 0; cursor < 2; ++cursor) {
+        for (int delay : {0, 2, 8}) {
+            const Result r = Run(ToyOptions{}, true, cursor == 1, delay);
+            char what[64];
+            std::snprintf(what, sizeof(what), "probe cursor=%d delay=%d", cursor, delay);
+            ExpectCharsel(r, what);
+            CHECK(r.presses_not_ready == 0, "%s: no press while a screen fades in (%d)", what, r.presses_not_ready);
+            CHECK(r.other_visits == 0, "%s: never off the route", what);
+            RESULT(what, "%llu", static_cast<unsigned long long>(r.done_at));
+        }
+    }
+}
+
+void TestProbeSkipsMovie() {
+    ToyOptions o;
+    const Result skip = Run(o, true, true);
+    o.movie_skippable = false;
+    const Result noskip = Run(o, true, true);
+    ExpectCharsel(skip, "movie skippable");
+    ExpectCharsel(noskip, "movie not skippable");
+    CHECK(skip.done_at + 800 < noskip.done_at, "boot taps skip the movie (%llu vs %llu)",
+          static_cast<unsigned long long>(skip.done_at), static_cast<unsigned long long>(noskip.done_at));
+}
+
+void TestProbeLostPress() {
+    ToyOptions o;
+    o.drop_first_title = 2;
+    const Result r = Run(o, true, true);
+    ExpectCharsel(r, "two lost title presses");
+    o.drop_first_title = 50; // never reacts
+    const Result f = Run(o, true, true);
+    CHECK(f.host_failed, "host gives up on a dead screen (%s)", f.fail.c_str());
+    CHECK(f.join_failed, "the joiner gives up too (its own timeout)");
+    CHECK(f.host_failed && f.fail.find("title") != std::string::npos, "reason names the screen: %s", f.fail.c_str());
+}
+
+void TestProbeCursor() {
+    ToyOptions o;
+    o.start_cursor_1 = true; // remembered cursor: counted moves overshoot, the cursor probe does not
+    const Result with = Run(o, true, true);
+    ExpectCharsel(with, "cursor probe, cursor starts on 1");
+    CHECK(with.other_visits == 0, "cursor probe: straight to Free Battle");
+    // Without a cursor probe the 3 counted DOWNs land on item 4: the route sees a screen off the route, backs out
+    // with Circle, then counts again from wherever the game left the cursor. It must at least not hang and must
+    // hand over (Done or Failed) within the timeout.
+    Tuning t;
+    t.timeout = 20000;
+    const Result without = Run(o, true, false, 4, 30000, t);
+    CHECK((without.host_done || without.host_failed), "no cursor probe: route ends (%s)", without.history.c_str());
+    CHECK(without.other_visits >= 1, "no cursor probe: went off the route once");
+}
+
+void TestProbeJoin() {
+    const Result lost = Run(ToyOptions{}, true, true, 4, 20000, Tuning{}, true, 2);
+    ExpectCharsel(lost, "two lost join presses (joined probe)");
+    const Result noprobe = Run(ToyOptions{}, true, true, 4, 20000, Tuning{}, false, 0);
+    ExpectCharsel(noprobe, "no joined probe: one join press, hand over after a while");
+    const Result noprobe_lost = Run(ToyOptions{}, true, true, 4, 20000, Tuning{}, false, 1);
+    CHECK(noprobe_lost.host_done && noprobe_lost.join_done && !noprobe_lost.joined,
+          "no joined probe, join lost: still hands over (player 2 joins by hand)");
+    // With the probe, the joined state ends the route early on both PCs.
+    CHECK(lost.done_at > 0, "joined probe: done");
+}
+
+void TestProbeTimeout() {
+    ToyOptions o;
+    o.logos = 100000; // never leaves the logos
+    Tuning t;
+    t.timeout = 3000;
+    const Result r = Run(o, true, true, 4, 5000, t);
+    CHECK(r.host_failed && r.join_failed, "timeout: both give up");
+    CHECK(!r.mask_dropped_early, "masks until the give-up");
+}
+
+void TestTimeline() {
+    for (int delay : {0, 4, 8}) {
+        const Result r = Run(ToyOptions{}, false, false, delay, 30000);
+        char what[64];
+        std::snprintf(what, sizeof(what), "timeline delay=%d", delay);
+        ExpectCharsel(r, what);
+        CHECK(r.other_visits == 0, "%s: never off the route (%s)", what, r.history.c_str());
+        RESULT(what, "%llu", static_cast<unsigned long long>(r.done_at));
+    }
+}
+
+void TestFinishedIsQuiet() {
+    MenuProbe::Config cfg;
+    Tuning t;
+    t.timeout = 10;
+    Route rt(Role::Host, true, cfg, t);
+    Observation ob;
+    for (uint64_t b = 0; b < 20; ++b) {
+        ob.boundary = b;
+        rt.Step(ob);
+    }
+    CHECK(rt.GetPhase() == Phase::Failed, "failed after timeout");
+    ob.boundary = 21;
+    const Output o = rt.Step(ob);
+    CHECK(o.buttons == 0 && !o.mask && o.event.empty(), "a finished route presses nothing and masks nothing");
+    CHECK(std::string(StepText(6)) == "Opening character select", "step text");
+    CHECK(std::string(PhaseName(Phase::Charsel)) == "charsel", "phase name");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Check::Init(argc, argv);
+    TestParseTarget();
+    TestProbeBasic();
+    TestProbeSkipsMovie();
+    TestProbeLostPress();
+    TestProbeCursor();
+    TestProbeJoin();
+    TestProbeTimeout();
+    TestTimeline();
+    TestFinishedIsQuiet();
+    return Check::Finish("autostart_core_test");
+}

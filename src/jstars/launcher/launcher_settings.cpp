@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include "jstars/launcher/launcher_settings.h"
+#include "jstars/online/lobby_wire.h"
 
 namespace JStars::Launcher {
 
@@ -94,6 +95,15 @@ Settings ParseSettings(std::string_view text, std::string* note_out) {
         s.keep_sessions = n < 1 ? 1 : n > 1000 ? 1000 : static_cast<int>(n);
     }
     s.online_name = Str(j, "online_name");
+    s.signal_url = Str(j, "signal_url");
+    if (!JStars::Online::Lobby::signal_url_ok(s.signal_url)) {
+        s.signal_url.clear();
+    }
+    s.install_id = Str(j, "install_id");
+    if (s.install_id.size() != 32 ||
+        s.install_id.find_first_not_of("0123456789abcdef") != std::string::npos) {
+        s.install_id.clear();
+    }
     std::string mode_note;
     if (const auto m = Mode::FromLauncherJson(text, &mode_note)) {
         s.mode = *m;
@@ -104,6 +114,11 @@ Settings ParseSettings(std::string_view text, std::string* note_out) {
         *note_out = note;
     }
     return s;
+}
+
+std::string ReleaseSignalUrl(std::string_view text) {
+    const Settings s = ParseSettings(text); // same reader, same address check
+    return s.signal_url;
 }
 
 std::string DumpSettings(const Settings& s, std::string_view previous) {
@@ -124,6 +139,10 @@ std::string DumpSettings(const Settings& s, std::string_view previous) {
     j["keep_sessions"] = s.keep_sessions;
     j["art_built"] = s.art_built;
     j["online_name"] = s.online_name;
+    j["signal_url"] = s.signal_url;
+    if (!s.install_id.empty()) {
+        j["install_id"] = s.install_id;
+    }
     j["mode"] = Mode::Key(s.mode);
     return j.dump(4) + "\n";
 }
