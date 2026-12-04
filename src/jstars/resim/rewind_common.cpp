@@ -245,13 +245,11 @@ void AddWritableMappings(RegionLoad& rl) {
 
 namespace {
 std::atomic<bool> g_clock_proven{false};
-std::atomic<bool> g_clock_motion{false};
 std::atomic<bool> g_clock_hinted{false}; // never set (synctest): the require entries work as before
 } // namespace
 
-void SetFightClockHint(bool proven, bool motion) {
+void SetFightClockHint(bool proven) {
     g_clock_proven.store(proven, std::memory_order_relaxed);
-    g_clock_motion.store(motion, std::memory_order_relaxed);
     g_clock_hinted.store(true, std::memory_order_relaxed);
 }
 
@@ -309,16 +307,10 @@ bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64*
         const bool clock_chain = g_clock_hinted.load(std::memory_order_relaxed) &&
                                  M0::FightRoot::HasPrefix(k.chain.module, k.chain.base, k.chain.hops);
         const bool proven = g_clock_proven.load(std::memory_order_relaxed);
-        const bool motion = g_clock_motion.load(std::memory_order_relaxed);
         u64 at = 0;
+        // A fight-clock entry whose owner is not found stays unmet: that fight stays in lockstep on both PCs (no
+        // stand-in by the fighters' motion any more; fight_clock.h).
         if (!ResolveChain(k.chain, &at, &why)) {
-            if (clock_chain && motion) {
-                // No fight clock found (a path this game version keeps elsewhere in this fight): the
-                // fighters' motion stands in. Logged at the configuration.
-                s->clock_fallback = true;
-                *size = 0;
-                return true;
-            }
             s->pending = true;
             s->note = std::string(name) + ": " + why;
             return false;
@@ -333,12 +325,9 @@ bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64*
             }
         }
         if (clock_chain && !proven) {
-            if (!motion) {
-                s->pending = true;
-                s->note = std::string(name) + ": fight clock not counting yet";
-                return false;
-            }
-            s->clock_fallback = true;
+            s->pending = true;
+            s->note = std::string(name) + ": fight clock not counting yet";
+            return false;
         }
         *size = 0;
         return true;

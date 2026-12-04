@@ -221,10 +221,11 @@ struct State {
     std::array<s8, kOwnRing> reader{};
     u64 reader_fixups = 0;
     u64 hashed_live = 0; // checksums with at least one fight item resolved
-    // fight clock (the "timer" item, or the fighters' motion until the timer is proven; fight_clock.h)
+    // fight clock (the "timer" item once proven; no owner or no proven timer: lockstep; fight_clock.h)
     int timer_item = -1, grng_item = -1;
     FightClock clock;
     u64 scene_mark = 0; // clock.scene_changes at the last configuration
+    u64 no_clock_logged = ~u64{0}; // clock.scene_changes when "fight without a fight clock" was last logged
 
     // CPU regions: dirty-page hint (write protection through the shared arbiter)
     std::unique_ptr<Snapshot::RegionDirtyTracker> dirty;
@@ -593,10 +594,6 @@ bool Configure(State& s, u64 boundary_rsp) {
         const std::vector<u64> items = Rewind::FightHashes();
         const size_t live = size_t(std::count_if(items.begin(), items.end(), [](u64 h) { return h != 0; }));
         s.scene_mark = s.clock.scene_changes;
-        if (rl.clock_fallback) {
-            LOG_WARNING(Lib_Pad, "jstars resim: configuration {}: no counting fight clock found; the fighters' motion "
-                        "gated it (fight_root.h candidates all failed or stale)", s.configs);
-        }
         VAddr owner = 0;
         const bool have_owner = M0::FightOwner(&owner);
         LOG_INFO(Lib_Pad,
@@ -669,8 +666,10 @@ void ClockUpdate(State& s, const std::vector<u64>& h) {
     }
     const bool was_proven = s.clock.timer_proven;
     const u64 scenes = s.clock.scene_changes;
-    s.clock.Update(h[size_t(s.timer_item)], any ? (motion | 1) : 0, SceneKey());
-    Rewind::SetFightClockHint(s.clock.timer_proven, s.clock.motion_still < 4);
+    VAddr owner = 0;
+    M0::FightOwner(&owner); // 0 when not found
+    s.clock.Update(h[size_t(s.timer_item)], any ? (motion | 1) : 0, SceneKey(), owner);
+    Rewind::SetFightClockHint(s.clock.timer_proven);
     if (s.clock.scene_changes != scenes) {
         LOG_INFO(Lib_Pad, "jstars resim: boundary {}: scene {:#x} (change {}); fight clock {}", s.boundaries,
                  s.clock.scene_key, s.clock.scene_changes, s.clock.timer_proven ? "proven" : "not proven");
@@ -857,13 +856,31 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
     const int window = Net::GameLink::ResimWindow();
     switch (s.phase) {
     case Phase::Lockstep:
-        if (!s.list_ok || s.boundaries < s.next_try) {
+        // Tried only at frames that are multiples of retry_frames (not "N frames after this PC's drain", which
+        // depends on when this PC confirmed its frames): both PCs evaluate the gate, which reads guest state only,
+        // at the same simulated frames, so they arm at the same frame or not at all.
+        if (!s.list_ok || s.boundaries < s.next_try || !FightClock::TryAt(s.boundaries, s.opt.retry_frames)) {
             return;
         }
         if (FightClockStopped(s, 4)) {
-            return; // the fight clock is not running (yet, or any more)
+            // the fight clock is not running (yet, or any more). Fighters that move without a found owner or a
+            // counting timer: this fight stays in lockstep on both PCs; said once per scene.
+            if (s.timer_item >= 0 && s.clock.FightWithoutClock(4) && s.no_clock_logged != s.clock.scene_changes) {
+                s.no_clock_logged = s.clock.scene_changes;
+                VAddr owner = 0;
+                const bool have_owner = M0::FightOwner(&owner);
+                LOG_WARNING(Lib_Pad,
+                            "jstars resim: boundary {}: the fighters move but no counting fight clock ({}); "
+                            "lockstep (no resim) on both PCs until a fight clock counts in this scene",
+                            s.boundaries,
+                            have_owner ? fmt::format("owner {:#x}, timer not counting", owner)
+                                       : std::string("fight clock owner not found"));
+                if (!have_owner) {
+                    M0::LogFightOwnerSearch(s.boundaries);
+                }
+            }
+            return;
         }
-        s.next_try = s.boundaries + s.opt.retry_frames;
         if (Configure(s, f->ctx.rsp)) {
             Net::GameLink::SetPredictionLimit(window);
             s.phase = Phase::Resim;
@@ -872,19 +889,20 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
         }
         return;
     case Phase::Resim: {
-        if (s.boundaries % s.opt.retry_frames != 0) {
-            return;
-        }
+        // Mappings and the scene: every boundary (counter compares), so a load drains at once and no rewind is
+        // tried across it (review B1(c)). The region list and the clock: every retry_frames.
         std::string why;
         std::string note;
         if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
             why = "guest mappings changed (" + Park::EventDiff(s.ev_config, Park::Events(), false) + ")";
+        } else if (s.clock.SceneChangedSince(s.scene_mark)) {
+            why = fmt::format("scene changed ({:#x})", s.clock.scene_key);
+        } else if (s.boundaries % s.opt.retry_frames != 0) {
+            return;
         } else if (!Rewind::RequirementsMet(s.list_text, &note)) {
             why = "fight state gone (" + note + ")";
         } else if (s.opt.clock_stop != 0 && FightClockStopped(s, s.opt.clock_stop)) {
             why = ClockText(s);
-        } else if (s.clock.SceneChangedSince(s.scene_mark)) {
-            why = fmt::format("scene changed ({:#x})", s.clock.scene_key);
         }
         if (!why.empty()) {
             Net::GameLink::SetPredictionLimit(0);
@@ -910,7 +928,8 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             }
             s.side.clear();
             s.phase = Phase::Lockstep;
-            s.next_try = s.boundaries + 60;
+            // no local hold-off: the next try is the next multiple of retry_frames (the same frames on both PCs)
+            s.next_try = 0;
             M0::ResetOutsideLog(); // the next load's stale reads get logged too
             LOG_INFO(Lib_Pad, "jstars resim: boundary {}: every frame confirmed; lockstep", s.boundaries);
             Net::GameLink::TraceNote("phase", "every frame confirmed; lockstep");
