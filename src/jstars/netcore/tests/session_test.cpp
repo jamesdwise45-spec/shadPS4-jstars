@@ -1,0 +1,532 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// session_test.cpp -- the session under hostile simulated networks, checked against offline replays.
+//   correctness matrix (2 and 4 players, RTT 0-300 ms, loss 0-25 %, hostile link features), efficiency (sparse saving,
+//   prediction), time sync (asymmetric RTT + a 0.5 % fast clock), adaptive delay agreement, delay-only mode (window 0),
+//   desync detection with region report, 2v2 leave, handshake refusal, spectator.
+// --long runs the 10,000-frame x many-seed matrix.
+
+#include <cstdio>
+#include <string>
+
+#include "check.h"
+#include "harness.h"
+
+using namespace JStars::Netcore;
+using Harness::RunConfig;
+using Harness::RunResult;
+
+static void Print(const char* name, const RunResult& r) {
+    std::printf("  %-44s %s  saves/f=%.3f resim/f=%.3f depth=%.2f maxdepth=%llu mispred=%.3f "
+                "stall=%.2f%% hitch/1k=%.2f sync_max=%.2f sync_mean=%.2f %.1fs%s%s\n",
+                name, r.ok ? "ok  " : "FAIL", r.SavesPerFrame(), r.ResimPerFrame(), r.AvgDepth(),
+                (unsigned long long)r.MaxDepth(), r.Mispredict(), r.StallPct(), r.HitchesPerK(), r.max_sync_diff,
+                r.mean_sync_diff, r.seconds, r.ok ? "" : "  -- ", r.ok ? "" : r.why.c_str());
+}
+
+static LinkParams Hostile(double rtt, double loss, uint64_t variant) {
+    LinkParams l;
+    l.delay_ms = rtt / 2;
+    l.jitter_ms = rtt * 0.1 + 2;
+    l.loss = loss;
+    switch (variant % 4) {
+    case 1: // duplication + reordering
+        l.dup = 0.05;
+        l.reorder = 0.1;
+        l.reorder_ms = 40;
+        break;
+    case 2: // burst loss
+        l.burst_enter = 0.01;
+        l.burst_exit = 0.3;
+        l.burst_loss = 1.0;
+        break;
+    case 3: // bandwidth cap (DSL-ish uplink) + some dup
+        l.bandwidth_kbps = 64;
+        l.queue_bytes = 8 * 1024;
+        l.dup = 0.02;
+        break;
+    default: break;
+    }
+    return l;
+}
+
+struct Agg {
+    int runs = 0, fails = 0;
+    double worst_sync = 0, worst_sync_mean = 0;
+    long long frames = 0;
+    long long compared = 0;
+};
+
+static void Matrix(bool long_mode) {
+    const double rtts[] = {0, 60, 150, 300};
+    const double losses[] = {0.0, 0.05, 0.25};
+    const int layouts[][2] = {{2, 2}, {4, 4}, {2, 4}}; // peers, players
+    const Frame frames = long_mode ? 10000 : 1500;
+    const int seeds = long_mode ? 3 : 1;
+    Agg agg;
+    for (const auto& lay : layouts) {
+        for (double rtt : rtts)
+            for (double loss : losses)
+                for (int s = 0; s < seeds; ++s) {
+                    // standard mode: a reduced matrix to stay inside the time budget
+                    if (!long_mode && lay[0] == 4 && !(rtt == 150 || rtt == 300))
+                        continue;
+                    if (!long_mode && lay[0] == 2 && lay[1] == 4 && rtt != 60)
+                        continue;
+                    RunConfig rc;
+                    rc.peers = lay[0];
+                    rc.players = lay[1];
+                    rc.frames = frames;
+                    rc.seed = uint64_t(1000 * s + int(rtt) * 7 + int(loss * 100) + lay[0] * 100000 + lay[1]);
+                    const uint64_t variant = uint64_t(s + int(rtt / 60) + int(loss * 20));
+                    rc.link_fwd = Hostile(rtt, loss, variant);
+                    rc.link_back = Hostile(rtt, loss, variant + 1);
+                    rc.start_us = {0, 13'000, 27'000, 41'000};
+                    rc.skew = {0.0, 0.002, -0.001, 0.001};
+                    rc.base.disconnect_ms = 8000; // 25 % loss + 300 ms must not be mistaken for a leave
+                    const RunResult r = Harness::Run(rc);
+                    char name[128];
+                    std::snprintf(name, sizeof(name), "%dPC/%dP rtt=%3.0f loss=%2.0f%% var=%llu seed=%d", lay[0], lay[1],
+                                  rtt, loss * 100, (unsigned long long)(variant % 4), s);
+                    Print(name, r);
+                    CHECK(r.ok, "%s: %s", name, r.why.c_str());
+                    ++agg.runs;
+                    agg.fails += r.ok ? 0 : 1;
+                    agg.frames += frames;
+                    agg.compared += r.checksums_compared;
+                    if (rtt <= 150 && loss <= 0.05) {
+                        agg.worst_sync = std::max(agg.worst_sync, r.max_sync_diff);
+                        agg.worst_sync_mean = std::max(agg.worst_sync_mean, r.mean_sync_diff);
+                    }
+                }
+    }
+    RESULT("matrix_runs", "%d", agg.runs);
+    RESULT("matrix_failures", "%d", agg.fails);
+    RESULT("matrix_frames_per_run", "%d", int(frames));
+    RESULT("matrix_checksum_frames_compared_per_peer", "%lld", agg.compared);
+    // transient maxima come from burst outages longer than the prediction window (the PC must wait for real inputs)
+    RESULT("matrix_worst_transient_sync_diff_rtt_le150_loss_le5", "%.2f", agg.worst_sync);
+    RESULT("matrix_worst_mean_sync_diff_rtt_le150_loss_le5", "%.2f", agg.worst_sync_mean);
+}
+
+static void Efficiency() {
+    std::printf("-- efficiency at 100 ms RTT, 2 %% loss, 2 players, 4000 frames\n");
+    auto base = [](RunConfig& rc) {
+        rc.peers = 2;
+        rc.players = 2;
+        rc.frames = 4000;
+        rc.seed = 4242;
+        rc.link_fwd = Harness::Link(100, 6, 0.02);
+        rc.link_back = Harness::Link(100, 6, 0.02);
+        rc.start_us = {0, 10'000};
+    };
+    RunConfig sparse;
+    base(sparse);
+    sparse.base.save_mode = SaveMode::Sparse;
+    const RunResult rs = Harness::Run(sparse);
+    Print("sparse saving, adaptive prediction", rs);
+    RunConfig naive = sparse;
+    naive.base.save_mode = SaveMode::EveryFrame;
+    const RunResult rn = Harness::Run(naive);
+    Print("save every frame (naive)", rn);
+    RunConfig rep = sparse;
+    rep.base.prediction = PredictionMode::RepeatLast;
+    const RunResult rr = Harness::Run(rep);
+    Print("sparse saving, repeat-last prediction", rr);
+    RunConfig d0 = sparse;
+    d0.base.initial_delay = 0;
+    d0.base.adaptive_delay = false;
+    d0.base.min_delay = 0;
+    const RunResult rd0 = Harness::Run(d0);
+    Print("sparse, fixed delay 0 (stress)", rd0);
+    CHECK(rs.ok && rn.ok && rr.ok && rd0.ok, "efficiency runs correct");
+    CHECK(rs.SavesPerFrame() < 1.2, "sparse saves/frame %.3f < 1.2", rs.SavesPerFrame());
+    CHECK(rd0.SavesPerFrame() < 1.2, "sparse saves/frame at delay 0: %.3f < 1.2", rd0.SavesPerFrame());
+    CHECK(rn.SavesPerFrame() >= 1.0, "naive saves at least once per frame");
+    CHECK(rs.Mispredict() <= rr.Mispredict() + 1e-9, "adaptive prediction not worse than repeat-last (%.4f vs %.4f)",
+          rs.Mispredict(), rr.Mispredict());
+    RESULT("sparse_saves_per_frame", "%.3f", rs.SavesPerFrame());
+    RESULT("naive_saves_per_frame", "%.3f", rn.SavesPerFrame());
+    RESULT("naive_bound_1_plus_depth", "%.3f", 1.0 + rn.AvgDepth());
+    RESULT("sparse_delay0_saves_per_frame", "%.3f", rd0.SavesPerFrame());
+    RESULT("sparse_delay0_naive_equiv_1_plus_depth", "%.3f", 1.0 + rd0.AvgDepth());
+    RESULT("sparse_loads_per_frame", "%.3f", double(rs.peers[0].stats.loads) / double(rs.peers[0].stats.frames));
+    RESULT("resim_frames_per_frame", "%.3f", rs.ResimPerFrame());
+    RESULT("avg_resim_depth", "%.2f", rs.AvgDepth());
+    RESULT("avg_resim_depth_delay0", "%.2f", rd0.AvgDepth());
+    RESULT("mispredict_rate_adaptive", "%.4f", rs.Mispredict());
+    RESULT("mispredict_rate_repeat_last", "%.4f", rr.Mispredict());
+    RESULT("mispredict_rate_adaptive_delay0", "%.4f", rd0.Mispredict());
+}
+
+static void TimeSyncTests() {
+    std::printf("-- time sync: asymmetric link (15 ms / 135 ms one way), peer 1 clock 0.5 %% fast, 6000 frames\n");
+    RunConfig rc;
+    rc.peers = 2;
+    rc.players = 2;
+    rc.frames = 6000;
+    rc.seed = 99;
+    rc.link_fwd = Harness::Link(30, 3, 0.01);
+    rc.link_back = Harness::Link(270, 3, 0.01);
+    rc.skew = {0.0, 0.005};
+    rc.start_us = {0, 90'000};
+    const RunResult r = Harness::Run(rc);
+    Print("time sync on", r);
+    CHECK(r.ok, "time sync run correct: %s", r.why.c_str());
+    CHECK(r.max_sync_diff <= 1.0, "peers within +-1 frame of the equal-lateness point after warm-up (max %.2f)",
+          r.max_sync_diff);
+    const double d0 = double(r.peers[0].stats.resim_frames) / double(r.peers[0].stats.frames);
+    const double d1 = double(r.peers[1].stats.resim_frames) / double(r.peers[1].stats.frames);
+    std::printf("  re-run frames per frame: PC 0 %.3f, PC 1 %.3f (balanced = fair)\n", d0, d1);
+    RESULT("timesync_raw_wallclock_diff_frames", "%.3f", r.max_raw_diff);
+    RESULT("timesync_resim_per_frame_pc0_pc1", "%.3f %.3f", d0, d1);
+    RunConfig off = rc;
+    off.base.time_sync = false;
+    const RunResult ro = Harness::Run(off);
+    Print("time sync off (comparison)", ro);
+    RESULT("timesync_max_diff_frames", "%.3f", r.max_sync_diff);
+    RESULT("timesync_mean_diff_frames", "%.3f", r.mean_sync_diff);
+    RESULT("timesync_stall_pct", "%.3f", r.StallPct());
+    RESULT("timesync_hitches_per_1000_frames", "%.3f", r.HitchesPerK());
+    RESULT("timesync_off_max_diff_frames", "%.3f", ro.max_sync_diff);
+    RESULT("timesync_off_stall_pct", "%.3f", ro.StallPct());
+    CHECK(r.StallPct() < ro.StallPct(), "slew reduces waiting (%.3f%% vs %.3f%% without)", r.StallPct(), ro.StallPct());
+    CHECK(r.HitchesPerK() == 0, "no wait longer than one tick with time sync on (%.3f per 1000 frames)", r.HitchesPerK());
+
+    std::printf("-- time sync: 4 PCs, clocks -0.4/0/+0.5/+0.3 %%, 100 ms RTT\n");
+    RunConfig q;
+    q.peers = 4;
+    q.players = 4;
+    q.frames = 5000;
+    q.seed = 5;
+    q.link_fwd = Harness::Link(100, 5, 0.01);
+    q.link_back = Harness::Link(100, 5, 0.01);
+    q.skew = {-0.004, 0.0, 0.005, 0.003};
+    q.start_us = {0, 50'000, 20'000, 70'000};
+    const RunResult rq = Harness::Run(q);
+    Print("4 PCs skewed clocks", rq);
+    CHECK(rq.ok && rq.max_sync_diff <= 1.0, "4 PCs within +-1 frame (max %.2f)", rq.max_sync_diff);
+    RESULT("timesync_4pc_max_diff_frames", "%.3f", rq.max_sync_diff);
+}
+
+static void DelayTests() {
+    std::printf("-- adaptive delay: 2 PCs at 250 ms RTT starting at delay 1, and the policy itself\n");
+    RunConfig rc;
+    rc.peers = 2;
+    rc.players = 2;
+    rc.frames = 3000;
+    rc.seed = 7;
+    rc.link_fwd = Harness::Link(250, 10, 0.02);
+    rc.link_back = Harness::Link(250, 10, 0.02);
+    rc.base.initial_delay = 1;
+    rc.verbose = false;
+    const RunResult r = Harness::Run(rc);
+    Print("adaptive delay 250 ms", r);
+    CHECK(r.ok, "adaptive delay run correct: %s", r.why.c_str());
+    CHECK(r.peers[0].stats.delay_changes >= 1 && r.peers[0].stats.delay_changes == r.peers[1].stats.delay_changes,
+          "delay changed (%llu) and both PCs applied the same number of changes (%llu)",
+          (unsigned long long)r.peers[0].stats.delay_changes, (unsigned long long)r.peers[1].stats.delay_changes);
+    CHECK(r.peers[0].stats.late_delay_changes + r.peers[1].stats.late_delay_changes == 0,
+          "every delay change arrived before its agreed frame");
+    RESULT("delay_changes_250ms", "%llu", (unsigned long long)r.peers[0].stats.delay_changes);
+    RESULT("late_delay_changes", "%llu",
+           (unsigned long long)(r.peers[0].stats.late_delay_changes + r.peers[1].stats.late_delay_changes));
+    RESULT("avg_depth_250ms_adaptive", "%.2f", r.AvgDepth());
+
+    // Same-frame switch: run a session pair by hand and compare DelayChanged event frames.
+    {
+        SimNetwork net(11);
+        const int a = net.AddEndpoint(), b = net.AddEndpoint();
+        LinkParams l = Harness::Link(200, 5, 0.03);
+        net.SetAllLinks(l);
+        SessionConfig c;
+        c.num_players = 2;
+        c.num_peers = 2;
+        c.session_id = 5;
+        c.peers[0] = {a, 1};
+        c.peers[1] = {b, 2};
+        c.initial_delay = 0;
+        SessionConfig c0 = c, c1 = c;
+        c1.local_peer = 1;
+        Session s0(c0, net.Endpoint(a)), s1(c1, net.Endpoint(b));
+        ToyGame::Game g0, g1;
+        std::vector<Request> rq;
+        std::vector<std::pair<Frame, int>> ev0, ev1;
+        ToyGame::InputGen i0(1), i1(2);
+        for (int64_t t = 0; t < 60'000'000; t += 1000) {
+            net.SetNow(t);
+            auto step = [&](Session& s, ToyGame::Game& g, ToyGame::InputGen& ig, int player,
+                            std::vector<std::pair<Frame, int>>& ev) {
+                rq.clear();
+                if (t % kTickUs < 1000) {
+                    s.AddLocalInput(player, ig.Next());
+                    s.AdvanceFrame(t, rq);
+                } else {
+                    s.Poll(t);
+                }
+                ToyGame::Execute(g, rq, [&](Frame f, uint64_t v, const uint64_t*, int) { s.SetChecksum(f, v); });
+                Event e;
+                while (s.PopEvent(e))
+                    if (e.kind == EventKind::DelayChanged)
+                        ev.emplace_back(e.frame, e.value);
+            };
+            step(s0, g0, i0, 0, ev0);
+            step(s1, g1, i1, 1, ev1);
+        }
+        CHECK(!ev0.empty() && ev0 == ev1, "both PCs switched delay at the same frames (%zu / %zu changes)", ev0.size(),
+              ev1.size());
+        if (!ev0.empty())
+            RESULT("delay_switch_frame_and_value", "%d %d", ev0[0].first, ev0[0].second);
+    }
+
+    // Policy unit checks
+    DefaultDelayPolicy pol;
+    DelayInputs in;
+    in.have_rtt = true;
+    in.current = 1;
+    in.lo = 0;
+    in.hi = 8;
+    in.max_prediction = 8;
+    in.rtt_p90_ms = 20;
+    CHECK(DefaultDelayPolicy::Need(in, {}) == 0, "LAN needs delay 0 (got %d)", DefaultDelayPolicy::Need(in, {}));
+    in.rtt_p90_ms = 110;
+    CHECK(DefaultDelayPolicy::Need(in, {}) == 0, "110 ms p90 covered by 2 resim frames (got %d)",
+          DefaultDelayPolicy::Need(in, {}));
+    in.rtt_p90_ms = 300;
+    CHECK(DefaultDelayPolicy::Need(in, {}) == 3, "300 ms p90 -> delay 3 (got %d)", DefaultDelayPolicy::Need(in, {}));
+    in.current = 1;
+    CHECK(pol.Decide(in) == 3, "raises at once");
+    in.current = 3;
+    in.rtt_p90_ms = 20;
+    int lowered_after = 0;
+    for (int i = 1; i <= 10 && !lowered_after; ++i) {
+        in.now_us = i * 1'000'000;
+        if (pol.Decide(in) == 2)
+            lowered_after = i;
+    }
+    CHECK(lowered_after == 5, "lowers one step after 5 calm readings (after %d)", lowered_after);
+    in.current = 1;
+    in.rtt_p90_ms = 60;
+    in.resims = 10;
+    in.resim_depth_avg = 4.5;
+    in.now_us = 50'000'000;
+    CHECK(pol.Decide(in) == 2, "deep resims raise by one");
+    in.resim_depth_avg = 0;
+    in.resims = 0;
+    in.current = 2;
+    in.now_us = 51'000'000;
+    for (int i = 0; i < 8; ++i)
+        CHECK(pol.Decide(in) == 2, "held after a deep-resim raise");
+}
+
+static void DelayOnly() {
+    std::printf("-- delay-only mode (prediction window 0) on the same core\n");
+    RunConfig rc;
+    rc.peers = 2;
+    rc.players = 2;
+    rc.frames = 2000;
+    rc.seed = 31;
+    rc.link_fwd = Harness::Link(100, 8, 0.03);
+    rc.link_back = Harness::Link(100, 8, 0.03);
+    rc.base.max_prediction = 0;
+    rc.base.initial_delay = 3;
+    const RunResult r = Harness::Run(rc);
+    Print("window 0, 100 ms, 3 % loss", r);
+    CHECK(r.ok, "delay-only run correct: %s", r.why.c_str());
+    CHECK(r.peers[0].stats.saves == 0 && r.peers[0].stats.loads == 0 && r.peers[0].stats.resim_frames == 0,
+          "no saves, loads or re-runs in delay-only mode");
+    RESULT("delayonly_saves", "%llu", (unsigned long long)r.peers[0].stats.saves);
+    RESULT("delayonly_stall_pct", "%.3f", r.StallPct());
+}
+
+static void DesyncTests() {
+    std::printf("-- desync detection: peer 1's game drifts at frame 1234\n");
+    for (int interval : {1, 8}) {
+        RunConfig rc;
+        rc.peers = 2;
+        rc.players = 2;
+        rc.frames = 2000;
+        rc.seed = 77;
+        rc.link_fwd = Harness::Link(80, 5, 0.05);
+        rc.link_back = Harness::Link(80, 5, 0.05);
+        rc.bias_peer = 1;
+        rc.bias_frame = 1234;
+        rc.base.checksum_interval = interval;
+        const RunResult r = Harness::Run(rc);
+        const Frame want = (1234 + interval - 1) / interval * interval;
+        int seen = 0;
+        bool frames_ok = true, region_ok = true, values_ok = true;
+        for (const auto& e : r.desyncs) {
+            ++seen;
+            frames_ok &= e.frame == want && e.exact;
+            region_ok &= e.region == 0; // bodies
+            values_ok &= e.local_value != e.remote_value;
+        }
+        std::printf("  interval %d: %d reports, first frame %d (want %d), region %d\n", interval, seen,
+                    r.desyncs.empty() ? -1 : r.desyncs[0].frame, want, r.desyncs.empty() ? -9 : r.desyncs[0].region);
+        CHECK(seen == 2, "both PCs report the desync (interval %d, got %d)", interval, seen);
+        CHECK(frames_ok, "reported frame is exactly the first diverging checksum frame (interval %d)", interval);
+        CHECK(region_ok, "region 'bodies' named (interval %d)", interval);
+        CHECK(values_ok, "both values reported");
+        if (interval == 1) {
+            RESULT("desync_frame_found", "%d", r.desyncs.empty() ? -1 : r.desyncs[0].frame);
+            RESULT("desync_queries", "%llu", (unsigned long long)r.peers[0].stats.desync_queries);
+            CHECK(r.peers[0].stats.desync_queries > 1, "binary search used (%llu queries)",
+                  (unsigned long long)r.peers[0].stats.desync_queries);
+        }
+    }
+}
+
+static void LeaveTests() {
+    std::printf("-- 2v2 leave: 4 PCs, PC 3 crashes at frame 900 / PC 2 leaves at frame 900\n");
+    for (bool voluntary : {false, true}) {
+        RunConfig rc;
+        rc.peers = 4;
+        rc.players = 4;
+        rc.frames = 2500;
+        rc.seed = voluntary ? 41 : 40;
+        rc.link_fwd = Harness::Link(90, 6, 0.03);
+        rc.link_back = Harness::Link(90, 6, 0.03);
+        rc.kill_peer = voluntary ? 2 : 3;
+        rc.kill_frame = 900;
+        rc.kill_voluntary = voluntary;
+        rc.base.disconnect_ms = 1500;
+        const RunResult r = Harness::Run(rc);
+        Print(voluntary ? "PC 2 leaves (bye)" : "PC 3 crashes (timeout)", r);
+        CHECK(r.ok, "leave run correct: %s", r.why.c_str());
+        Frame f = -1;
+        bool same = true;
+        int n = 0;
+        for (const auto& e : r.leaves) {
+            if (e.player != rc.kill_peer)
+                continue;
+            if (f < 0)
+                f = e.frame;
+            same &= e.frame == f;
+            ++n;
+        }
+        CHECK(n == 3 && same, "all 3 remaining PCs agreed on the same neutral-from frame (%d reports, frame %d)", n, f);
+        RESULT(voluntary ? "leave_bye_neutral_from" : "leave_crash_neutral_from", "%d", f);
+    }
+    std::printf("-- 1v1 / 2 PCs: the other PC vanishes -> session ends with a reason\n");
+    RunConfig rc;
+    rc.peers = 2;
+    rc.players = 4;
+    rc.frames = 1500;
+    rc.seed = 43;
+    rc.link_fwd = Harness::Link(40, 2, 0.0);
+    rc.link_back = Harness::Link(40, 2, 0.0);
+    rc.kill_peer = 1;
+    rc.kill_frame = 600;
+    rc.base.disconnect_ms = 1500;
+    rc.limit_us = 40'000'000;
+    const RunResult r = Harness::Run(rc);
+    CHECK(!r.ok && r.why.find("no live peer") != std::string::npos, "session ended (not hung): %s", r.why.c_str());
+}
+
+static void HandshakeTests() {
+    std::printf("-- handshake refusal\n");
+    auto run = [](auto mutate) {
+        SimNetwork net(1);
+        const int a = net.AddEndpoint(), b = net.AddEndpoint();
+        SessionConfig c;
+        c.num_players = 2;
+        c.num_peers = 2;
+        c.session_id = 9;
+        c.peers[0] = {a, 1};
+        c.peers[1] = {b, 2};
+        c.manifest.game_version = 102;
+        c.manifest.float_digest = 0xF1;
+        c.manifest.mxcsr = 0x1F80;
+        SessionConfig c0 = c, c1 = c;
+        c1.local_peer = 1;
+        mutate(c1);
+        Session s0(c0, net.Endpoint(a)), s1(c1, net.Endpoint(b));
+        std::vector<Request> rq;
+        EndReason r0 = EndReason::None, r1 = EndReason::None;
+        bool synced = false;
+        for (int64_t t = 0; t < 3'000'000; t += 5000) {
+            net.SetNow(t);
+            s0.Poll(t);
+            s1.Poll(t);
+            Event e;
+            while (s0.PopEvent(e)) {
+                if (e.kind == EventKind::SessionEnded)
+                    r0 = e.reason;
+                synced |= e.kind == EventKind::Synchronized;
+            }
+            while (s1.PopEvent(e))
+                if (e.kind == EventKind::SessionEnded)
+                    r1 = e.reason;
+        }
+        return std::make_tuple(r0, r1, synced);
+    };
+    {
+        auto [r0, r1, synced] = run([](SessionConfig&) {});
+        CHECK(synced && r0 == EndReason::None, "matching PCs synchronize");
+    }
+    {
+        auto [r0, r1, synced] = run([](SessionConfig& c) { c.manifest.game_version = 101; });
+        CHECK(!synced && r0 == EndReason::ManifestMismatch && r1 == EndReason::ManifestMismatch,
+              "game version mismatch refused on both PCs (%s / %s)", ToString(r0), ToString(r1));
+    }
+    {
+        auto [r0, r1, synced] = run([](SessionConfig& c) { c.manifest.float_digest = 0xF2; });
+        CHECK(!synced && r0 == EndReason::DeterminismMismatch && r1 == EndReason::DeterminismMismatch,
+              "float self-test mismatch refused on both PCs (%s / %s)", ToString(r0), ToString(r1));
+        std::printf("  message: \"%s\"\n", ToString(r0));
+    }
+    {
+        auto [r0, r1, synced] = run([](SessionConfig& c) { c.manifest.mxcsr = 0x9FC0; });
+        CHECK(!synced && r0 == EndReason::DeterminismMismatch, "MXCSR mismatch refused");
+    }
+    {
+        auto [r0, r1, synced] = run([](SessionConfig& c) { c.initial_delay = 3; });
+        CHECK(!synced && r0 == EndReason::ConfigMismatch, "setup mismatch refused");
+    }
+}
+
+static void SpectatorTest() {
+    std::printf("-- spectator fed by PC 0 with a 1 s buffer\n");
+    RunConfig rc;
+    rc.peers = 2;
+    rc.players = 2;
+    rc.frames = 2500;
+    rc.seed = 55;
+    rc.link_fwd = Harness::Link(120, 8, 0.05);
+    rc.link_back = Harness::Link(120, 8, 0.05);
+    rc.spectator = true;
+    rc.spectator_delay = 30;
+    const RunResult r = Harness::Run(rc);
+    Print("spectator", r);
+    CHECK(r.ok, "spectator run correct: %s", r.why.c_str());
+    CHECK(r.spectator_reached >= rc.frames && r.spectator_compared >= rc.frames - 1,
+          "spectator reproduced every frame's checksum (%d compared)", r.spectator_compared);
+    RESULT("spectator_frames_checked", "%d", r.spectator_compared);
+}
+
+int main(int argc, char** argv) {
+    Check::Init(argc, argv);
+    std::string only = argc > 2 && std::string(argv[1]) == "--only" ? argv[2] : "";
+    auto want = [&](const char* n) { return only.empty() || only == n; };
+    if (want("handshake"))
+        HandshakeTests();
+    if (want("efficiency"))
+        Efficiency();
+    if (want("timesync"))
+        TimeSyncTests();
+    if (want("delay"))
+        DelayTests();
+    if (want("delayonly"))
+        DelayOnly();
+    if (want("desync"))
+        DesyncTests();
+    if (want("leave"))
+        LeaveTests();
+    if (want("spectator"))
+        SpectatorTest();
+    if (want("matrix"))
+        Matrix(Check::g_long);
+    return Check::Finish("session_test");
+}
