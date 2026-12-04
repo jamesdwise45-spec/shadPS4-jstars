@@ -18,6 +18,7 @@
 #include "common/logging/log.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_painter.h"
+#include "jstars/online/ping_meter.h"
 #include "jstars/overlay/list_fit.h"
 
 namespace JStars::Overlay::HubPainter {
@@ -74,6 +75,7 @@ struct State {
     std::mutex net_mutex;
     NetplayView net;
     StatusLine status;
+    int ping_ms = -1; // the in-match ping readout (-1 = hidden)
 };
 
 State& Get() {
@@ -213,6 +215,7 @@ private:
 public:
     void PaintNetplay(const NetplayView& nv);
     void PaintStatus(const StatusLine& st);
+    void PaintPing(int ms);
     void PaintHint(const std::string& text);
     void PaintPage(const PageView& pv, PageHits* hits);
 
@@ -220,6 +223,7 @@ private:
     void Begin(const std::string& page_key, bool dialog_up);
     void Fade();
     void CodePanel(const NetplayView& nv);
+    void SignalBars(const Rect& frame, int quality);
 
     ImDrawList* dl_;
     State& s_;
@@ -874,35 +878,29 @@ void Painter::PaintHint(const std::string& text) {
     Text(text, r.x + 32.0f, r.y + r.h / 2, ts);
 }
 
+void Painter::PaintPing(int ms) {
+    namespace P = Online::Ping;
+    const std::string text = P::Text(ms);
+    const P::Tier tier = P::TierFor(ms);
+    Art::TextStyle ts = St("status_line");
+    const float k = ts.size > 0.0f ? P::kTextSize / ts.size : 1.0f;
+    ts = Scaled(ts, k);
+    const unsigned rgb = P::ColourFor(tier);
+    ts.fill = ts.fill2 = IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 255);
+    const P::Box b = P::StripBox(Art::TextWidth(text, ts));
+    const Rect r{b.x, b.y, b.w, b.h};
+    Art::Three(dl_, "guide_gold_left", "guide_gold_mid", "guide_gold_right", r.p0(), r.p1());
+    SignalBars(Rect{r.x + P::kBarsFrame.x, r.y + P::kBarsFrame.y, P::kBarsFrame.w, P::kBarsFrame.h},
+               P::BarsFor(tier));
+    Text(text, r.x + P::kTextX, r.y + r.h / 2, ts, 0.0f, P::kMaxTextW);
+}
+
 void Painter::PaintStatus(const StatusLine& st) {
     const json& Sl = L("status");
     const Rect r = R(Sl, "rect");
     Art::Three(dl_, "guide_gold_left", "guide_gold_mid", "guide_gold_right", r.p0(), r.p1());
-    // signal bars: the frame, then the lit bars in the colour of the quality
     const Rect pf = R(Sl, "ping");
-    const Rect fr{r.x + pf.x, r.y + pf.y, pf.w, pf.h};
-    Sprite("ping_frame", fr);
-    const ImVec2 fsz = Art::Size("ping_frame");
-    const int q = std::clamp(st.quality, 0, 5);
-    if (q > 0 && fsz.x > 0.0f && Sl.contains("ping_slots") && Sl.contains("bar_uv")) {
-        const float kx = fr.w / fsz.x, ky = fr.h / fsz.y;
-        const auto& uv = Sl.at("bar_uv");
-        const ImVec2 bsz = Art::Size("ping_bar_0");
-        const std::string bar = "ping_bar_" + std::to_string(q - 1);
-        const auto& slots = Sl.at("ping_slots");
-        for (int i = 0; i < q && i < static_cast<int>(slots.size()); ++i) {
-            const auto& sl = slots[i];
-            const float sx = sl[0].get<float>(), sy = sl[1].get<float>();
-            const float sw = sl[2].get<float>(), sh = sl[3].get<float>();
-            if (bsz.x <= 0.0f) {
-                break;
-            }
-            Art::SpriteUV(dl_, bar, ImVec2(fr.x + sx * kx, fr.y + sy * ky),
-                          ImVec2(fr.x + (sx + sw) * kx, fr.y + (sy + sh) * ky),
-                          ImVec2(uv[0].get<float>() / bsz.x, uv[1].get<float>() / bsz.y),
-                          ImVec2(uv[2].get<float>() / bsz.x, uv[3].get<float>() / bsz.y));
-        }
-    }
+    SignalBars(Rect{r.x + pf.x, r.y + pf.y, pf.w, pf.h}, st.quality);
     const json& N = L("netplay");
     float x = r.x + F(Sl, "text_x");
     const float cy = r.y + r.h / 2 + F(Sl, "text_dy");
@@ -922,6 +920,33 @@ void Painter::PaintStatus(const StatusLine& st) {
         put(Label(N, "delay") + " " + std::to_string(st.delay_frames), ts);
     }
     put(st.sync, st.warn ? St("status_warn") : ts);
+}
+
+// The game's signal-bar art: the frame, then `quality` (0..5) lit bars in the colour of that quality.
+void Painter::SignalBars(const Rect& fr, int quality) {
+    const json& Sl = L("status");
+    Sprite("ping_frame", fr);
+    const ImVec2 fsz = Art::Size("ping_frame");
+    const int q = std::clamp(quality, 0, 5);
+    if (q > 0 && fsz.x > 0.0f && Sl.contains("ping_slots") && Sl.contains("bar_uv")) {
+        const float kx = fr.w / fsz.x, ky = fr.h / fsz.y;
+        const auto& uv = Sl.at("bar_uv");
+        const ImVec2 bsz = Art::Size("ping_bar_0");
+        const std::string bar = "ping_bar_" + std::to_string(q - 1);
+        const auto& slots = Sl.at("ping_slots");
+        for (int i = 0; i < q && i < static_cast<int>(slots.size()); ++i) {
+            const auto& sl = slots[i];
+            const float sx = sl[0].get<float>(), sy = sl[1].get<float>();
+            const float sw = sl[2].get<float>(), sh = sl[3].get<float>();
+            if (bsz.x <= 0.0f) {
+                break;
+            }
+            Art::SpriteUV(dl_, bar, ImVec2(fr.x + sx * kx, fr.y + sy * ky),
+                          ImVec2(fr.x + (sx + sw) * kx, fr.y + (sy + sh) * ky),
+                          ImVec2(uv[0].get<float>() / bsz.x, uv[1].get<float>() / bsz.y),
+                          ImVec2(uv[2].get<float>() / bsz.x, uv[3].get<float>() / bsz.y));
+        }
+    }
 }
 
 void Painter::PaintPage(const PageView& pv, PageHits* hits) {
@@ -1123,6 +1148,28 @@ void PaintStatus(double now) {
     s.now = now;
     Painter p(ImGui::GetForegroundDrawList());
     p.PaintStatus(st);
+}
+
+void SetPing(int ms) {
+    auto& s = Get();
+    std::scoped_lock lk{s.net_mutex};
+    s.ping_ms = ms;
+}
+
+int CurrentPing() {
+    auto& s = Get();
+    std::scoped_lock lk{s.net_mutex};
+    return s.ping_ms;
+}
+
+void PaintPing(double now) {
+    const int ms = CurrentPing();
+    if (!Ready() || ms < 0) {
+        return;
+    }
+    Get().now = now;
+    Painter p(ImGui::GetForegroundDrawList());
+    p.PaintPing(ms);
 }
 
 void PaintHint(const std::string& text, double now) {

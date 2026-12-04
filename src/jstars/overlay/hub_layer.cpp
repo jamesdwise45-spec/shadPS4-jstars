@@ -13,6 +13,7 @@
 #include "imgui/imgui_layer.h"
 #include "jstars/net/glue/autostart_glue.h"
 #include "jstars/net/netplay_profile.h"
+#include "jstars/online/ping_meter.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_bridge.h"
 #include "jstars/overlay/hub_controller.h"
@@ -28,7 +29,7 @@ class HubLayer final : public ImGui::Layer {
 public:
     void Draw() override;
     bool ShouldKeepDrawing() override {
-        return Bridge::IsOpen() || HubPainter::StatusVisible() || cover_up_ ||
+        return Bridge::IsOpen() || HubPainter::StatusVisible() || HubPainter::CurrentPing() >= 0 || cover_up_ ||
                Net::AutostartGlue::MaskingLocalPad();
     }
 
@@ -72,6 +73,25 @@ void PaintPlainStatus() {
     dl->AddText(at, st.warn ? IM_COL32(255, 200, 60, 255) : IM_COL32(255, 255, 255, 255), text.c_str());
 }
 
+// The in-match ping readout without the game's art (art folder missing): plain text in the tier colour, top left.
+void PaintPlainPing() {
+    namespace P = Online::Ping;
+    const int ms = HubPainter::CurrentPing();
+    if (ms < 0) {
+        return;
+    }
+    const std::string text = P::Text(ms);
+    const unsigned rgb = P::ColourFor(P::TierFor(ms));
+    auto& io = ImGui::GetIO();
+    const P::Box b = P::ToScreen(P::StripBox(0.0f), io.DisplaySize.x, io.DisplaySize.y);
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const ImVec2 sz = ImGui::CalcTextSize(text.c_str());
+    const ImVec2 at(b.x + 10.0f, b.y + (b.h - sz.y) * 0.5f);
+    dl->AddRectFilled(ImVec2(at.x - 10.0f, at.y - 6.0f), ImVec2(at.x + sz.x + 10.0f, at.y + sz.y + 6.0f),
+                      IM_COL32(0, 0, 0, 190), 4.0f);
+    dl->AddText(at, IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 255), text.c_str());
+}
+
 // The linked autostart's "Connecting..." cover (lobby sessions): the hub painter's Connecting screen in the game's own
 // art over the boot and the menus, on an opaque black base so nothing of the game shows through while the art
 // decodes. True while it is up (the hub and the status line wait underneath).
@@ -102,6 +122,9 @@ bool HubLayer::PaintCover() {
     v.steps = cv.steps;
     const int m = cv.elapsed_s / 60, s = cv.elapsed_s % 60;
     v.message = cv.message + "  -  " + std::to_string(m) + ":" + (s < 10 ? "0" : "") + std::to_string(s);
+    if (const int ping = HubPainter::CurrentPing(); ping >= 0) {
+        v.message += "  -  " + Online::Ping::Text(ping); // the link is up: its measured ping
+    }
     Art::Load();
     if (HubPainter::Ready()) {
         HubPainter::SetNetplay(v);
@@ -183,6 +206,15 @@ void HubLayer::Draw() {
     }
     if (!open) {
         PaintMenuHint();
+        // the ping readout (every online match, both PCs; the netplay glue sets it only while the link runs)
+        if (HubPainter::CurrentPing() >= 0) {
+            Art::Load();
+            if (HubPainter::Ready()) {
+                HubPainter::PaintPing(ImGui::GetTime());
+            } else {
+                PaintPlainPing();
+            }
+        }
         // the in-match status line (tester builds), in the game's own art
         if (HubPainter::StatusVisible()) {
             Art::Load();

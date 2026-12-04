@@ -35,6 +35,9 @@ std::string LocalStamp();
 /// The in-match status line (top right, in the game's own strip art). quality 0..5.
 void ShowLinkStatus(int ping_ms, int delay_frames, bool interrupted);
 
+/// The in-match ping readout (top left, every online match): the 1 s average in ms; -1 hides it.
+void ShowPing(int ms);
+
 /// The end line: stays on screen until the game closes. `desync`: drawn in the notice colour.
 void ShowEnd(const std::string& text, bool warn);
 

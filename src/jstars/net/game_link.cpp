@@ -59,6 +59,7 @@
 #include "jstars/net/traversal/signal.h"
 #include "jstars/netcore/hash.h"
 #include "jstars/mode/mode.h"
+#include "jstars/online/ping_meter.h"
 #include "jstars/resim/resim_driver.h"
 #include "jstars/resim/rewind_common.h"
 
@@ -217,6 +218,11 @@ struct State {
     std::atomic<bool> loop_ready{false};
     std::string fightstate_label;
     s64 last_overlay_us = 0;
+    // The in-match ping readout (every online match, both PCs; overlay only): the link's RTT, averaged over 1 s.
+    std::mutex ping_mutex;
+    JStars::Online::Ping::Meter ping_meter;
+    s64 last_ping_us = 0;
+    int ping_shown = -1;
     bool eboot_note_logged = false;
     // Latency counters (LogLatency).
     u64 waits = 0, waits_woken = 0; // waits for the other PC's input; woken by an arriving datagram
@@ -1098,6 +1104,32 @@ void TraceEnd(State& s, const EndInfo& e, bool flush_frames) {
              std::filesystem::path(std::u8string(s.trace.Dir().begin(), s.trace.Dir().end())).filename().string());
 }
 
+// The in-match ping readout: every sample into the 1 s average, the overlay told 4 times a second (and at once when
+// the link stops). Drawn by the overlay only; nothing here reaches the game.
+void ShowPing(State& s, bool running, double rtt_ms, s64 now_us) {
+    std::lock_guard lk(s.ping_mutex);
+    const double t = static_cast<double>(now_us) / 1e6;
+    if (!running) {
+        s.ping_meter.Clear();
+        if (s.ping_shown >= 0) {
+            s.ping_shown = -1;
+            Glue::ShowPing(-1);
+        }
+        return;
+    }
+    s.ping_meter.Add(t, rtt_ms);
+    if (now_us - s.last_ping_us < 250'000) {
+        return;
+    }
+    s.last_ping_us = now_us;
+    const int ms = s.ping_meter.Shown(t);
+    const int shown = JStars::Online::Ping::Visible(true, running, ms) ? ms : -1;
+    if (shown != s.ping_shown) {
+        s.ping_shown = shown;
+        Glue::ShowPing(shown);
+    }
+}
+
 // After every Run: the newly confirmed inputs and finalized checksums into the recorder, and the status line.
 void RecordFrames(State& s) {
     HostLoopStatus st;
@@ -1136,6 +1168,7 @@ void RecordFrames(State& s) {
         st = s.loop->Status();
     }
     const s64 now = NowUs();
+    ShowPing(s, st.running, st.ping_ms, now);
     if (s.opt.tester && st.running && now - s.last_overlay_us > 500'000) {
         s.last_overlay_us = now;
         Glue::ShowLinkStatus(static_cast<int>(st.ping_ms + 0.5), st.delay, st.interrupted);
