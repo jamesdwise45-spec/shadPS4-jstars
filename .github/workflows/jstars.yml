@@ -137,7 +137,13 @@ jobs:
             $ran++
             $measured += @($lines | Where-Object { $_ -match '^  \S+\s+\S' -and $_ -match 'digest|mxcsr|cpu|_fp_' } | ForEach-Object { "$($x.s): $($_.Trim())" })
             $secs = [int]$clock.Elapsed.TotalSeconds
-            if ($code -ne 0) { $failed += $x.s; Write-Host "FAIL: $($x.s) (exit $code, $secs s)" }
+            if ($code -ne 0) {
+              $failed += $x.s; Write-Host "FAIL: $($x.s) (exit $code, $secs s)"
+              # Annotation (public on the check run): the failure lines plus the suite's last lines.
+              $tail = @($lines | Where-Object { $_ -match 'FAIL|error|CHECK|Assert|not found|cannot|denied' } | Select-Object -Last 12) + @('----') + @($lines | Select-Object -Last 15)
+              $msg = (($tail | ForEach-Object { $_.TrimEnd() }) -join "`n") -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'
+              Write-Host "::error title=$($x.s) (exit $code)::$msg"
+            }
             else { Write-Host "ok: $($x.s) ($secs s)" }
           }
           # CPU-maths / determinism digests, outside the collapsed groups so they show in the plain log.
@@ -145,6 +151,8 @@ jobs:
           Write-Host ""
           Write-Host "==== CPU maths / determinism digests on $env:RUNNER_CPU ===="
           if ($measured.Count) { $measured | ForEach-Object { Write-Host "  $_" } } else { Write-Host "  (no digest lines found)" }
+          $note = (@("CPU: $env:RUNNER_CPU") + $measured) -join '%0A'
+          Write-Host "::notice title=Digests::$note"
           @("### Digests on $env:RUNNER_CPU", '```') + $measured + @('```') | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           if ($ran -eq 0) { Write-Host "FAILED: no suites ran"; exit 1 }
           if ($failed.Count) { Write-Host "FAILED: $($failed -join ', ')"; exit 1 }
