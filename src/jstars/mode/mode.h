@@ -48,6 +48,7 @@ enum class Feature : std::uint8_t {
     NewFighter,     // the added fighter
     VisualUpgrades, // any other presentation change (each its own toggle)
     GameplayChanges, // any other gameplay change
+    RunAhead,       // run-ahead: frames computed ahead with the current input hide the game's own reaction lag
     Count
 };
 

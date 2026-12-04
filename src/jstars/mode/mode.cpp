@@ -49,6 +49,7 @@ constexpr std::array<FeatureInfo, kFeatureCount> kTable{{
     {Feature::NewFighter, "new_fighter", E, "the added fighter"},
     {Feature::VisualUpgrades, "visual_upgrades", E, "any other presentation change"},
     {Feature::GameplayChanges, "gameplay_changes", E, "any other gameplay change"},
+    {Feature::RunAhead, "run_ahead", E, "run-ahead (lower input latency offline)"},
 }};
 
 constexpr bool TableInOrder() {

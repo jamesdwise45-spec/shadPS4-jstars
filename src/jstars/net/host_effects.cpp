@@ -40,6 +40,14 @@ size_t Deferred::Flush() {
     return run.size();
 }
 
+size_t Deferred::Discard() {
+    std::lock_guard lk(m_);
+    const size_t n = pending_.size();
+    pending_.clear();
+    discarded_ += n;
+    return n;
+}
+
 size_t Deferred::Pending() const {
     std::lock_guard lk(m_);
     return pending_.size();
@@ -63,6 +71,11 @@ uint64_t Deferred::Ran() const {
 Deferred& Global() {
     static Deferred d;
     return d;
+}
+
+uint64_t Deferred::Discarded() const {
+    std::lock_guard lk(m_);
+    return discarded_;
 }
 
 } // namespace JStars::Net::HostEffects

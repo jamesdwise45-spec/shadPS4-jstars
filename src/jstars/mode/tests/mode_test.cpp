@@ -61,7 +61,8 @@ int main(int argc, char** argv) {
         // ... and these are Enhanced
         for (const Feature f : {Feature::HubProfiles, Feature::HubRanked, Feature::HubRooms,
                                 Feature::GhostCpu, Feature::HdTextures, Feature::NewFighter,
-                                Feature::VisualUpgrades, Feature::GameplayChanges}) {
+                                Feature::VisualUpgrades, Feature::GameplayChanges,
+                                Feature::RunAhead}) {
             CHECK(Info(f).tier == Mode::Enhanced, "%s must be Enhanced", Info(f).key);
             CHECK(!Allows(Mode::Base, f), "%s blocked in Base", Info(f).key);
             CHECK(Allows(Mode::Enhanced, f), "%s allowed in Enhanced", Info(f).key);

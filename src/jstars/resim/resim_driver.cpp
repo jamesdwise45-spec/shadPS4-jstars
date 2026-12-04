@@ -19,9 +19,12 @@ using Snapshot::Status;
 namespace {
 std::atomic<bool> g_in_resim{false};
 std::atomic<bool> g_gate_on{true};
+std::atomic<bool> g_present_held{false};
 
 void SetInResim(bool on) {
-    g_in_resim.store(on && g_gate_on.load(std::memory_order_relaxed), std::memory_order_release);
+    const bool v = on && g_gate_on.load(std::memory_order_relaxed);
+    g_present_held.store(v, std::memory_order_release);
+    g_in_resim.store(v, std::memory_order_release);
 }
 } // namespace
 
@@ -31,6 +34,14 @@ void SetPresentGateEnabled(bool on) {
 
 bool InResim() {
     return g_in_resim.load(std::memory_order_acquire);
+}
+
+bool PresentHeld() {
+    return g_present_held.load(std::memory_order_acquire);
+}
+
+void SetPresentHeld(bool on) {
+    g_present_held.store(on && g_gate_on.load(std::memory_order_relaxed), std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------------------------------- HostLoopSource
