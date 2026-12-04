@@ -592,6 +592,8 @@ set(IME_LIB src/core/libraries/ime/error_dialog.cpp
 set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/core/libraries/pad/pad.h
             src/core/libraries/pad/pad_errors.h
+            src/jstars/pad_script.cpp
+            src/jstars/pad_script.h
 )
 
 set(SYSTEM_GESTURE_LIB

@@ -16,6 +16,8 @@
 #include <array>
 #include <optional>
 
+#include "jstars/pad_script.h"
+
 namespace Libraries::Pad {
 
 using Input::GameController;
@@ -441,7 +443,11 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     auto& controller = *it->second;
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);
-    return ProcessStates(pData, states.data(), ret_num);
+    const int result = ProcessStates(pData, states.data(), ret_num);
+    if (result > 0) {
+        JStars::PadScript::Apply(handle, pData, result);
+    }
+    return result;
 }
 
 int PS4_SYSV_ABI scePadReadBlasterForTracker() {

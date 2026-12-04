@@ -1012,9 +1012,21 @@ int PS4_SYSV_ABI sceNpTrophyRegisterContext(OrbisNpTrophyContext context,
     std::string np_comm_id;
     const auto& trophyMap = Common::ElfInfo::Instance().GetTrophyIndexMap();
     auto it = trophyMap.find(ctx.service_label);
-    if (it != trophyMap.end()) {
+    if (it == trophyMap.end()) {
+        // jstars: without sce_sys/npbind.dat there is no NP communication ID. Some games
+        // (e.g. CUSA01593) treat a failed registration as fatal and never draw a frame, so
+        // register an empty trophy set under a placeholder ID instead of failing.
+        np_comm_id = "NOBIND_" + std::string(Common::ElfInfo::Instance().GameSerial());
+        LOG_WARNING(Lib_NpTrophy,
+                    "jstars: no npCommId for service_label {} (npbind.dat missing?); "
+                    "registering an empty trophy set as {}",
+                    ctx.service_label, np_comm_id);
+    }
+    if (it != trophyMap.end() || !np_comm_id.empty()) {
         // If we have an NP communication ID, prepare proper trophy paths
-        np_comm_id = it->second;
+        if (it != trophyMap.end()) {
+            np_comm_id = it->second;
+        }
 
         const auto trophy_base =
             Common::FS::GetUserPath(Common::FS::PathType::TrophyDir) / np_comm_id;
@@ -1028,10 +1040,6 @@ int PS4_SYSV_ABI sceNpTrophyRegisterContext(OrbisNpTrophyContext context,
             LOG_ERROR(Lib_NpTrophy, "Could not find trophy files.");
             // Stub success here to prevent issues specific to missing a trophy key.
         }
-    } else {
-        LOG_ERROR(Lib_NpTrophy, "No npCommId found for trophy index/service_label: {}",
-                  ctx.service_label);
-        return ORBIS_NP_UTIL_ERROR_INVALID_TITLEID;
     }
 
     ctx.registered = true;

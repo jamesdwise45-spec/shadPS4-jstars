@@ -439,6 +439,36 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
         }
     }
 
+    // jstars: games that ship their own libc.prx (e.g. CUSA01593) also export the C library
+    // there under the library name "libc". When no firmware libSceLibcInternal.sprx is present,
+    // our HLE copy lacks malloc/free/time/printf and friends, so modules such as libSceFios2
+    // would get stubs returning 0. Bind those imports to the game's own libc exports instead.
+    if (library->name == "libSceLibcInternal") {
+        for (const auto& mod : m_modules) {
+            if (mod->export_sym.GetSize() == 0) {
+                continue;
+            }
+            for (const auto& lib : mod->GetExportLibs()) {
+                if (lib.name != "libc") {
+                    continue;
+                }
+                for (const auto& exp_mod : mod->GetExportModules()) {
+                    Loader::SymbolResolver alt = sr;
+                    alt.library = lib.name;
+                    alt.library_version = lib.version;
+                    alt.module = exp_mod.name;
+                    record = mod->export_sym.FindSymbol(alt);
+                    if (record) {
+                        LOG_INFO(Core_Linker, "jstars: {} from libSceLibcInternal bound to {}",
+                                 sr.name, mod->name);
+                        *return_info = *record;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
     const auto aeronid = AeroLib::FindByNid(sr.name.c_str());
     if (sym_type == Loader::SymbolType::Object) {
         return_info->symbol.nidName = aeronid ? aeronid->name : "Unknown object";
