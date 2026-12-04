@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 
 #include <imgui.h>
 
@@ -100,10 +102,94 @@ void RightColumn(ImDrawList* dl, const L::RowArt& art, const L::Output& o, const
     }
 }
 
+struct Opening {
+    L::IntroClock clock;
+    double wait_since = -1.0; // the main page was ready but the opening's images were still coming
+};
+
+Opening& GetOpening() {
+    static Opening o;
+    return o;
+}
+
+bool OpeningOff() {
+    static const bool off = [] {
+        const char* v = std::getenv("JSTARS_LAUNCHER_NO_INTRO");
+        return v != nullptr && std::string_view(v) == "1";
+    }();
+    return off;
+}
+
+// any key, pad button, mouse button, wheel or typed character this frame
+bool AnyInput() {
+    const auto& io = ImGui::GetIO();
+    for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
+        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(k), false)) {
+            return true;
+        }
+    }
+    return io.MouseWheel != 0.0f || io.MouseWheelH != 0.0f || !io.InputQueueCharacters.empty();
+}
+
+// the title stage over the main page, at `f` (design units; the page is already painted)
+void PaintOpening(ImDrawList* dl, const L::Output& o, const L::IntroFrame& f) {
+    const float k = f.stage;
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    dl->AddRectFilled(ImVec2(0, 0), size, IM_COL32(0, 0, 0, static_cast<int>(k * 255.0f + 0.5f)));
+    Cover(dl, "ln_title_sky", o.window, Alpha(f.sky * k));
+    if (Art::Ready("ln_title_side")) {
+        const ImVec2 s = Art::Size("ln_title_side");
+        const float h = 1080, w = s.y > 0 ? s.x * h / s.y : 0;
+        Put(dl, "ln_title_side", Rect{1920 - w + 40 + f.side_dx, 0, w, h}, Alpha(k));
+    }
+    if (Art::Ready("ln_title_speed")) {
+        const ImVec2 s = Art::Size("ln_title_speed");
+        const float w = 1000, h = s.x > 0 ? w * s.y / s.x : 0;
+        Put(dl, "ln_title_speed", Rect{920 + f.chara_dx * 0.5f, 330, w, h}, Alpha(f.speed * k * 0.9f));
+    }
+    if (const float a = Aspect("ln_title_chara"); a > 0) {
+        const float h = 940, w = h * a;
+        Put(dl, "ln_title_chara", Rect{1880 - w + f.chara_dx, 1080 + 40 - h, w, h}, Alpha(f.chara * k));
+    }
+    if (const float a = Aspect("ln_logo"); a > 0) {
+        const float w = 760, h = w / a;
+        const Rect logo{96, 120 + f.logo_dy, w, h};
+        Put(dl, "ln_logo", logo, Alpha(f.logo * k));
+        if (f.flare > 0 && Art::Ready("ln_title_flare")) {
+            const float d = 240 * f.flare;
+            Put(dl, "ln_title_flare", Rect{logo.x + w * 0.86f - d / 2, logo.y + h * 0.42f - d / 2, d, d},
+                Alpha(f.flare * k));
+        }
+    }
+}
+
 } // namespace
 
 bool Ready() {
-    return Art::FontReady() && Art::AllReady(L::RequiredSprites());
+    if (!Art::FontReady() || !Art::AllReady(L::RequiredSprites())) {
+        return false;
+    }
+    // the opening's own images may still be decoding: give them a moment before the first paint
+    // decides (without them the main page simply shows at once)
+    auto& op = GetOpening();
+    if (!op.clock.Decided() && !OpeningOff() && !Art::AllReady(L::IntroSprites()) && Art::ImagesPending() > 0) {
+        const double now = ImGui::GetTime();
+        if (op.wait_since < 0) {
+            op.wait_since = now;
+        }
+        if (now - op.wait_since < 0.6) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IntroPlaying() {
+    return GetOpening().clock.Playing();
+}
+
+void SkipIntro() {
+    GetOpening().clock.Skip();
 }
 
 void Paint(const View& v, double now, HubPainter::PageHits* hits) {
@@ -141,6 +227,15 @@ void Paint(const View& v, double now, HubPainter::PageHits* hits) {
     }
     in.logo_aspect = Aspect("ln_logo");
     const L::Output o = L::Compute(in, measure);
+
+    // the opening: decided on the first paint, once per launcher start
+    auto& op = GetOpening();
+    if (!op.clock.Decided()) {
+        op.clock.Start(L::IntroGate{in.window_w, in.window_h, Art::AllReady(L::IntroSprites()), OpeningOff(), false},
+                       now);
+    }
+    const bool small = in.window_w < 960 || in.window_h < 540;
+    const L::IntroFrame intro = op.clock.Frame(now, op.clock.Playing() && (small || AnyInput()));
 
     // background: paper and panel linework over the whole window, vignette, manga strips
     Cover(dl, "ln_paper", o.window);
@@ -233,11 +328,17 @@ void Paint(const View& v, double now, HubPainter::PageHits* hits) {
         x += Art::TextWidth(in.guide[i].label, gs) + g.guide_item_gap;
     }
 
+    if (!intro.done) {
+        PaintOpening(dl, o, intro);
+    }
+
     if (hits != nullptr) {
         hits->rows.clear();
         hits->buttons.clear();
-        for (const auto& r : o.rows) {
-            hits->rows.push_back(L::ToWindow(o, r.plate));
+        if (intro.done) { // the click that skips the opening does nothing else
+            for (const auto& r : o.rows) {
+                hits->rows.push_back(L::ToWindow(o, r.plate));
+            }
         }
     }
 }

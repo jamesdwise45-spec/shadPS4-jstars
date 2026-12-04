@@ -317,6 +317,12 @@ const std::vector<PackSpec>& LauncherPacks() {
         {"ln_bg", kOp, "progress/bg/progress_bg_ALL_m.pak"},
         {"ln_menu_us", kOp, "progress/mainmenu/progress_scene_mainmenu_US_m.pak"},
         {"ln_menu_ns", kOp, "progress/mainmenu/progress_scene_mainmenu_NS_m.pak"},
+        // the opening: the title screen's sky, wing, speed band and flare, and a fighter
+        {"ln_title", kOp, "progress/title/progress_scene_title_ALL_m.pak"},
+        {"ln_title_us", kOp, "progress/title/progress_scene_title_US_m.pak"},
+        {"ln_chara_7", kOp, "progress/title_chara/title_chara_007_ALL_m.pak"},
+        {"ln_chara_4", kOp, "progress/title_chara/title_chara_004_ALL_m.pak"},
+        {"ln_chara_0", kOp, "progress/title_chara/title_chara_000_ALL_m.pak"},
     };
     return packs;
 }
@@ -332,6 +338,13 @@ const std::vector<SpriteSpec>& LauncherSprites() {
             {"ln_strip_top", "ln_bg", "common_bg.srd", "comic_up_000", kNone, false},
             {"ln_strip_bottom", "ln_bg", "common_bg.srd", "comic_dn_000", kNone, false},
             {"ln_shadow", "ln_bg", "common_shadow.srd", "shadow_000", kNone, false},
+            {"ln_title_sky", "ln_title", "title_bg.srd", "title_bg_000", kNone, false},
+            {"ln_title_side", "ln_title", "title_bg.srd", "title_bg_side_r", kNone, false},
+            {"ln_title_speed", "ln_title", "title_bg.srd", "title_bg_ef_r_md", kNone, false},
+            {"ln_title_flare", "ln_title_us", "title_logo_US.srd", "title_logo_ef_000", kNone, true},
+            {"ln_title_chara", "ln_chara_7", "title_chara_007.srd", "title_chara_007", kNone, false, true},
+            {"ln_title_chara", "ln_chara_4", "title_chara_004.srd", "title_chara_004", kNone, false, true},
+            {"ln_title_chara", "ln_chara_0", "title_chara_000.srd", "title_chara_000", kNone, false, true},
         };
         struct Menu {
             std::string_view name, srd, texture;

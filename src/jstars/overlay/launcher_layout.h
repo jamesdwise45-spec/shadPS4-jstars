@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -287,6 +288,117 @@ inline Output Compute(const Input& in, const Measure& m, const Grid& g = kGrid) 
     o.guide = {960 - gw / 2, o.window.Bottom() - g.guide_bottom - g.guide_h, gw, g.guide_h};
     return o;
 }
+
+// ---- the opening ("Title Stage", research LAUNCHER_ART_REDESIGN.md direction A) ---------------
+// Once per launcher start, before the main page: the title screen's sky and red wing come in, the
+// fighter sweeps in from the right with the speed band, the logo drops in with its flare, then the
+// whole stage fades out over the main page. Any input ends it at once.
+
+inline constexpr float kIntroMs = 1200;    // the whole opening
+inline constexpr float kIntroFadeMs = 350; // its last part: the stage fades out over the main page
+
+/// The pieces the opening needs (plus the main page's own); the flare and the wing are drawn
+/// when present.
+inline const std::vector<std::string>& IntroSprites() {
+    static const std::vector<std::string> names = {"ln_title_sky", "ln_title_chara", "ln_logo"};
+    return names;
+}
+
+/// Whether the opening may play.
+struct IntroGate {
+    float window_w = 0, window_h = 0; // pixels
+    bool pieces_ready = false;        // IntroSprites() and the main page are ready
+    bool switched_off = false;        // JSTARS_LAUNCHER_NO_INTRO=1
+    bool played = false;              // already decided this launcher start
+};
+inline bool IntroAllowed(const IntroGate& g) {
+    return !g.switched_off && !g.played && g.pieces_ready && g.window_w >= 960 && g.window_h >= 540;
+}
+
+/// Where the opening is at `ms` after it started (0..1 values; offsets in design pixels).
+struct IntroFrame {
+    float sky = 0;        // the sky's opacity (from black)
+    float side_dx = 0;    // the wing's offset from its place (slides in from the right)
+    float chara_dx = 0;   // the fighter's offset (sweeps in from the right)
+    float chara = 0;      // the fighter's opacity
+    float speed = 0;      // the speed band's opacity
+    float logo_dy = 0;    // the logo's offset (drops in from above)
+    float logo = 0;       // the logo's opacity
+    float flare = 0;      // the flare's opacity and scale
+    float stage = 1;      // the whole stage's opacity over the main page (fades out at the end)
+    bool done = false;
+};
+
+inline float IntroEase(float ms, float from, float len) {
+    const float t = std::clamp((ms - from) / len, 0.0f, 1.0f);
+    return 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t); // ease out
+}
+
+inline IntroFrame IntroAt(float ms) {
+    IntroFrame f;
+    if (!(ms < kIntroMs)) { // also NaN
+        f.sky = f.chara = f.logo = 1;
+        f.stage = 0;
+        f.done = true;
+        return f;
+    }
+    ms = std::max(ms, 0.0f);
+    f.sky = IntroEase(ms, 0, 250);
+    f.side_dx = (1.0f - IntroEase(ms, 0, 350)) * 600.0f;
+    const float c = IntroEase(ms, 120, 420);
+    f.chara_dx = (1.0f - c) * 900.0f;
+    f.chara = std::min(1.0f, c * 2.0f);
+    f.speed = IntroEase(ms, 120, 200) * (1.0f - IntroEase(ms, 520, 330));
+    const float l = IntroEase(ms, 300, 350);
+    f.logo_dy = (1.0f - l) * -60.0f;
+    f.logo = l;
+    f.flare = ms < 560 ? 0.0f : std::max(0.0f, std::sin(std::min(1.0f, (ms - 560) / 300.0f) * 3.14159265f));
+    f.stage = 1.0f - std::clamp((ms - (kIntroMs - kIntroFadeMs)) / kIntroFadeMs, 0.0f, 1.0f);
+    return f;
+}
+
+/// The opening's clock: Start once, then Frame every paint; any input skips to the end.
+class IntroClock {
+public:
+    /// Decides once per launcher start; returns whether it plays.
+    bool Start(const IntroGate& g, double now) {
+        if (decided_) {
+            return playing_;
+        }
+        decided_ = true;
+        playing_ = IntroAllowed(g);
+        start_ = now;
+        return playing_;
+    }
+    bool Decided() const {
+        return decided_;
+    }
+    bool Playing() const {
+        return playing_;
+    }
+    void Skip() {
+        decided_ = true;
+        playing_ = false;
+    }
+    IntroFrame Frame(double now, bool input) {
+        if (input) {
+            Skip();
+        }
+        if (!playing_) {
+            return IntroAt(kIntroMs);
+        }
+        IntroFrame f = IntroAt(static_cast<float>((now - start_) * 1000.0));
+        if (f.done) {
+            playing_ = false;
+        }
+        return f;
+    }
+
+private:
+    bool decided_ = false;
+    bool playing_ = false;
+    double start_ = 0;
+};
 
 /// Design rectangle -> window pixels {x0, y0, x1, y1}.
 inline std::array<float, 4> ToWindow(const Output& o, const Rect& r) {

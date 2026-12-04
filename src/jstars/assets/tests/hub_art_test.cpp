@@ -709,7 +709,7 @@ void TestLauncherList() {
     CHECK(OpaqueRect(img) == (std::array<int, 4>{1, 2, 3, 2}));
     // every launcher sprite name is new (no clash with the hub's) and every pack it names exists
     const auto names = LauncherSpriteNames();
-    CHECK(names.size() == 25);
+    CHECK(names.size() == 30);
     for (const auto& n : names) {
         CHECK(n.rfind("ln_", 0) == 0);
         for (const auto& h : HubSprites()) {

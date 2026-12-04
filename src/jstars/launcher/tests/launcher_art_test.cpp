@@ -250,6 +250,72 @@ int main(int argc, char** argv) {
     }
     CHECK(L::FindRowArt("unknown") == nullptr, "no art for unknown rows");
 
+    // the opening: ends by 1.5 s, any input ends it, and it never plays when it should not
+    {
+        float end_ms = -1;
+        bool sane = true;
+        for (int ms = 0; ms <= 1500; ++ms) {
+            const L::IntroFrame f = L::IntroAt(static_cast<float>(ms));
+            for (const float v : {f.sky, f.chara, f.speed, f.logo, f.flare, f.stage}) {
+                sane = sane && v >= 0.0f && v <= 1.0f;
+            }
+            if (f.done && end_ms < 0) {
+                end_ms = static_cast<float>(ms);
+                CHECK(f.stage == 0.0f, "the stage is gone when it ends");
+            }
+            if (ms <= 1200 - 350) { // before the fade-out the stage is fully there
+                sane = sane && f.stage == 1.0f;
+            }
+        }
+        CHECK(sane, "opening values in 0..1");
+        CHECK(end_ms > 0 && end_ms <= 1500, "the opening ends at %.0f ms", end_ms);
+        RESULT("intro_end_ms", "%.0f", end_ms);
+        const L::IntroFrame settled = L::IntroAt(L::kIntroMs - L::kIntroFadeMs);
+        CHECK(settled.logo > 0.99f && settled.chara > 0.99f && std::abs(settled.chara_dx) < 1.0f &&
+                  std::abs(settled.logo_dy) < 1.0f && settled.sky > 0.99f,
+              "everything in place before the fade-out");
+        CHECK(L::IntroAt(0).stage == 1.0f && L::IntroAt(0).sky < 0.01f && L::IntroAt(0).chara_dx > 100.0f,
+              "starts from black, the fighter off to the right");
+        CHECK(L::IntroAt(std::nanf("")).done && L::IntroAt(-5).stage == 1.0f, "odd times handled");
+
+        const L::IntroGate ok{960, 540, true, false, false};
+        CHECK(L::IntroAllowed(ok), "plays at 960x540");
+        CHECK(L::IntroAllowed(L::IntroGate{1080, 1920, true, false, false}), "plays in portrait");
+        CHECK(!L::IntroAllowed(L::IntroGate{959, 540, true, false, false}) &&
+                  !L::IntroAllowed(L::IntroGate{960, 539, true, false, false}),
+              "never under 960x540");
+        CHECK(!L::IntroAllowed(L::IntroGate{1920, 1080, false, false, false}), "never with a piece missing");
+        CHECK(!L::IntroAllowed(L::IntroGate{1920, 1080, true, true, false}), "JSTARS_LAUNCHER_NO_INTRO");
+        CHECK(!L::IntroAllowed(L::IntroGate{1920, 1080, true, false, true}), "never twice");
+
+        // the clock: plays, any input ends it at once, and only once per start
+        L::IntroClock c;
+        CHECK(c.Start(ok, 10.0) && c.Playing(), "starts");
+        CHECK(!c.Frame(10.3, false).done && c.Playing(), "still playing at 300 ms");
+        const L::IntroFrame skipped = c.Frame(10.31, true);
+        CHECK(skipped.done && skipped.stage == 0.0f && !c.Playing(), "input skips it at once");
+        CHECK(c.Frame(10.32, false).done && !c.Start(ok, 11.0), "stays over; no second start");
+        L::IntroClock c2;
+        CHECK(c2.Start(ok, 0.0), "starts");
+        bool over = false;
+        double t = 0;
+        for (; t < 2.0 && !over; t += 1.0 / 60) {
+            over = c2.Frame(t, false).done;
+        }
+        CHECK(over && t <= 1.5 + 1.0 / 60, "ends by itself at %.3f s", t);
+        // missing pieces: the page shows at once, now and later
+        L::IntroClock c3;
+        CHECK(!c3.Start(L::IntroGate{1920, 1080, false, false, false}, 0.0) && c3.Frame(0.0, false).done &&
+                  c3.Frame(0.5, false).stage == 0.0f && !c3.Start(ok, 1.0),
+              "fallback: no opening, the main page straight away");
+        L::IntroClock c4;
+        CHECK(!c4.Start(L::IntroGate{1920, 1080, true, true, false}, 0.0) && c4.Frame(0.1, false).done,
+              "switched off: the main page straight away");
+        for (const auto& n : L::IntroSprites()) {
+            CHECK(n.starts_with("ln_"), "opening sprite %s is a launcher sprite", n.c_str());
+        }
+    }
+
     // the real main page (launcher_model): its rows are the ones laid out above, and every one is
     // reached by pad / keyboard (Up, Down) and by the mouse at the window sizes the layout allows
     {
