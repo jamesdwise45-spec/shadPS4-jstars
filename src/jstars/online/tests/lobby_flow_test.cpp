@@ -901,7 +901,8 @@ int main()
             press(q, In::Cross);   // Accept: no wait
             CHECK(g_srv.calls > calls && q.flow.in_room() && q.flow.room().id == p.flow.room().id);
         }
-        // the joiner asks first (the host is slow): the joiner's room after its short wait, the host's offer turns to Accept
+        // the joiner asks first (the host is slow): it waits for the host's room, however long, and then joins it as
+        // slot 1 (lobby pair 20261204-163914: the joiner made the room and the old host became player 2)
         CHECK(session(cp, cq, sid));
         {
             Client p(cp), q(cq);
@@ -909,13 +910,64 @@ int main()
             q.flow.open_rematch_offer(sid, false);
             pump(p), pump(q);
             press(q, In::Cross);
-            CHECK(!q.flow.in_room() && !q.flow.view().busy.empty());
-            advance({&p, &q}, 2000);
-            CHECK(q.flow.in_room() && q.flow.room().you == 0);
-            advance({&p}, 3500);
-            CHECK(p.flow.view().dialog_title == "Sabo wants a rematch");
+            CHECK(!q.flow.in_room() && q.flow.view().busy == "Waiting for the other player to choose Rematch...");
+            advance({&p, &q}, 20000);
+            CHECK(!q.flow.in_room());                                   // never makes the room itself
+            CHECK(p.flow.view().dialog_title == "The online match ended");   // so the host sees no offer
             press(p, In::Cross);
-            CHECK(p.flow.in_room() && p.flow.room().id == q.flow.room().id);
+            CHECK(p.flow.in_room() && p.flow.room().you == 0);
+            advance({&p, &q}, 2500);
+            CHECK(q.flow.in_room() && q.flow.room().id == p.flow.room().id && q.flow.room().you == 1);
+            bool asked = false;
+            for (const auto& l : q.logs) asked = asked || (l.find("rematch_ask") != std::string::npos && l.find("host_room") != std::string::npos);
+            CHECK(asked);
+        }
+        // the race of the pair run: the joiner's return game boots seconds before the host's (autopilot step 2 calls
+        // open_rematch straight away): roles still hold
+        CHECK(session(cp, cq, sid));
+        {
+            Client p(cp), q(cq);
+            q.flow.open_rematch(sid, false);
+            pump(q);
+            advance({&q}, 3000);                                        // the host is still booting
+            CHECK(!q.flow.in_room());
+            p.flow.open_rematch(sid, true);
+            pump(p);
+            CHECK(p.flow.in_room() && p.flow.room().you == 0);
+            advance({&p, &q}, 2500);
+            CHECK(q.flow.in_room() && q.flow.room().you == 1 && q.flow.room().id == p.flow.room().id);
+            press(q, In::Cross);
+            press(p, In::Cross);
+            advance({&p, &q}, 7000);
+            CHECK(p.handoffs.size() == 1 && q.handoffs.size() == 1 && p.handoffs[0].host && !q.handoffs[0].host);   // same sides
+        }
+        // the joiner can stop waiting (Circle); after the stub's lifetime it gives up in plain words
+        CHECK(session(cp, cq, sid));
+        {
+            Client q(cq);
+            q.flow.open_rematch(sid, false);
+            pump(q);
+            advance({&q}, 4000);
+            press(q, In::Circle);
+            CHECK(q.flow.screen() == Screen::Closed && !q.flow.in_room());
+            Client q2(cq);
+            q2.flow.open_rematch(sid, false);
+            pump(q2);
+            advance({&q2}, kRematchWaitMs + 1000);
+            CHECK(!q2.flow.in_room() && q2.flow.view().dialog &&
+                  q2.flow.view().dialog_text.size() == 1 &&
+                  q2.flow.view().dialog_text[0].find("not coming back") != std::string::npos);
+        }
+        // an older Worker without the peek route: the joiner asks at once (the old behaviour; the call answers)
+        CHECK(session(cp, cq, sid));
+        {
+            g_srv.rematch_peek = false;
+            Client q(cq);
+            q.flow.open_rematch(sid, false);
+            pump(q);
+            advance({&q}, 1000);
+            CHECK(q.flow.in_room());
+            g_srv.rematch_peek = true;
         }
         // Back to the lobby closes; an older Worker (no peek route) still offers Rematch, quietly
         CHECK(session(cp, cq, sid));
