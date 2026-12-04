@@ -272,6 +272,34 @@ int main()
         pump(on);
         CHECK(on.flow.screen() == Screen::Closed);
     }
+    // Quick Match from two players on one internet connection: the Worker refuses the second (rate_limited, retry 15);
+    // the player is told why and what to do, not "Too many tries". A short wait asked for while polling still just waits.
+    {
+        for (auto& kv : g_srv.tickets) kv.second.open = false;   // leftovers of the tests above
+        g_srv.one_address = true;
+        Client x(cfg("5151000051510000515100005151aaaa", "Luffy")), y(cfg("5252000052520000525200005252bbbb", "Zoro"));
+        x.flow.open(Entry::QuickMatch);
+        pump(x);
+        advance({&x}, 1000);
+        y.flow.open(Entry::QuickMatch);
+        pump(y);
+        FlowView yv = y.flow.view();
+        CHECK(yv.dialog && yv.dialog_title == "Quick Match" && yv.dialog_text.size() == 1 &&
+              yv.dialog_text[0] == "Quick Match can't pair two players on the same internet connection, and only one of you "
+                                   "can search at a time. To play someone on your connection, use Create Room and Join by Code.");
+        bool logged = false;
+        for (const auto& l : y.logs) logged = logged || l.find("quick_refused") != std::string::npos;
+        CHECK(logged);
+        press(y, In::Cross);
+        CHECK(y.flow.screen() == Screen::Closed);
+        g_srv.inject.push_back(MockWorker::Server::err(429, "rate_limited", 5));
+        advance({&x}, 4000);
+        CHECK(g_srv.inject.empty() && x.flow.screen() == Screen::Quick && !x.flow.view().dialog);
+        advance({&x}, 6000);
+        CHECK(x.flow.screen() == Screen::Quick && !x.flow.view().dialog);
+        press(x, In::Circle);
+        g_srv.one_address = false;
+    }
 
     // ---- 4. the host leaves: the joiner moves to slot 0 and becomes the host of the next session ----
     {

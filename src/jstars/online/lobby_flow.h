@@ -142,6 +142,9 @@ inline constexpr int64_t kRematchWaitPeekTopMs = 8000;
 // The match-ended dialog keeps "<name> wants a rematch" this long after the last answer that said so: one answer that
 // misses the other's offer never hides it; an offer that is really gone (the other stopped waiting) goes away.
 inline constexpr int64_t kRematchOfferHoldMs = 12000;
+inline constexpr const char* kQuickOneAddressText =
+    "Quick Match can't pair two players on the same internet connection, and only one of you can search at a time. "
+    "To play someone on your connection, use Create Room and Join by Code.";
 inline constexpr int kHeartbeatMisses = 3;   // network failures in a row before "lost contact" (the server drops at 30 s)
 inline constexpr int kRoomNameMax = 24;      // characters
 inline constexpr int kNameMax = 16;          // characters of a player name on screen
@@ -826,6 +829,14 @@ inline void Flow::reply(int id, const Reply& r)
         }
         if (!r.ok()) {
             ticket_.clear();
+            if (p == Purpose::Quick && r.err == Err::RateLimited) {
+                // The Worker allows one waiting ticket per internet address and never pairs two tickets from one
+                // address (worker.js opQuick): friends in one house get this, not a real flood. Its own limit on
+                // Quick Match starts gives the same code; these words cover both.
+                log("lobby_error", {{"err", "quick_refused"}});
+                error_text(kQuickOneAddressText, AfterOk::Close, "Quick Match");
+                return;
+            }
             Reply e = r;
             if (e.err == Err::NotFound) e.err = Err::Expired;
             error(e, AfterOk::Close, "Quick Match");
