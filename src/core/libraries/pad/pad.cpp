@@ -459,7 +459,16 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     if (boundary) {
         JStars::Resim::NoteBoundary(); // synctest hook (no-op unless JSTARS_SYNCTEST is set)
         // Latency probe (off unless JSTARS_LATENCY_PROBE / a probe pad script): fighter state at the boundary.
-        JStars::LatencyProbe::OnBoundary();
+        // The pad index lets it count one game frame per pad 1 + pad 2 read pair under netplay.
+        int pad_index = -1;
+        auto& all = *Common::Singleton<GameControllers>::Instance();
+        for (int i = 0; i < 4; ++i) {
+            if (all[i] == &controller) {
+                pad_index = i;
+                break;
+            }
+        }
+        JStars::LatencyProbe::OnBoundary(pad_index);
     }
     if (result > 0) {
         JStars::PadScript::Apply(handle, pData, result);

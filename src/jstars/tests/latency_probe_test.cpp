@@ -10,6 +10,9 @@
 // fighter (walking, or reacting already) is flagged; a press with no reaction times out with -1; a control swap
 // (the other fighter reacts) shows in first_fighters / owner_first; "seen" watches from game input edges with
 // de-duplication; the auto owner (first quiet fighter, then learned); the CSV line has as many fields as the header; signal parsing.
+// Netplay 2P (two pad reads, two boundaries per game frame): frames count game frames, ms unchanged; the 2P auto
+// owner is the fighter that reacts first to that player's presses and not to the other player's (a busy owner, a
+// partner and an effect slot that react to everybody do not win).
 //   build: cl /std:c++20 /EHsc /I src src\jstars\latency_probe_core.cpp src\jstars\tests\latency_probe_test.cpp
 
 #include <cstdio>
@@ -61,15 +64,16 @@ struct Sim {
         }
     }
     // One game frame: boundary sample (state of the previous frame), then idle animation time, then the flip.
-    void Boundary(bool rerun = false) {
+    void Boundary(bool rerun = false, int pad = -1, bool step = true) {
         Presents(t);
         Sample s;
         s.t_ms = t;
         s.rerun = rerun;
+        s.read_pad = pad;
         s.fighters = f;
         s.net = net;
         det.OnSample(s);
-        if (!rerun) {
+        if (!rerun && step) {
             for (auto& x : f) {
                 x.x += x.vx;
                 x.z += x.vz;
@@ -383,7 +387,150 @@ static void TestAutoOwner() {
     }
 }
 
+// One netplay 2P game frame: the game reads pad 1 then pad 2, every read a boundary (no simulation in between).
+// `press` = 0 / 1: that player's pad read returns CROSS this frame (a "seen" edge); -1: nobody presses.
+static void Frame2(Sim& sim, int press = -1) {
+    sim.Boundary(false, 0, false);
+    sim.det.OnGameInput(0, press == 0 ? 0x4000 : 0, false, sim.t, 1e6 + sim.t);
+    sim.Boundary(false, 1, true);
+    sim.det.OnGameInput(1, press == 1 ? 0x4000 : 0, false, sim.t + 0.1, 1e6 + sim.t + 0.1);
+    sim.Flip();
+    sim.Advance();
+}
+
+// Two reads per game frame: with grouping the press and reaction are counted in game frames (3, ~33 ms per frame)
+// and reads_per_frame is 2; without it (the old behaviour) the same reaction counts 6 pad reads at ~17 ms. The ms
+// latency is the same either way.
+static void TestTwoReadsPerFrame() {
+    for (const bool group : {true, false}) {
+        Config c = Cfg();
+        c.group_pad_reads = group;
+        Sim sim(c);
+        for (int i = 0; i < 30; ++i) {
+            Frame2(sim);
+        }
+        // Game frame 30: P2's read returns the press; the game reacts on its state 3 game frames later.
+        Frame2(sim, 1);
+        for (int i = 1; i <= 40; ++i) {
+            if (i == 3) {
+                sim.f[1].state = 31;
+            }
+            Frame2(sim);
+        }
+        const auto rows = sim.Done();
+        CHECK(rows.size() == 1);
+        if (rows.empty()) {
+            continue;
+        }
+        const Row& r = rows[0];
+        CHECK(r.kind == "seen" && r.player == 1 && r.fighter == 1);
+        // Press at t(30) + 0.1 (pad 2 read); reaction boundary at t(33) (pad 1 read); present = t(33) + 25.
+        CHECK(std::abs(r.latency_ms - (3 * kFrame + 25.0 - 0.1)) < 1e-6);
+        if (group) {
+            CHECK(r.press_frame == 30 && r.seen_frame == 30);
+            CHECK(r.reaction_frame == 33 && r.latency_frames == 3);
+            CHECK(std::abs(r.frame_ms - (3 * kFrame - 0.1) / 3) < 1e-6);
+            CHECK(r.reads_per_frame == 2);
+            CHECK(sim.det.ReadsPerFrame() == 2);
+        } else {
+            CHECK(r.press_frame == 61 && r.reaction_frame == 66 && r.latency_frames == 5);
+            CHECK(r.reads_per_frame == 1);
+        }
+    }
+    // Offline (one boundary per frame, pad index known): grouping on changes nothing.
+    Config c = Cfg();
+    c.group_pad_reads = true;
+    Sim sim(c);
+    sim.Run(30);
+    sim.Boundary(false, 0);
+    sim.det.OnPress(0, 0x4000, sim.t, 1e6 + sim.t);
+    sim.Flip();
+    sim.Advance();
+    sim.Run(2);
+    sim.f[0].state = 31;
+    sim.Run(30);
+    const auto rows = sim.Done();
+    CHECK(rows.size() == 1 && rows[0].latency_frames == 3 && rows[0].reads_per_frame == 1);
+}
+
+// 2P netplay auto owner. Fighters: 0 = P1 (busy: its state changes just before every P1 press, so never "quiet"),
+// 4 = P2, 1 = a COM partner that reacts to every press one frame after the owner, 5 = an effect slot that reacts to
+// every press on the same frame as the owner; P2's fighter also reacts first to some P1 presses (hit). The 1P rule (first quiet fighter to react, then the quiet vote) picks
+// 5 for P1; the 2P rule must settle on P1 -> 0, P2 -> 4.
+static void TestWrongOwner2P() {
+    Config c = Cfg();
+    c.fighter_of_player = {-1, -1, -1, -1};
+    c.group_pad_reads = true;
+    Sim sim(c);
+    for (const int i : {1, 4, 5}) {
+        sim.f[size_t(i)].valid = true;
+        sim.f[size_t(i)].state = 120;
+        sim.f[size_t(i)].x = float(i);
+    }
+    std::vector<Row> rows;
+    const auto press = [&](int player, bool p2_hit) {
+        const int owner = player == 0 ? 0 : 4;
+        if (player == 0) {
+            for (int i = 0; i < 20; ++i) {
+                Frame2(sim);
+            }
+            sim.f[0].state = 7; // P1's fighter is busy (hit stun ends) 3 frames before the press
+            for (int i = 0; i < 3; ++i) {
+                Frame2(sim);
+            }
+            sim.f[0].state = 120;
+        } else {
+            for (int i = 0; i < 23; ++i) {
+                Frame2(sim);
+            }
+        }
+        Frame2(sim, player);
+        sim.f[size_t(owner)].state = 31; // owner and effect slot: seen at the next frame
+        sim.f[5].state = 50;
+        if (p2_hit) {
+            sim.f[4].state = 70; // P1's attack hits P2's fighter on the same frame: the owner is not exclusive
+        }
+        Frame2(sim);
+        sim.f[1].state = 60; // partner a frame later
+        Frame2(sim);
+        for (int i = 0; i < 8; ++i) {
+            Frame2(sim);
+        }
+        for (const int f : {0, 1, 4, 5}) {
+            sim.f[size_t(f)].state = 120;
+        }
+        for (int i = 0; i < 12; ++i) {
+            Frame2(sim);
+        }
+        for (const auto& r : sim.det.TakeRows()) {
+            rows.push_back(r);
+        }
+    };
+    for (int k = 0; k < 8; ++k) {
+        press(0, k % 3 == 2);
+        press(1, false);
+    }
+    for (const auto& r : sim.Done()) {
+        rows.push_back(r);
+    }
+    CHECK(rows.size() == 16);
+    CHECK(sim.det.LearnedOwner(0) == 0);
+    CHECK(sim.det.LearnedOwner(1) == 4);
+    if (rows.size() == 16) {
+        CHECK(rows[0].owner_source == "first" && rows[0].fighter == 5); // the old rule's wrong pick
+        for (size_t i = 12; i < 16; ++i) {
+            const Row& r = rows[i];
+            CHECK(r.owner_source == "learned");
+            CHECK(r.fighter == (r.player == 0 ? 0 : 4));
+            CHECK(r.latency_frames == 1 && r.owner_first);
+            CHECK(r.reads_per_frame == 2);
+        }
+    }
+}
+
 int main() {
+    TestTwoReadsPerFrame();
+    TestWrongOwner2P();
     TestAutoOwner();
     TestJump();
     TestStateAndMove();
