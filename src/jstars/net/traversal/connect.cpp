@@ -112,7 +112,8 @@ private:
                     break;
                 }
                 bool has_data = false;
-                if (turn_->OnDatagram(buf.data(), n, now, &from_peer, &payload, &has_data) && has_data &&
+                // Only the TURN server's datagrams (anyone may send to this port): the rest is dropped and counted.
+                if (turn_->OnDatagramFrom(from, buf.data(), n, now, &from_peer, &payload, &has_data) && has_data &&
                     have_game && from_peer == peer_) {
                     game_side_.Send(game, payload.data(), payload.size());
                 }
@@ -122,7 +123,9 @@ private:
                 if (n == 0) {
                     break;
                 }
-                if (!(from.Normalized().ip[0] == 127)) {
+                // The game's own socket only: loopback, and once it spoke, that same port.
+                if (from.Normalized().v6 || from.Normalized().ip[0] != 127 || (have_game && !(from == game))) {
+                    ++dropped_game_side_;
                     continue;
                 }
                 game = from;
@@ -138,6 +141,7 @@ private:
     std::unique_ptr<TurnClient> turn_;
     NetAddress peer_;
     RelayRenewer renew_;
+    uint64_t dropped_game_side_ = 0;
     LadderSocket game_side_;
     std::thread thread_;
     std::atomic<bool> stop_{false};
@@ -360,6 +364,7 @@ ConnectPlan Connect(const ConnectOptions& opt) {
     lc.timeout_us = opt.joiner ? (sig != nullptr ? 20'000'000 : 12'000'000) : 0;
     lc.give_up_on_peer_loss = opt.lobby || opt.joiner;
     lc.hard_cap_us = opt.lobby ? 240'000'000 : 0;
+    lc.lobby = opt.lobby;
     lc.relay_allowed = opt.lobby; // API v1.3: the Worker gives relay credentials to lobby sessions only
     LadderSocket* raw = sock.get();
     Ladder ladder(lc, [raw](const NetAddress& to, const uint8_t* p, size_t n) { raw->Send(to, p, n); }, sig);

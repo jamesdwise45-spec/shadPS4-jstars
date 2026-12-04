@@ -612,6 +612,52 @@ static void TestServerErrors() {
     }
 }
 
+// The relay proxy's socket takes datagrams from anyone: only the TURN server's (address and port) are parsed; a forged
+// ChannelData from another sender is dropped and counted, never handed on as the other PC's data.
+static void TestForeignSender() {
+    Rig r;
+    const NetAddress peer = NetAddress::V4(192, 0, 2, 1, 4000);
+    r.c->Start(0);
+    r.Pump();
+    r.c->Permit(peer, r.now);
+    r.Pump();
+    CHECK(r.c->Allocated() && r.c->Server() == kServer, "allocated, server known");
+    r.srv.FromPeer(peer, B("real"), r.now);
+    CHECK(r.to_client.size() == 1, "one datagram from the server");
+    const Bytes real = r.to_client.front();
+    r.to_client.clear();
+    NetAddress from;
+    Bytes payload;
+    bool has = false;
+    CHECK(r.c->OnDatagramFrom(kServer, real.data(), real.size(), r.now, &from, &payload, &has) && has &&
+              from == peer && payload == B("real"),
+          "the server's datagram is delivered");
+    // the same bytes (a ChannelData naming the bound channel) from someone else
+    const Bytes forged = real;
+    NetAddress other_port = kServer;
+    other_port.port = uint16_t(kServer.port + 1);
+    const NetAddress lan = NetAddress::V4(192, 168, 1, 66, kServer.port);
+    for (const NetAddress& who : {lan, other_port, peer}) {
+        has = true;
+        payload.clear();
+        CHECK(!r.c->OnDatagramFrom(who, forged.data(), forged.size(), r.now, &from, &payload, &has) && !has &&
+                  payload.empty(),
+              "forged ChannelData from another sender dropped");
+    }
+    CHECK(r.c->DroppedForeign() == 3, "drops counted (%llu)", (unsigned long long)r.c->DroppedForeign());
+    // the server as an IPv4-mapped IPv6 address is the same server
+    NetAddress mapped;
+    mapped.v6 = true;
+    mapped.ip[10] = 0xFF;
+    mapped.ip[11] = 0xFF;
+    for (int i = 0; i < 4; ++i)
+        mapped.ip[size_t(12 + i)] = kServer.ip[size_t(i)];
+    mapped.port = kServer.port;
+    CHECK(r.c->OnDatagramFrom(mapped, real.data(), real.size(), r.now, &from, &payload, &has) && has,
+          "v4-mapped server address accepted");
+    CHECK(r.c->DroppedForeign() == 3, "no extra drop");
+}
+
 static void TestFuzz() {
     Rig r;
     r.c->Start(0);
@@ -670,6 +716,7 @@ int main(int argc, char** argv) {
     TestRelayRenewer();
     TestForged();
     TestServerErrors();
+    TestForeignSender();
     TestFuzz();
     return Check::Finish("traversal_stun_test");
 }

@@ -5,6 +5,7 @@
 // Worker): a host and a joiner link through the written join code; Shutdown stops a waiting host; the status file
 // and the events line; address classification; the status file format.
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -17,6 +18,17 @@
 #include "jstars/net/traversal/ladder_code.h"
 #include "jstars/net/traversal/status.h"
 #include "jstars/net/traversal/sys_net.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
 
 using namespace JStars::Net;
 using namespace JStars::Net::Traversal;
@@ -177,6 +189,125 @@ void TestJoinerNoAnswer(const std::filesystem::path& dir) {
     Shutdown();
 }
 
+#ifdef _WIN32
+// A meeting server on 127.0.0.1 that answers every request with one fixed status and JSON body.
+struct FixedHttp {
+    SOCKET ls = INVALID_SOCKET;
+    uint16_t port = 0;
+    std::atomic<bool> stop{false};
+    std::atomic<int> requests{0};
+    std::thread th;
+    std::string answer;
+    bool Start(int status, const std::string& body) {
+        WSADATA wd{};
+        WSAStartup(MAKEWORD(2, 2), &wd);
+        answer = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Type: application/json\r\nContent-Length: " +
+                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(ls, 8) != 0) {
+            return false;
+        }
+        int len = sizeof a;
+        getsockname(ls, reinterpret_cast<sockaddr*>(&a), &len);
+        port = ntohs(a.sin_port);
+        th = std::thread([this] {
+            while (!stop) {
+                fd_set rs;
+                FD_ZERO(&rs);
+                FD_SET(ls, &rs);
+                timeval tv{0, 50'000};
+                if (select(0, &rs, nullptr, nullptr, &tv) <= 0) {
+                    continue;
+                }
+                SOCKET c = accept(ls, nullptr, nullptr);
+                if (c == INVALID_SOCKET) {
+                    continue;
+                }
+                std::string req;
+                char buf[4096];
+                for (;;) { // headers, then Content-Length bytes of body
+                    const int n = recv(c, buf, sizeof buf, 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    req.append(buf, size_t(n));
+                    const size_t he = req.find("\r\n\r\n");
+                    if (he == std::string::npos) {
+                        continue;
+                    }
+                    size_t cl = 0;
+                    if (const size_t k = req.find("Content-Length: "); k != std::string::npos) {
+                        cl = size_t(std::strtoul(req.c_str() + k + 16, nullptr, 10));
+                    }
+                    if (req.size() >= he + 4 + cl) {
+                        break;
+                    }
+                }
+                ++requests;
+                send(c, answer.data(), int(answer.size()), 0);
+                shutdown(c, SD_SEND);
+                closesocket(c);
+            }
+        });
+        return true;
+    }
+    ~FixedHttp() {
+        stop = true;
+        if (th.joinable()) {
+            th.join();
+        }
+        if (ls != INVALID_SOCKET) {
+            closesocket(ls);
+        }
+    }
+};
+
+// The meeting server says closed for today / refuses the session: both PCs of a lobby session give up at once with
+// the service's words (not after the 4-minute cap, not with firewall advice); a join-code joiner after its first
+// direct seconds.
+void TestServiceClosed(const std::filesystem::path& dir) {
+    struct Kind {
+        int status;
+        const char* body;
+        const char* word;
+    };
+    for (const Kind& k : {Kind{503, R"({"error":"closed_today","message":"x","retry_after_s":3600})", "closed for today"},
+                          Kind{403, R"({"error":"bad_token","message":"x"})", "refused"}}) {
+        FixedHttp srv;
+        EXPECT(srv.Start(k.status, k.body));
+        const std::string url = "http://127.0.0.1:" + std::to_string(srv.port);
+        for (int role = 0; role < 3; ++role) {
+            ConnectOptions o;
+            o.joiner = role != 0;
+            o.lobby = role != 2;
+            o.nonce = 0x0123456789abcdefull;
+            o.signal_url = url;
+            o.stun_server = "127.0.0.1:9"; // never a real host name in tests
+            o.loopback_only = true;
+            o.status_file = (dir / ("svc_" + std::to_string(role) + ".txt")).string();
+            o.code_file = (dir / "svc_code.txt").string();
+            if (role == 2) {
+                o.remote = {{PathKind::Lan, NetAddress::Loopback4(9)}}; // nobody there
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const ConnectPlan p = Connect(o);
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            const char* who = role == 0 ? "lobby host" : role == 1 ? "lobby joiner" : "join-code joiner";
+            CHECK(!p.ok && p.reason.find(k.word) != std::string::npos && p.reason.find("Firewall") == std::string::npos,
+                  "  %s, %d: plain service reason: %s\n", who, k.status, p.reason.c_str());
+            CHECK(ms < 8000, "  %s, %d: fails fast (%lld ms)\n", who, k.status, (long long)ms);
+            CHECK(ParseNetStatus(ReadAll(o.status_file)).reason == p.reason, "  %s: reason in the status file\n", who);
+            Shutdown();
+        }
+        EXPECT(srv.requests > 0);
+    }
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -188,5 +319,8 @@ int main(int argc, char** argv) {
     TestLinkOverLoopback(dir);
     TestShutdownStopsWaitingHost(dir);
     TestJoinerNoAnswer(dir);
+#ifdef _WIN32
+    TestServiceClosed(dir);
+#endif
     return Check::Finish("traversal_connect_test");
 }

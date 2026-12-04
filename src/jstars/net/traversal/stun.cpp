@@ -364,6 +364,7 @@ struct TurnClient::Impl {
     };
 
     Config cfg;
+    uint64_t dropped_foreign = 0; // OnDatagramFrom: datagrams from anyone but the server
     SendFn send;
     State state = State::Idle;
     std::string error;
@@ -857,6 +858,25 @@ const std::string& TurnClient::Error() const {
 NetAddress TurnClient::Relayed() const {
     return impl_->relayed;
 }
+bool TurnClient::OnDatagramFrom(const NetAddress& from, const uint8_t* p, size_t n, int64_t now_us,
+                                NetAddress* from_peer, std::vector<uint8_t>* payload, bool* has_data) {
+    if (has_data)
+        *has_data = false;
+    if (!(from == impl_->cfg.server)) { // NetAddress == compares v4-mapped and plain IPv4 as the same host
+        ++impl_->dropped_foreign;
+        return false;
+    }
+    return OnDatagram(p, n, now_us, from_peer, payload, has_data);
+}
+
+uint64_t TurnClient::DroppedForeign() const {
+    return impl_->dropped_foreign;
+}
+
+NetAddress TurnClient::Server() const {
+    return impl_->cfg.server;
+}
+
 NetAddress TurnClient::Mapped() const {
     return impl_->mapped;
 }
