@@ -32,6 +32,10 @@ void AcquireGamepadInputCapture();
 void ReleaseGamepadInputCapture();
 bool IsGamepadInputCaptured();
 
+// True while an ImGui window has gamepad navigation: ProcessEvent then drops gamepad events, and late input
+// sampling (JSTARS_LATE_INPUT) drops gamepad changes the same way.
+bool NavTakesGamepad();
+
 ImGuiID NewFrame(bool is_reusing_frame = false);
 
 void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,

@@ -98,6 +98,9 @@ public:
     void UpdateGyro(const float gyro[3]);
     void UpdateAcceleration(const float acceleration[3]);
     void PollState();
+    // Late input (JSTARS_LATE_INPUT): what the 4 ms PollState timer did, done at the pad read with the sample
+    // time `timestamp` (axis smoothing, motion, state time, one queue entry). No-op if the state is already newer.
+    void RefreshForRead(u64 timestamp);
     void ResetOrientation();
     void SetLightBarRGB(u8 const r, u8 const g, u8 const b);
     void SetLightBarRGB(Colour const c);
@@ -126,6 +129,11 @@ private:
     std::mutex m_state_mutex;
     RingBufferQueue<State> m_states_queue;
 };
+
+// Guards the input bindings (input_handler.cpp state) and each controller's m_sdl_gamepad: taken by the window
+// thread when it applies keyboard/mouse/gamepad events, reloads the input config or opens/closes gamepads, and by
+// the pad-read thread when late input sampling applies a sample. Recursive: a hotkey can reload the config.
+std::recursive_mutex& InputLock();
 
 class GameControllers {
     std::array<GameController*, 5> controllers;

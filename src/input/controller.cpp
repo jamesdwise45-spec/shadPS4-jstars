@@ -59,6 +59,11 @@ void CalculateOrientation(const Libraries::Pad::OrbisFVector3& angular_velocity,
 
 } // namespace
 
+std::recursive_mutex& InputLock() {
+    static std::recursive_mutex m;
+    return m;
+}
+
 GameController::GameController() : m_states_queue(64) {}
 
 State GameController::ReadState() {
@@ -123,6 +128,14 @@ void GameController::PollState() {
     PushStateLocked();
 }
 
+void GameController::RefreshForRead(u64 timestamp) {
+    std::lock_guard lock{m_state_mutex};
+    if (timestamp == 0 || timestamp <= m_state.time) {
+        return;
+    }
+    PushStateLocked(timestamp);
+}
+
 void GameController::ResetOrientation() {
     std::lock_guard lock{m_state_mutex};
     m_state.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -154,6 +167,7 @@ void GameController::SetTouchpadState(int touch_index, bool touch_down, float x,
 }
 
 void GameController::ConnectController(SDL_Gamepad* pad) {
+    std::lock_guard input_lock{InputLock()};
     std::lock_guard lock{m_state_mutex};
     m_sdl_gamepad = pad;
     if (override_colour) {
@@ -172,6 +186,7 @@ void GameController::ConnectController(SDL_Gamepad* pad) {
 }
 
 void GameController::DisconnectController() {
+    std::lock_guard input_lock{InputLock()};
     std::lock_guard lock{m_state_mutex};
     m_states_queue.Clear();
     m_sdl_gamepad = nullptr;
@@ -272,6 +287,8 @@ static bool is_first_check = true;
 
 void GameControllers::TryOpenSDLControllers() {
     using namespace Libraries::UserService;
+    // Closes gamepads: never while a late input sample is reading them.
+    std::lock_guard input_lock{InputLock()};
     int controller_count;
     SDL_JoystickID* new_joysticks = SDL_GetGamepads(&controller_count);
     LOG_INFO(Input, "{} controllers are currently connected", controller_count);

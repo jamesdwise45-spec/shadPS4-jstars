@@ -1508,6 +1508,10 @@ set(INPUT src/input/controller.cpp
           src/input/input_handler.h
           src/input/input_mouse.cpp
           src/input/input_mouse.h
+          src/input/late_input.cpp
+          src/input/late_input.h
+          src/input/late_input_core.cpp
+          src/input/late_input_core.h
 )
 
 set(EMULATOR src/emulator.cpp

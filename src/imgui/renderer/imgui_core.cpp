@@ -177,6 +177,14 @@ void Shutdown(const vk::Device& device) {
     delete[] (char*)log_filename;
 }
 
+bool NavTakesGamepad() {
+    if (GetCurrentContext() == nullptr) {
+        return false;
+    }
+    const auto& io = GetIO();
+    return io.NavActive && io.Ctx->NavWindow != nullptr && io.Ctx->NavWindow->ID != dock_id;
+}
+
 bool ProcessEvent(SDL_Event* event) {
     Sdl::ProcessEvent(event);
     switch (event->type) {
@@ -212,8 +220,7 @@ bool ProcessEvent(SDL_Event* event) {
             // controller state keep updating; game-side pad reads are blocked in libScePad.
             return false;
         }
-        const auto& io = GetIO();
-        return io.NavActive && io.Ctx->NavWindow != nullptr && io.Ctx->NavWindow->ID != dock_id;
+        return NavTakesGamepad();
     }
     default:
         return false;

@@ -10,6 +10,7 @@
 #include "core/user_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "input/controller.h"
+#include "input/late_input.h"
 #include "pad.h"
 
 #include <algorithm>
@@ -451,6 +452,13 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
         return ORBIS_PAD_ERROR_INVALID_HANDLE;
     }
     auto& controller = *it->second;
+    // Late input (JSTARS_LATE_INPUT=1, off by default): sample the host controllers now (once per burst of reads)
+    // and refresh this controller at the sample time, instead of using what the window thread last applied.
+    // Same values through the same bindings, only fresher; pad scripts and netplay below see this sample.
+    if (const u64 sample_time =
+            Input::LateInput::SampleForRead(*Common::Singleton<GameControllers>::Instance())) {
+        controller.RefreshForRead(sample_time);
+    }
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);
     const int result = ProcessStates(pData, states.data(), ret_num);
