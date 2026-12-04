@@ -2342,8 +2342,11 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
 
         ++result.function_count;
         auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
+        // The full red-zone pass too (jstars): a short reciprocal site it cannot relocate continues
+        // through a UD2 trap where the red zone is not live, as in the selective pass; otherwise it
+        // would keep the host CPU's estimate (21 sites in the CUSA01593 eboot, run 20261204-115906).
         const bool reciprocal_traps =
-            rdtsc_only && SelectiveReciprocalPatching() &&
+            (rdtsc_only || red_zone_protection) && SelectiveReciprocalPatching() &&
             std::ranges::any_of(function.instructions, [](const auto& entry) {
                 return IsReciprocalMnemonic(entry.second.instruction.mnemonic);
             });
@@ -2675,6 +2678,13 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             }
             if (rewrite.cpu_patch != nullptr) {
                 ++result.unsupported_cpu_patch_instruction_count;
+                LOG_INFO(Core_Linker,
+                         "CPU patch site left unpatched: module +{:#x} {} ({} bytes){}{}{}",
+                         site - reinterpret_cast<uintptr_t>(module->start),
+                         ZydisMnemonicGetString(decoded.instruction.mnemonic), decoded.instruction.length,
+                         decoded.red_zone_live.any() ? ", red zone live" : "",
+                         rewrite.protect_red_zone ? ", red-zone protected access" : "",
+                         function.has_indirect_branch ? ", function has an indirect branch" : "");
                 if (IsReciprocalMnemonic(decoded.instruction.mnemonic)) {
                     ++result.reciprocal_unsupported_count;
                 }

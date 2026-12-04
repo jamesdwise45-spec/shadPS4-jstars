@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -35,6 +36,7 @@
 #include "jstars/resim/park.h"
 #include "jstars/resim/resim_driver.h"
 #include "jstars/resim/resim_link.h"
+#include "jstars/resim/stall_watch.h"
 #include "jstars/resim/rewind_common.h"
 #include "jstars/resim/run_ahead.h"
 #include "jstars/resim/synctest_glue.h"
@@ -173,6 +175,7 @@ struct RaState {
 
 struct State {
     Options opt;
+    std::atomic<u64> pad_reads{0}; // every hooked pad read (stall watch beat)
     RaState ra;
     Phase phase = Phase::Start;
     std::string list_text;
@@ -1224,9 +1227,33 @@ void RunAheadRead(State& s, Snapshot::BoundaryFrame* f) {
     RaLogStats(s, false);
 }
 
+// The stall watch's state line: run-ahead, the parking gate and slots, the protection arbiter.
+std::string StallState(void* ctx) {
+    auto& s = *static_cast<State*>(ctx);
+    auto& q = s.snap.Workers();
+    const auto* arb = Snapshot::ActiveGuestArbiter();
+    std::string out = fmt::format("run-ahead {}; dirty-page hint {}; parking gate {}; protection arbiter lock {}",
+                                  s.ra.on ? (s.ra.engaged ? "engaged" : "on, not engaged") : "off",
+                                  s.dirty ? (s.dirty->Armed() ? "armed" : "not armed") : "off",
+                                  q.GateEnabled() ? (q.Closed() ? "CLOSED" : "open") : "off",
+                                  arb == nullptr ? "none" : (arb->LockedNow() ? "HELD" : "free"));
+    static constexpr const char* kState[] = {"free", "running", "parked", "leaving", "held"};
+    for (u32 i = 0; i < q.WorkerCount(); ++i) {
+        const auto st = q.State(static_cast<int>(i));
+        if (st == Snapshot::Quiescence::SlotState::Free) {
+            continue;
+        }
+        const u32 k = static_cast<u32>(st);
+        out += fmt::format("; {} {} (park site {:#x})", q.Name(static_cast<int>(i)), k < 5 ? kState[k] : "?",
+                           q.Site(static_cast<int>(i)).call_site);
+    }
+    return out;
+}
+
 // Runs after the real pad read, on every read of every thread.
 void Hook(Snapshot::BoundaryFrame* f, void* user) {
     auto& s = *static_cast<State*>(user);
+    StallWatch::Beat(++s.pad_reads);
     // What HOST_CALL does for every HLE function: the guest caller for logs and patches.
     const VAddr previous = Core::g_guest_caller_address;
     Core::g_guest_caller_address = f->ctx.rip;
@@ -1506,6 +1533,7 @@ void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) 
     s.opt = ParseOptions();
     SetPresentGateEnabled(s.opt.gate);
     s.snap.SetParkedHook(&ParkedHook, &s);
+    StallWatch::Start(&StallState, &s);
     if (s.opt.park) {
         // Before any guest thread starts: every one registers itself for parking.
         s.snap.Workers().EnableGate(true);
