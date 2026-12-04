@@ -685,6 +685,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/resim/resim_driver.h
             src/jstars/resim/resim_link.cpp
             src/jstars/resim/resim_link.h
+            src/jstars/resim/rewind_common.cpp
+            src/jstars/resim/rewind_common.h
             src/jstars/resim/present_gate.cpp
             src/jstars/resim/present_gate.h
             src/jstars/net/address.h

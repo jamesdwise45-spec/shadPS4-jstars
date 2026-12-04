@@ -240,6 +240,8 @@ void CowJournal::Arm(std::vector<Range> r) {
         }
     }
     entries.clear();
+    epochs.clear();
+    live_start = 0;
     armed_pages = faults = passed_on = other_faults = other_pages = dropped = 0;
     ranges = std::move(r);
     for (const Range& x : ranges) {
@@ -285,6 +287,9 @@ CowJournal::Fault CowJournal::OnWriteFault(uintptr_t addr, bool other_writer) {
         arbiter.Unlock();
         return Fault::PassOn;
     }
+    if (entries.size() >= max_pages && live_start != 0) {
+        Compact(); // discarded epochs still hold the front of the store
+    }
     // The fault happens before the write: the page still holds its pre-image.
     u8* dst = entries.size() < max_pages ? SlabFor(entries.size()) : nullptr;
     if (dst != nullptr) {
@@ -320,6 +325,118 @@ CowJournal::RestoreResult CowJournal::Restore(bool include_other) {
     return r;
 }
 
+// ---- per-frame epochs --------------------------------------------------------------------------
+
+void CowJournal::ArmEpochs(std::vector<Range> r, u64 tag) {
+    Arm(std::move(r));
+    arbiter.Lock();
+    epochs.push_back({tag, entries.size(), dropped});
+    arbiter.Unlock();
+}
+
+void CowJournal::NewEpoch(u64 tag) {
+    arbiter.Lock();
+    if (!armed.load(std::memory_order_relaxed) || (!epochs.empty() && epochs.back().tag == tag)) {
+        arbiter.Unlock();
+        return;
+    }
+    const size_t from = epochs.empty() ? live_start : epochs.back().start;
+    for (size_t i = from; i < entries.size(); ++i) {
+        arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, entries[i].page, page, kAccessRead);
+    }
+    epochs.push_back({tag, entries.size(), dropped});
+    arbiter.Unlock();
+}
+
+size_t CowJournal::PagesSince(u64 tag) const {
+    for (const Epoch& e : epochs) {
+        if (e.tag == tag) {
+            return entries.size() - e.start;
+        }
+    }
+    return 0;
+}
+
+bool CowJournal::RestoreToEpoch(u64 tag, bool include_other, RestoreResult* out) {
+    RestoreResult res;
+    arbiter.Lock();
+    size_t k = epochs.size();
+    for (size_t i = 0; i < epochs.size(); ++i) {
+        if (epochs[i].tag == tag) {
+            k = i;
+            break;
+        }
+    }
+    if (k == epochs.size() || !armed.load(std::memory_order_relaxed) ||
+        dropped != epochs[k].dropped) {
+        arbiter.Unlock();
+        return false;
+    }
+    const size_t from = epochs[k].start;
+    const size_t to = entries.size();
+    // Lift the Snapshot protection of the pages to put back (a page the GPU caches watch still
+    // faults into the GPU handler on the write, like a game write).
+    for (size_t i = from; i < to; ++i) {
+        arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, entries[i].page, page,
+                                 kAccessReadWrite);
+    }
+    arbiter.Unlock();
+    for (size_t i = to; i-- > from;) {
+        if (entries[i].other && !include_other) {
+            ++res.skipped_other;
+            continue;
+        }
+        std::memcpy(reinterpret_cast<void*>(entries[i].page), slab + i * page, page);
+        ++res.restored;
+    }
+    arbiter.Lock();
+    // Everything journaled since `from` (a GPU-thread fault may have added pages meanwhile) is
+    // write-protected again: the epoch starts over at the restored state.
+    for (size_t i = from; i < entries.size(); ++i) {
+        arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, entries[i].page, page, kAccessRead);
+    }
+    entries.resize(from);
+    epochs.resize(k + 1);
+    arbiter.Unlock();
+    if (out != nullptr) {
+        *out = res;
+    }
+    return true;
+}
+
+void CowJournal::DiscardEpochsBefore(u64 tag) {
+    arbiter.Lock();
+    size_t j = 0;
+    while (j + 1 < epochs.size() && epochs[j].tag < tag && epochs[j + 1].tag <= tag) {
+        ++j;
+    }
+    if (j > 0) {
+        epochs.erase(epochs.begin(), epochs.begin() + static_cast<std::ptrdiff_t>(j));
+        live_start = epochs.front().start;
+        if (live_start > max_pages / 2) {
+            Compact();
+        }
+    }
+    arbiter.Unlock();
+}
+
+void CowJournal::Compact() {
+    const size_t n = entries.size() - live_start;
+    if (live_start == 0) {
+        return;
+    }
+    if (n != 0) {
+        std::memmove(slab, slab + live_start * page, n * page);
+        std::copy(entries.begin() + static_cast<std::ptrdiff_t>(live_start), entries.end(),
+                  entries.begin());
+    }
+    entries.resize(n);
+    for (Epoch& e : epochs) {
+        e.start -= live_start;
+    }
+    live_start = 0;
+}
+
 // ---- process-wide instances -------------------------------------------------------------------
 
 namespace Detail {
@@ -329,6 +446,16 @@ std::atomic<CowJournal*> g_guest_journal{nullptr};
 
 bool GuestArbiterRequested() {
     static const bool on = [] {
+        // Resim netplay (JSTARS_NETPLAY + JSTARS_NETPLAY_WINDOW > 0) rewinds GPU-mapped memory
+        // too, unless JSTARS_NETPLAY_RESIM_GPU=0.
+        const char* np = std::getenv("JSTARS_NETPLAY");
+        const char* win = std::getenv("JSTARS_NETPLAY_WINDOW");
+        const char* rg = std::getenv("JSTARS_NETPLAY_RESIM_GPU");
+        if (np != nullptr && *np != '\0' && std::string_view(np) != "0" && win != nullptr &&
+            std::strtol(win, nullptr, 10) > 0 && !(rg != nullptr && rg[0] == '0') &&
+            std::getenv("JSTARS_SYNCTEST") == nullptr) {
+            return true;
+        }
         const char* v = std::getenv("JSTARS_SYNCTEST");
         if (v == nullptr) {
             return false;

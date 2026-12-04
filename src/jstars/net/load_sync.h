@@ -332,7 +332,7 @@ struct Config {
 };
 
 // JSTARS_NETPLAY (host / host:<port> / join:<code>; off when unset, empty or 0), JSTARS_NETPLAY_WINDOW (> 0: resim
-// mode, load sync off), JSTARS_NETPLAY_LOAD_SYNC (0 off, 1 default, 2 agreed release), JSTARS_NETPLAY_LOAD_SETTLE_US,
+// mode: the gate runs in its lockstep phase only), JSTARS_NETPLAY_LOAD_SYNC (0 off, 1 default, 2 agreed release), JSTARS_NETPLAY_LOAD_SETTLE_US,
 // JSTARS_NETPLAY_LOAD_MAX_MS, JSTARS_NETPLAY_LOAD_TICK (2 every frame, 1 after I/O, 0 never), JSTARS_NETPLAY_LOAD_WORKERS,
 // JSTARS_NETPLAY_LOAD_TICKERS, JSTARS_NETPLAY_LOAD_STRICT_MS.
 using GetEnvFn = std::function<const char*(const char*)>;

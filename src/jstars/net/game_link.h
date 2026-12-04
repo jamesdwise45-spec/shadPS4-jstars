@@ -72,4 +72,18 @@ void SetFrameInputs(const Netcore::InputFrame& inputs);
 /// Writes one player's input into a read's samples (what every netplay read returns).
 void ApplyInput(const Netcore::Input8& in, Libraries::Pad::OrbisPadData* data, int count);
 
+/// Resim mode: local prediction cap (0 = lockstep until the game can be saved and rewound).
+void SetPredictionLimit(int frames);
+struct ResimNetInfo {
+    Netcore::Frame confirmed = Netcore::kNoFrame, finalized = Netcore::kNoFrame, current = 0;
+    Netcore::Frame agreed = Netcore::kNoFrame;
+    u64 checkpoints_agreed = 0, predicted = 0, mispredicted = 0, resims = 0;
+    int max_depth = 0, delay = 0, limit = 0;
+    double rtt_ms = 0;
+};
+bool ResimNet(ResimNetInfo* out);
+/// Resim mode, every Run handed to the guest (after the driver's requests): the frame-derived clock follows the
+/// session frame; first runs also get the movie window, and in lockstep (no prediction) the load gate.
+void OnResimRun(Netcore::Frame frame, bool resim, bool predicting);
+
 } // namespace JStars::Net::GameLink

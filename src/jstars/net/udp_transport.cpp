@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "udp_transport.h"
+#include <algorithm>
+#include <chrono>
 
 #include <cstring>
 #include <mutex>
@@ -277,6 +279,16 @@ void UdpTransport::Send(int to, std::span<const uint8_t> data) {
         ++stats_.dropped_no_slot;
         return;
     }
+    if (loss_ppm_ != 0) {
+        // xorshift64*: test loss, the same sequence every run for one seed
+        rng_ ^= rng_ >> 12;
+        rng_ ^= rng_ << 25;
+        rng_ ^= rng_ >> 27;
+        if (uint32_t(((rng_ * 0x2545F4914F6CDD1Dull) >> 32) % 1'000'000u) < loss_ppm_) {
+            ++impair_stats_.dropped;
+            return;
+        }
+    }
     if (SendTo(slot->addr, data.data(), data.size())) {
         ++stats_.sent;
         stats_.bytes_sent += data.size();
@@ -285,7 +297,40 @@ void UdpTransport::Send(int to, std::span<const uint8_t> data) {
     }
 }
 
+void UdpTransport::SetTestImpairment(int64_t lag_us, double loss_pct, uint64_t seed) {
+    lag_us_ = lag_us > 0 ? lag_us : 0;
+    loss_ppm_ = loss_pct > 0 ? uint32_t(std::min(loss_pct, 100.0) * 10000.0) : 0u;
+    rng_ = seed != 0 ? seed : 0x9E3779B97F4A7C15ull;
+}
+
 int UdpTransport::Receive(int& from, uint8_t* buf, size_t cap) {
+    if (lag_us_ == 0 && held_.empty())
+        return ReceiveRaw(from, buf, cap);
+    const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    for (;;) {
+        int f = -1;
+        const int n = ReceiveRaw(f, rx_held_.data(), rx_held_.size());
+        if (n < 0)
+            break;
+        held_.push_back(Held{now + lag_us_, f, std::vector<uint8_t>(rx_held_.begin(), rx_held_.begin() + n)});
+        ++impair_stats_.held;
+    }
+    while (!held_.empty() && held_.front().due <= now) {
+        Held h = std::move(held_.front());
+        held_.pop_front();
+        if (h.bytes.size() > cap)
+            continue;
+        if (!h.bytes.empty())
+            std::memcpy(buf, h.bytes.data(), h.bytes.size());
+        from = h.from;
+        return int(h.bytes.size());
+    }
+    return -1;
+}
+
+int UdpTransport::ReceiveRaw(int& from, uint8_t* buf, size_t cap) {
     if (!open_)
         return -1;
     for (int guard = 0; guard < 64; ++guard) {

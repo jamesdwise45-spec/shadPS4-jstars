@@ -135,6 +135,8 @@ public:
     // The local executor could not run a request: ends the match here (Internal, `message` shown) and tells the other PC.
     void Fail(std::string message);
     void Poll();
+    // Resim mode: local prediction cap (Netcore::Session::SetPredictionLimit); kept until the session exists.
+    void SetPredictionLimit(int frames);
     void Quit(); // the local player leaves: tells the other PC, ends here
 
     bool Ended() const { return end_.kind != EndKind::None; }
@@ -190,6 +192,7 @@ private:
     Netcore::Frame peer_end_frame_ = Netcore::kNoFrame;
     int64_t now_ = 0;
     std::vector<Netcore::Request> reqs_;
+    int limit_ = -1; // SetPredictionLimit before the session started (-1 = none)
     std::array<uint8_t, 2048> rx_{};
     std::array<uint8_t, 256> tx_{};
 };

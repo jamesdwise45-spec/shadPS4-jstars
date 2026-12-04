@@ -67,6 +67,12 @@ struct Options {
     int sync_every = 60;      // JSTARS_NETPLAY_SYNC_EVERY=<frames>; 0 = no sync check
     bool det_time = false;    // JSTARS_NETPLAY_DET_TIME=1
     s64 det_period_us = JStars::Net::DetTime::kDefaultPeriodUs;
+    // Test-only network impairment (udp_transport.h): JSTARS_NETPLAY_TEST_LAG_MS / _LOSS_PCT / _SEED.
+    s64 test_lag_us = 0;
+    double test_loss_pct = 0;
+    u64 test_seed = 0;
+    bool test_lag_resim_only = false; // JSTARS_NETPLAY_TEST_LAG_WHEN=resim: impairment only while predicting
+    int max_delay = 0; // JSTARS_NETPLAY_MAX_DELAY=<frames>: cap the adaptive input delay (0 = default)
 };
 
 enum class Phase { Setup, Linked, Ended, Off };
@@ -88,6 +94,7 @@ struct State {
     std::atomic<s64> last_game_call_us{0};
     std::thread keepalive;
     bool resim_attached = false;
+    int pred_limit = -1; // SetPredictionLimit (resim mode); applied when the loop is created
     std::unique_ptr<StateSync> sync;
     bool det_time_logged = false;
     // Load sync (load_sync.h): the frame barrier and the per-frame load-progress exchange. Null when off.
@@ -185,10 +192,22 @@ Options ParseOptions() {
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_TIME_US"); v2 != nullptr && *v2 != '\0') {
         o.det_period_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 1000, 1000000);
     }
-    // Movie clock (media_gate.h): needs the delay-based boundary window.
-    if (o.window > 0) {
-        MediaGate::Configure(false);
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_TEST_LAG_MS"); v2 != nullptr && *v2 != '\0') {
+        o.test_lag_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 0, 2000) * 1000;
     }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_TEST_LOSS_PCT"); v2 != nullptr && *v2 != '\0') {
+        o.test_loss_pct = std::clamp(std::strtod(v2, nullptr), 0.0, 50.0);
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_TEST_SEED"); v2 != nullptr && *v2 != '\0') {
+        o.test_seed = std::strtoull(v2, nullptr, 0);
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_TEST_LAG_WHEN"); v2 != nullptr && std::string_view(v2) == "resim") {
+        o.test_lag_resim_only = true;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_MAX_DELAY"); v2 != nullptr && *v2 != '\0') {
+        o.max_delay = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 1, 8);
+    }
+    // Movie clock (media_gate.h): resim mode opens the movie window on first runs only (never on a re-run frame).
     MediaGate::SetFrame(JStars::FrameClock::Frame(), u64(o.det_period_us));
     {
         const auto layout = FixedLayout::FromEnv();
@@ -402,6 +421,18 @@ bool Setup(State& s) {
         LOG_ERROR(Lib_Pad, "jstars netplay: could not open the network port: {}", err);
         return false;
     }
+    if (s.opt.test_lag_us > 0 || s.opt.test_loss_pct > 0) {
+        const u64 seed = s.opt.test_seed != 0 ? s.opt.test_seed
+                                              : (s.opt.role == Role::Host ? 0x5151ull : 0x7373ull);
+        if (!s.opt.test_lag_resim_only) {
+            s.udp.SetTestImpairment(s.opt.test_lag_us, s.opt.test_loss_pct, seed);
+        }
+        LOG_WARNING(Lib_Pad,
+                    "jstars netplay: TEST network impairment {}: every received packet held {} ms, {:.1f} % of sent "
+                    "packets dropped (JSTARS_NETPLAY_TEST_LAG_MS / _LOSS_PCT; seed {:#x})",
+                    s.opt.test_lag_resim_only ? "while predicting" : "on", s.opt.test_lag_us / 1000,
+                    s.opt.test_loss_pct, seed);
+    }
     HandshakeInfo info;
     info.role = s.opt.role;
     info.core_protocol = Netcore::kProtocolVersion;
@@ -445,6 +476,10 @@ bool Setup(State& s) {
     lc.max_prediction = s.opt.window; // 0 = delay-based
     if (s.opt.window > 0) {
         lc.min_delay = 1;
+    }
+    if (s.opt.max_delay > 0) {
+        lc.max_delay = std::max(lc.min_delay, s.opt.max_delay);
+        LOG_INFO(Lib_Pad, "jstars netplay: input delay capped at {} frames (JSTARS_NETPLAY_MAX_DELAY)", lc.max_delay);
     }
     HostLoopHooks hooks;
     hooks.now_us = &NowUs;
@@ -498,14 +533,15 @@ bool Setup(State& s) {
                  lcfg.barrier.max_wait_us / 1000,
                  lcfg.barrier.ticker_pass ? (lcfg.barrier.pass_every_frame ? "every frame" : "after file I/O") : "off",
                  tracker->Describe());
-    } else if (s.opt.window > 0) {
-        LOG_INFO(Lib_Pad, "jstars netplay: load sync is delay-based only; off with JSTARS_NETPLAY_WINDOW");
     } else {
         LOG_INFO(Lib_Pad, "jstars netplay: load sync off (JSTARS_NETPLAY_LOAD_SYNC=0)");
     }
     // Sync check: needs the fight-state region list; until then only the inputs are compared.
     lc.disconnect_ms = 8000; // the other copy may be busy loading for a few seconds
     s.loop = std::make_unique<HostLoop>(lc, s.udp, std::move(hooks));
+    if (s.pred_limit >= 0) {
+        s.loop->SetPredictionLimit(s.pred_limit);
+    }
     // Keeps answering the other PC while this game is not reading the pad (loading, saving),
     // so a long load is not mistaken for a lost connection.
     s.keepalive = std::thread([&s] {
@@ -611,6 +647,22 @@ void Finish(State& s) {
                  "waits ({} ms, {} timeouts)",
                  m.movies.load(), MediaGate::Global().Windows(), MediaGate::Global().Timeouts(),
                  m.decode_waits.load(), m.decode_wait_us.load() / 1000, m.decode_timeouts.load());
+    }
+    if (s.loop && s.loop->GetSession() != nullptr && s.opt.window > 0) {
+        std::lock_guard lk(s.loop_mutex);
+        const auto& st = s.loop->GetSession()->Stats();
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: resim session totals: {} frames, {} re-run frames, {} corrections (max depth {}), "
+                 "{} saves, {} checksums; predicted remote inputs {} ({} wrong); checkpoints agreed {} (newest "
+                 "frame {}), final frame {}",
+                 st.frames, st.resim_frames, st.resims, st.max_resim_depth, st.saves, st.checksums,
+                 st.predicted_inputs, st.mispredicted_inputs, st.checkpoints_agreed, st.agreed_frame,
+                 s.loop->GetSession()->FinalizedFrame());
+    }
+    if (s.opt.test_lag_us > 0 || s.opt.test_loss_pct > 0) {
+        std::lock_guard lk(s.loop_mutex);
+        LOG_INFO(Lib_Pad, "jstars netplay: TEST impairment totals: {} packets held, {} dropped",
+                 s.udp.Impairment().held, s.udp.Impairment().dropped);
     }
     if (s.diverge) {
         LOG_INFO(Lib_Pad, "jstars netplay: divergence finder: {} frames hashed ({} MiB read)",
@@ -860,14 +912,16 @@ void OpenDiverge(State& s) {
 
 // Every boundary (main thread, after the frame's inputs and the load gate): the movie controllers' window, then the
 // page hashes of the state the frame starts from.
-void AfterBoundary(State& s) {
-    const u64 frame = JStars::FrameClock::Frame();
+void AfterBoundary(State& s, u64 frame, bool diverge = true) {
     if (MediaGate::On()) {
         MediaGate::SetFrame(frame, u64(s.opt.det_period_us));
         if (!MediaGate::Global().Open(250'000) && ++s.media_windows_logged <= 10) {
             LOG_WARNING(Lib_Pad, "jstars netplay: frame {}: a movie controller did not finish its pass in 250 ms",
                         frame);
         }
+    }
+    if (!diverge) {
+        return;
     }
     if (!s.diverge_tried && s.phase == Phase::Linked) {
         OpenDiverge(s);
@@ -963,8 +1017,9 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
     if (player == 0 && count > 0) {
         s.local = ToInput(data[count - 1]);
     }
-    if (boundary) {
+    if (boundary && s.opt.window == 0) {
         // Marks this (the main) thread for the frame-derived clock; no-op unless JSTARS_NETPLAY_DET_TIME=1.
+        // Resim mode: OnResimRun sets it from the session frame (re-runs read the same times).
         DetTime::OnBoundary(JStars::FrameClock::Frame());
     }
     if (s.opt.window > 0) {
@@ -996,7 +1051,7 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
             std::lock_guard lk(s.loop_mutex);
             s.loop->Poll(); // answer the other PC, resend the end notice
         }
-        AfterBoundary(s);
+        AfterBoundary(s, JStars::FrameClock::Frame());
     }
     if (s.phase == Phase::Linked && s.have_frame && count > 0 && (player == 0 || player == 1)) {
         Apply(s.current[player], data, count);
@@ -1121,6 +1176,67 @@ void ApplyInput(const Netcore::Input8& in, OrbisPadData* data, int count) {
     if (data != nullptr && count > 0) {
         Apply(in, data, count);
     }
+}
+
+void SetPredictionLimit(int frames) {
+    auto& s = Get();
+    s.pred_limit = frames;
+    if (!s.loop) {
+        return;
+    }
+    std::lock_guard lk(s.loop_mutex);
+    s.loop->SetPredictionLimit(frames);
+    if (s.opt.test_lag_resim_only && (s.opt.test_lag_us > 0 || s.opt.test_loss_pct > 0)) {
+        const u64 seed = s.opt.test_seed != 0 ? s.opt.test_seed
+                                              : (s.opt.role == Role::Host ? 0x5151ull : 0x7373ull);
+        s.udp.SetTestImpairment(frames > 0 ? s.opt.test_lag_us : 0, frames > 0 ? s.opt.test_loss_pct : 0.0,
+                                seed + u64(frames));
+        LOG_WARNING(Lib_Pad, "jstars netplay: TEST network impairment {}", frames > 0 ? "on" : "off");
+    }
+}
+
+bool ResimNet(ResimNetInfo* out) {
+    auto& s = Get();
+    if (!s.loop) {
+        return false;
+    }
+    std::lock_guard lk(s.loop_mutex);
+    const Netcore::Session* ses = s.loop->GetSession();
+    if (ses == nullptr) {
+        return false;
+    }
+    const auto& st = ses->Stats();
+    out->confirmed = ses->ConfirmedFrame();
+    out->finalized = ses->FinalizedFrame();
+    out->current = ses->CurrentFrame();
+    out->agreed = st.agreed_frame;
+    out->checkpoints_agreed = st.checkpoints_agreed;
+    out->predicted = st.predicted_inputs;
+    out->mispredicted = st.mispredicted_inputs;
+    out->resims = st.resims;
+    out->max_depth = st.max_resim_depth;
+    out->delay = ses->InputDelay();
+    out->rtt_ms = ses->RttMs(s.opt.role == Role::Host ? 1 : 0);
+    out->limit = ses->PredictionLimit();
+    return true;
+}
+
+void OnResimRun(Netcore::Frame frame, bool resim, bool predicting) {
+    auto& s = Get();
+    // Session frame f runs as boundary f + 1 of the frame-derived clock (equal on both PCs, re-runs included).
+    DetTime::OnBoundary(static_cast<u64>(frame) + 1);
+    if (resim) {
+        return;
+    }
+    if (!s.det_time_logged && DetTime::DeterministicReads() != 0) {
+        s.det_time_logged = true;
+        LOG_INFO(Lib_Pad, "jstars netplay: first frame-derived time read answered (frame {})", frame);
+    }
+    if (!predicting && s.load_barrier && s.phase == Phase::Linked) {
+        // Lockstep (no prediction): the load gate as in delay-based play.
+        LoadGate(s, static_cast<s32>(frame));
+    }
+    AfterBoundary(s, static_cast<u64>(frame) + 1, !predicting);
 }
 
 std::string StatusLine() {

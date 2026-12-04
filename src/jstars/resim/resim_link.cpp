@@ -1,44 +1,138 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
+
+#include <fmt/format.h>
 
 #include "common/logging/log.h"
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/pad/pad.h"
 #include "core/tls.h"
+#include "jstars/net/det_time.h"
 #include "jstars/net/game_link.h"
+#include "jstars/pad_script.h"
+#include "jstars/resim/park.h"
 #include "jstars/resim/resim_driver.h"
 #include "jstars/resim/resim_link.h"
+#include "jstars/resim/rewind_common.h"
 #include "jstars/resim/synctest_glue.h"
+#include "jstars/resim/synctest_regions.h"
 #include "jstars/snapshot/boundary.h"
+#include "jstars/snapshot/gpu_cow.h"
 #include "jstars/snapshot/snapshot.h"
+#include "video_core/amdgpu/liverpool.h"
+
+extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
 namespace JStars::Resim::Link {
 
 namespace {
 
 using Snapshot::Status;
+namespace SR = SynctestRegions;
 
-enum class Phase { Start, Running, Off };
+// Start: nothing yet. Lockstep: the session runs with prediction 0 (no saves, no rewinds) until the
+// fight-state region list resolves. Resim: saves and rewinds. Draining: prediction back to 0 (the
+// fight ended or mappings changed), waiting until every frame run is confirmed.
+enum class Phase { Start, Lockstep, Resim, Draining, Off };
+
+const char* PhaseName(Phase p) {
+    switch (p) {
+    case Phase::Start:
+        return "start";
+    case Phase::Lockstep:
+        return "lockstep";
+    case Phase::Resim:
+        return "resim";
+    case Phase::Draining:
+        return "draining";
+    case Phase::Off:
+        return "off";
+    }
+    return "?";
+}
+
+struct SavedStack {
+    int id = -1;
+    u64 hash = 0, lo = 0, hi = 0, site = 0;
+    std::vector<u8> bytes;
+};
+
+// What a rewind to a saved frame needs besides the region memory: the frame-derived clock and the
+// guest part of every parked thread's stack (shared with the previous frame when unchanged).
+struct FrameSide {
+    Snapshot::Frame frame = 0;
+    Net::DetTime::MainState clock{};
+    std::vector<std::shared_ptr<const SavedStack>> stacks;
+};
+
+constexpr int kFighters = 9;
+constexpr int kOwnRing = 512;
+
+struct OwnRec {
+    Netcore::Frame frame = Netcore::kNoFrame;
+    Netcore::InputFrame inputs{};
+    std::array<float, kFighters * 2> pos{};
+    u16 valid = 0; // bit i: fighter i's position read
+};
+
+struct Options {
+    bool park = true;      // JSTARS_NETPLAY_RESIM_PARK=0: other threads keep running during save/load
+    bool gpu = true;       // JSTARS_NETPLAY_RESIM_GPU=0: GPU-mapped memory is not rewound
+    bool gate = true;      // JSTARS_NETPLAY_RESIM_GATE=0: re-run frames submit GPU work and flips
+    bool settle = true;    // JSTARS_NETPLAY_RESIM_SETTLE=0: saves do not wait for the parked threads' idle waits
+    u64 park_ms = 50;
+    u64 gpu_max_mb = 1024;
+    u64 retry_frames = 30; // how often the region list is tried in lockstep / checked in resim
+};
 
 struct State {
+    Options opt;
     Phase phase = Phase::Start;
+    std::string list_text;
+    bool list_ok = false;
     Snapshot::RegionSet regions;
     Snapshot::Session snap;
     std::unique_ptr<Driver> driver;
-    u64 main_stack_top = 0;
-    u64 boundary_rsp = 0;
-    bool stack_from_list = false;
+    u64 boundaries = 0; // boundaries handed to the driver (any phase)
+    u64 next_try = 0;
+    u64 configs = 0, drains = 0, pending_logs = 0;
+    Park::EventCounts ev_config{};
     std::chrono::steady_clock::time_point last_wait_log{};
     u64 last_stats_frame = 0;
+    std::chrono::steady_clock::time_point fps_t0{};
+    u64 fps_f0 = 0;
+
+    // per saved frame
+    std::deque<FrameSide> side;
+    u64 stack_bytes = 0, stacks_restored = 0, stack_copies = 0;
+    u64 settled_saves = 0, unsettled_saves = 0;
+
+    // GPU-mapped memory, journaled per saved frame
+    std::unique_ptr<Snapshot::CowJournal> gpu;
+    std::vector<Snapshot::CowJournal::Range> gpu_ranges;
+    u64 gpu_range_bytes = 0, gpu_restored = 0, gpu_skipped_other = 0, gpu_idle_timeouts = 0;
+    u64 gpu_peak = 0;
+
+    // ownership: which fighter each player's stick moves (finalized frames only)
+    std::array<OwnRec, kOwnRing> own{};
+    Netcore::Frame own_done = -1;
+    std::array<std::array<double, kFighters>, 2> moved{};
+    std::array<u64, 2> solo_frames{};
+    u64 hashed_live = 0; // checksums with at least one fight item resolved
 };
 
 State& Get() {
@@ -46,87 +140,417 @@ State& Get() {
     return s;
 }
 
-// Main stack: from the boundary rsp up to the main thread's stack top (as in the synctest).
-bool MainStack(u64 rsp, u64* addr, u64* size) {
-    auto* t = Libraries::Kernel::g_curthread;
-    if (t == nullptr || t->attr.stackaddr_attr == nullptr) {
+bool EnvOff(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '0';
+}
+
+Options ParseOptions() {
+    Options o;
+    o.park = !EnvOff("JSTARS_NETPLAY_RESIM_PARK");
+    o.gpu = !EnvOff("JSTARS_NETPLAY_RESIM_GPU");
+    o.gate = !EnvOff("JSTARS_NETPLAY_RESIM_GATE");
+    o.settle = !EnvOff("JSTARS_NETPLAY_RESIM_SETTLE");
+    return o;
+}
+
+bool LoadList(State& s) {
+    const char* path = std::getenv("JSTARS_FIGHTSTATE");
+    if (path == nullptr || *path == '\0') {
+        LOG_ERROR(Lib_Pad, "jstars resim: JSTARS_FIGHTSTATE (the fight-state region list) is not set; "
+                           "the match stays in lockstep (no prediction)");
         return false;
     }
-    const u64 top = reinterpret_cast<u64>(t->attr.stackaddr_attr) + t->attr.stacksize_attr;
-    if (rsp >= top || top - rsp >= (64ull << 20)) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        LOG_ERROR(Lib_Pad, "jstars resim: cannot read {}; the match stays in lockstep", path);
         return false;
     }
-    *addr = rsp;
-    *size = top - rsp;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    s.list_text = buf.str();
     return true;
 }
 
-bool ResolveRegion(void* ctx, std::string_view, std::string_view kind, u64* addr, u64* size) {
-    auto* s = static_cast<State*>(ctx);
-    if (kind == "main_stack" && MainStack(s->boundary_rsp, addr, size)) {
-        s->stack_from_list = true;
-        s->main_stack_top = *addr + *size;
-        return true;
+bool MappingsChanged(const Park::EventCounts& a, const Park::EventCounts& b) {
+    using K = Park::KEvent;
+    for (K k : {K::Map, K::Unmap, K::Protect}) {
+        if (a.n[static_cast<size_t>(k)] != b.n[static_cast<size_t>(k)]) {
+            return true;
+        }
     }
     return false;
 }
 
-// Loads the fight-state region list (+ the main thread's guest stack above the boundary rsp) and
-// configures the snapshot session. Returns an empty string or the reason it failed.
-std::string Configure(State& s, u64 boundary_rsp) {
-    s.boundary_rsp = boundary_rsp;
-    const char* path = std::getenv("JSTARS_FIGHTSTATE");
-    if (path == nullptr || *path == '\0') {
-        return "Netplay stopped: JSTARS_FIGHTSTATE (the fight-state region list) is not set.";
+// ---- parked hook: per-frame side state ---------------------------------------------------------
+
+const SavedStack* LastStack(const State& s, int id) {
+    if (s.side.empty()) {
+        return nullptr;
     }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return "Netplay stopped: the fight-state region list could not be read.";
-    }
-    std::stringstream buf;
-    buf << in.rdbuf();
-    const std::string text = buf.str();
-    std::string error;
-    const bool json = text.find('{') != std::string::npos;
-    const bool ok = json ? s.regions.ParseJson(text, &error, &ResolveRegion, &s)
-                         : s.regions.Parse(text, &error);
-    if (!ok) {
-        LOG_ERROR(Lib_Pad, "jstars resim: bad region list: {}", error);
-        return "Netplay stopped: the fight-state region list is not valid.";
-    }
-    if (!s.stack_from_list) {
-        u64 addr = 0, size = 0;
-        if (MainStack(boundary_rsp, &addr, &size)) {
-            s.main_stack_top = addr + size;
-            s.regions.Add("main_stack", reinterpret_cast<void*>(addr), size);
+    for (const auto& p : s.side.back().stacks) {
+        if (p->id == id) {
+            return p.get();
         }
     }
+    return nullptr;
+}
+
+Status OnSave(State& s, Snapshot::Frame frame, const Snapshot::Quiescence::Token& token) {
+    ++(s.snap.LastSettled() ? s.settled_saves : s.unsettled_saves);
+    const Snapshot::Frame oldest = s.snap.GetEngine().Oldest();
+    while (!s.side.empty() && s.side.front().frame < oldest) {
+        s.side.pop_front();
+    }
+    while (!s.side.empty() && s.side.back().frame >= frame) {
+        s.side.pop_back();
+    }
+    if (s.gpu && s.opt.gpu) {
+        if (oldest != Snapshot::kNoFrame) {
+            s.gpu->DiscardEpochsBefore(static_cast<u64>(oldest));
+        }
+        if (!s.gpu->Armed()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            s.gpu->ArmEpochs(s.gpu_ranges, static_cast<u64>(frame));
+            LOG_INFO(Lib_Pad, "jstars resim: GPU-mapped memory armed at frame {}: {} pages, {:.2f} ms", frame,
+                     s.gpu->armed_pages,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        } else {
+            s.gpu->NewEpoch(static_cast<u64>(frame));
+        }
+    }
+    FrameSide fs;
+    fs.frame = frame;
+    fs.clock = Net::DetTime::SaveMain();
+    if (s.opt.park) {
+        for (u32 i = 0; i < token.workers; ++i) {
+            if (static_cast<int>(i) == token.self || (token.seq[i] & 1) == 0) {
+                continue;
+            }
+            const int id = static_cast<int>(i);
+            const u64 h = Park::StackHash(id);
+            if (const SavedStack* last = LastStack(s, id); last != nullptr && h != 0 && last->hash == h) {
+                for (const auto& p : s.side.back().stacks) {
+                    if (p->id == id) {
+                        fs.stacks.push_back(p);
+                        break;
+                    }
+                }
+                continue;
+            }
+            auto c = std::make_shared<SavedStack>();
+            c->id = id;
+            c->hash = h;
+            if (h != 0 && Park::GuestStack(id, &c->lo, &c->hi, &c->site)) {
+                c->bytes.assign(reinterpret_cast<const u8*>(c->lo), reinterpret_cast<const u8*>(c->hi));
+                s.stack_bytes += c->bytes.size();
+                ++s.stack_copies;
+            }
+            fs.stacks.push_back(std::move(c));
+        }
+    }
+    s.side.push_back(std::move(fs));
+    return Status::Ok;
+}
+
+Status OnLoad(State& s, Snapshot::Frame frame) {
+    const FrameSide* fs = nullptr;
+    for (const auto& x : s.side) {
+        if (x.frame == frame) {
+            fs = &x;
+        }
+    }
+    if (fs == nullptr) {
+        LOG_ERROR(Lib_Pad, "jstars resim: no side state (clock, stacks) for frame {}", frame);
+        return Status::FrameNotSaved;
+    }
+    // Parked stacks: every one that differs from the saved frame goes back (same slot and call
+    // site, else refused before memory is touched).
+    std::vector<const SavedStack*> todo;
+    for (const auto& p : fs->stacks) {
+        if (p->hash == 0 || Park::StackHash(p->id) == p->hash) {
+            continue;
+        }
+        u64 lo = 0, hi = 0, site = 0;
+        if (p->bytes.empty() || !Park::GuestStack(p->id, &lo, &hi, &site) || lo != p->lo || hi != p->hi ||
+            site != p->site) {
+            LOG_WARNING(Lib_Pad,
+                        "jstars resim: rewind to frame {}: cannot restore the stack of {} (guest stack {:#x} vs "
+                        "saved {:#x})",
+                        frame, s.snap.Workers().Name(p->id), lo, p->lo);
+            return Status::WorkerSiteMismatch;
+        }
+        todo.push_back(p.get());
+    }
+    for (const SavedStack* p : todo) {
+        std::memcpy(reinterpret_cast<void*>(p->lo), p->bytes.data(), p->bytes.size());
+        ++s.stacks_restored;
+    }
+    if (s.gpu && s.opt.gpu && s.gpu->Armed()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        bool idle = liverpool == nullptr || liverpool->IsGpuIdle();
+        while (!idle && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(200)) {
+            std::this_thread::yield();
+            idle = liverpool->IsGpuIdle();
+        }
+        if (!idle) {
+            ++s.gpu_idle_timeouts;
+        }
+        s.gpu_peak = std::max<u64>(s.gpu_peak, s.gpu->PagesSince(static_cast<u64>(frame)));
+        Snapshot::CowJournal::RestoreResult rr;
+        if (!s.gpu->RestoreToEpoch(static_cast<u64>(frame), false, &rr)) {
+            LOG_ERROR(Lib_Pad,
+                      "jstars resim: rewind to frame {}: GPU-mapped memory cannot go back (no epoch, or the "
+                      "pre-image store was full)",
+                      frame);
+            return Status::FrameNotSaved;
+        }
+        s.gpu_restored += rr.restored;
+        s.gpu_skipped_other += rr.skipped_other;
+    }
+    Net::DetTime::RestoreMain(fs->clock);
+    while (!s.side.empty() && s.side.back().frame > frame) {
+        s.side.pop_back();
+    }
+    return Status::Ok;
+}
+
+Status ParkedHook(void* user, bool load, Snapshot::Frame frame, const Snapshot::Quiescence::Token& token) {
+    auto& s = *static_cast<State*>(user);
+    return load ? OnLoad(s, frame) : OnSave(s, frame, token);
+}
+
+// ---- configuration -----------------------------------------------------------------------------
+
+// Resolves the region list at this boundary and configures the snapshot session. True: ready to
+// predict. False: not yet (before the fight) or refused.
+bool Configure(State& s, u64 boundary_rsp) {
+    std::string note;
+    if (!Rewind::RequirementsMet(s.list_text, &note)) {
+        if (s.pending_logs++ % 20 == 0) {
+            LOG_INFO(Lib_Pad, "jstars resim: boundary {}: fight state not there yet ({}); lockstep", s.boundaries,
+                     note);
+        }
+        return false;
+    }
+    Rewind::RegionLoad rl;
+    rl.boundary_rsp = boundary_rsp;
+    rl.tag = "resim";
+    std::string error;
+    if (!Rewind::Parse(rl, s.list_text, &error)) {
+        LOG_WARNING(Lib_Pad, "jstars resim: region list not usable now: {}{}{}", error,
+                    rl.note.empty() ? "" : " - ", rl.note);
+        return false;
+    }
+    std::vector<std::string> notes;
+    s.regions = SR::RemoveOverlaps(rl.regions, &notes);
     if (s.regions.Finalize() != Status::Ok) {
-        return "Netplay stopped: the fight-state region list is not valid.";
+        LOG_ERROR(Lib_Pad, "jstars resim: region list rejected");
+        return false;
     }
     Snapshot::SessionConfig cfg;
-    // Every netcore slot plus the frames saved for checksums since the oldest slot.
-    cfg.engine.max_frames = static_cast<u32>(Net::GameLink::ResimWindow() + 4 + 8);
+    cfg.engine.max_frames = static_cast<u32>(Net::GameLink::ResimWindow() + 6);
+    if (s.opt.park) {
+        cfg.park_timeout_us = s.opt.park_ms * 1000;
+        s.snap.SetBoundaryWorker(Park::SelfId());
+    }
+    const auto t0 = std::chrono::steady_clock::now();
     const Status st = s.snap.Configure(s.regions, cfg);
     if (st != Status::Ok) {
         LOG_ERROR(Lib_Pad, "jstars resim: snapshot configure refused: {}", Snapshot::StatusName(st));
-        return "Netplay stopped: the fight-state region list is not valid.";
+        return false;
     }
-    LOG_INFO(Lib_Pad, "jstars resim: {} regions ({} bytes), main stack {:#x}-{:#x}, window {}",
-             s.regions.Regions().size(), s.regions.IncludedBytes(), boundary_rsp, s.main_stack_top,
-             Net::GameLink::ResimWindow());
-    return {};
+    s.side.clear();
+    if (s.opt.gpu && Snapshot::ActiveGuestArbiter() != nullptr) {
+        if (!s.gpu) {
+            s.gpu = std::make_unique<Snapshot::CowJournal>(*Snapshot::ActiveGuestArbiter(), s.opt.gpu_max_mb << 20);
+            Snapshot::SetGuestJournal(s.gpu.get());
+        }
+        s.gpu->Disarm();
+        s.gpu_ranges = Rewind::GpuRanges(&s.gpu_range_bytes);
+    } else if (s.opt.gpu) {
+        LOG_ERROR(Lib_Pad, "jstars resim: the GPU page manager has no arbiter; GPU-mapped memory is NOT rewound");
+        s.opt.gpu = false;
+    }
+    s.ev_config = Park::Events();
+    ++s.configs;
+    LOG_INFO(Lib_Pad,
+             "jstars resim: configured at boundary {}: {} regions, {} MiB, main stack {:#x}-{:#x}; GPU-mapped {} "
+             "({} ranges, {} MiB, per-frame journal); parking {}; ring {} frames; {:.1f} ms",
+             s.boundaries, s.regions.Regions().size(), s.regions.IncludedBytes() >> 20, boundary_rsp,
+             rl.main_stack_top, s.opt.gpu ? "rewound" : "NOT rewound", s.gpu_ranges.size(),
+             s.gpu_range_bytes >> 20, s.opt.park ? "on" : "OFF", cfg.engine.max_frames,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return true;
+}
+
+// ---- logging / ownership -----------------------------------------------------------------------
+
+bool StickHeld(const Netcore::Input8& in) {
+    return std::abs(int(in.lx) - 128) >= 64 || std::abs(int(in.ly) - 128) >= 64;
+}
+
+void RecordOwn(State& s, Netcore::Frame frame, const Netcore::InputFrame& inputs) {
+    OwnRec& r = s.own[size_t(frame % kOwnRing)];
+    r.frame = frame;
+    r.inputs = inputs;
+    r.valid = 0;
+    Rewind::BeginReads();
+    for (int i = 0; i < kFighters; ++i) {
+        float x = 0, z = 0;
+        if (Rewind::FighterXZ(i, &x, &z) && std::isfinite(x) && std::isfinite(z)) {
+            r.pos[size_t(i * 2)] = x;
+            r.pos[size_t(i * 2 + 1)] = z;
+            r.valid = u16(r.valid | (1u << i));
+        }
+    }
+}
+
+// Frames up to `finalized` ran for the last time with confirmed inputs: the movement over frame f is
+// pos(start of f+1) - pos(start of f), credited to the one player holding the stick alone.
+void ScoreOwn(State& s, Netcore::Frame finalized) {
+    for (Netcore::Frame f = std::max<Netcore::Frame>(s.own_done + 1, finalized - kOwnRing + 2); f <= finalized;
+         ++f) {
+        const OwnRec& a = s.own[size_t(f % kOwnRing)];
+        const OwnRec& b = s.own[size_t((f + 1) % kOwnRing)];
+        s.own_done = f;
+        if (a.frame != f || b.frame != f + 1) {
+            continue;
+        }
+        const bool h0 = StickHeld(a.inputs[0]), h1 = StickHeld(a.inputs[1]);
+        if (h0 == h1) {
+            continue;
+        }
+        const int p = h0 ? 0 : 1;
+        ++s.solo_frames[size_t(p)];
+        for (int i = 0; i < kFighters; ++i) {
+            if ((a.valid & b.valid & (1u << i)) == 0) {
+                continue;
+            }
+            s.moved[size_t(p)][size_t(i)] += std::hypot(b.pos[size_t(i * 2)] - a.pos[size_t(i * 2)],
+                                                        b.pos[size_t(i * 2 + 1)] - a.pos[size_t(i * 2 + 1)]);
+        }
+    }
+}
+
+std::string OwnText(const State& s, int p) {
+    std::string out;
+    for (int i = 0; i < kFighters; ++i) {
+        if (s.moved[size_t(p)][size_t(i)] >= 0.5) {
+            out += fmt::format("{}fighter {} {:.1f}", out.empty() ? "" : ", ", i, s.moved[size_t(p)][size_t(i)]);
+        }
+    }
+    return out.empty() ? std::string("nothing") : out;
 }
 
 void LogStats(State& s, bool force) {
     const auto& st = s.driver->Stats();
-    if (!force && st.frames - s.last_stats_frame < 1800) {
+    if (!force && st.frames - s.last_stats_frame < 900) {
         return;
     }
+    const auto now = std::chrono::steady_clock::now();
+    const u64 first_runs = st.frames - st.resim_frames;
+    double fps = 0;
+    if (s.fps_f0 != 0) {
+        const double sec = std::chrono::duration<double>(now - s.fps_t0).count();
+        fps = sec > 0 ? double(first_runs - s.fps_f0) / sec : 0;
+    }
+    s.fps_t0 = now;
+    s.fps_f0 = first_runs;
     s.last_stats_frame = st.frames;
+    Net::GameLink::ResimNetInfo n;
+    Net::GameLink::ResimNet(&n);
     LOG_INFO(Lib_Pad,
-             "jstars resim: {} frames, {} re-run, {} rewinds (max depth {}), {} saves, {} checksums",
-             st.frames, st.resim_frames, st.rewinds, st.max_rewind_depth, st.saves, st.checksums);
+             "jstars resim: [{}] {} frames run ({} re-run), {} rewinds (max depth {}), {} saves, {} checksums ({} "
+             "with fight state), {} waits; {:.1f} new frames/s; session: confirmed {}, final {}, checkpoints agreed "
+             "{} (newest {}), {} wrong of {} predicted inputs, delay {}, ping {:.0f} ms, prediction cap {}",
+             PhaseName(s.phase), st.frames, st.resim_frames, st.rewinds, st.max_rewind_depth, st.saves,
+             st.checksums, s.hashed_live, st.waits, fps, n.confirmed, n.finalized, n.checkpoints_agreed, n.agreed,
+             n.mispredicted, n.predicted, n.delay, n.rtt_ms, n.limit);
+    if (s.configs != 0) {
+        LOG_INFO(Lib_Pad,
+                 "jstars resim: rewind parts: {} saves with settled threads, {} not settled; {} stack copies ({} "
+                 "KiB), {} stacks restored; GPU-mapped pages "
+                 "restored {} (GPU-thread pages kept {}), peak {} pages since a saved frame, {} GPU idle timeouts; "
+                 "{} configurations, {} drains",
+                 s.settled_saves, s.unsettled_saves, s.stack_copies, s.stack_bytes >> 10, s.stacks_restored,
+                 s.gpu_restored, s.gpu_skipped_other,
+                 s.gpu_peak, s.gpu_idle_timeouts, s.configs, s.drains);
+        LOG_INFO(Lib_Pad,
+                 "jstars resim: ownership (final frames with one stick held): player 1 alone {} frames moved "
+                 "{}; player 2 alone {} frames moved {}",
+                 s.solo_frames[0], OwnText(s, 0), s.solo_frames[1], OwnText(s, 1));
+    }
+}
+
+void LogPositions(Netcore::Frame frame, const Netcore::InputFrame& in) {
+    std::string pos;
+    Rewind::BeginReads();
+    for (int i = 0; i < kFighters; ++i) {
+        float x = 0, z = 0;
+        if (Rewind::FighterXZ(i, &x, &z)) {
+            pos += fmt::format(" f{}=({:.1f},{:.1f})", i, x, z);
+        }
+    }
+    if (!pos.empty()) {
+        LOG_INFO(Lib_Pad, "jstars resim: frame {} pads p1 {:#x} ({},{}) p2 {:#x} ({},{}); fighters{}", frame,
+                 in[0].buttons, in[0].lx, in[0].ly, in[1].buttons, in[1].lx, in[1].ly, pos);
+    }
+}
+
+// ---- the boundary -------------------------------------------------------------------------------
+
+void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
+    const int window = Net::GameLink::ResimWindow();
+    switch (s.phase) {
+    case Phase::Lockstep:
+        if (!s.list_ok || s.boundaries < s.next_try) {
+            return;
+        }
+        s.next_try = s.boundaries + s.opt.retry_frames;
+        if (Configure(s, f->ctx.rsp)) {
+            Net::GameLink::SetPredictionLimit(window);
+            s.phase = Phase::Resim;
+            LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from boundary {}", window, s.boundaries);
+        }
+        return;
+    case Phase::Resim: {
+        if (s.boundaries % s.opt.retry_frames != 0) {
+            return;
+        }
+        std::string why;
+        std::string note;
+        if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
+            why = "guest mappings changed (" + Park::EventDiff(s.ev_config, Park::Events(), false) + ")";
+        } else if (!Rewind::RequirementsMet(s.list_text, &note)) {
+            why = "fight state gone (" + note + ")";
+        }
+        if (!why.empty()) {
+            Net::GameLink::SetPredictionLimit(0);
+            s.phase = Phase::Draining;
+            ++s.drains;
+            LOG_INFO(Lib_Pad, "jstars resim: boundary {}: {}; prediction off, finishing the predicted frames",
+                     s.boundaries, why);
+        }
+        return;
+    }
+    case Phase::Draining: {
+        Net::GameLink::ResimNetInfo n;
+        if (Net::GameLink::ResimNet(&n) && n.confirmed != Netcore::kFrameMax && n.confirmed + 1 >= n.current) {
+            if (s.gpu) {
+                s.gpu->Disarm();
+            }
+            s.side.clear();
+            s.phase = Phase::Lockstep;
+            s.next_try = s.boundaries + 60;
+            LOG_INFO(Lib_Pad, "jstars resim: boundary {}: every frame confirmed; lockstep", s.boundaries);
+            LogStats(s, true);
+        }
+        return;
+    }
+    default:
+        return;
+    }
 }
 
 // Runs after the real pad read, on every read of every thread.
@@ -144,53 +568,96 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
     }
     auto& source = Net::GameLink::ResimSource();
     if (s.phase == Phase::Start) {
-        const std::string why = Configure(s, f->ctx.rsp);
-        if (!why.empty()) {
-            LOG_ERROR(Lib_Pad, "jstars resim: {}", why);
-            source.Abort(why);
-            s.phase = Phase::Off;
-            return;
-        }
         s.driver = std::make_unique<Driver>(s.snap, source);
-        s.phase = Phase::Running;
+        // The cross-PC check: the fight-state items (equal on both PCs; all zero before the fight).
+        s.driver->SetStateHash([&s](std::vector<uint64_t>& out) {
+            out = Rewind::FightHashes();
+            for (const u64 h : out) {
+                if (h != 0) {
+                    ++s.hashed_live;
+                    break;
+                }
+            }
+            return true;
+        });
+        Net::GameLink::SetPredictionLimit(0);
+        s.list_ok = LoadList(s);
+        s.phase = Phase::Lockstep;
+        s.fps_t0 = std::chrono::steady_clock::now();
+        LOG_INFO(Lib_Pad, "jstars resim: lockstep until the fight state resolves (window {}, present gate {})",
+                 Net::GameLink::ResimWindow(), s.opt.gate ? "on" : "OFF");
     }
-    s.snap.Prewake();
-    if (s.snap.Fp().CheckCurrent() != Status::Ok) {
-        s.driver->Fail(Driver::RefusalText(Status::FpControlMismatch));
+    ++s.boundaries;
+    PhaseStep(s, f);
+    if (s.phase == Phase::Resim || s.phase == Phase::Draining) {
+        s.snap.Prewake();
+        if (s.snap.Fp().CheckCurrent() != Status::Ok) {
+            s.driver->Fail(Driver::RefusalText(Status::FpControlMismatch));
+        }
+        // A frame a rewind may return to: the parked threads should sit at their idle waits, as
+        // the synctest does, so the restore check finds them at the same call sites.
+        s.snap.SettleNextSave(s.opt.park && s.opt.settle);
     }
+    const auto wait_start = std::chrono::steady_clock::now();
+    bool waited = false;
+    const auto pause_script = [&] {
+        if (waited) {
+            const double w =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count() - 1.0 / 30.0;
+            if (w > 0) {
+                JStars::PadScript::PauseClock(w);
+            }
+        }
+    };
     for (;;) {
         const Driver::Result r = s.driver->Boundary(f, Net::GameLink::LocalInput());
         switch (r.kind) {
         case Driver::Kind::Run: {
+            Net::GameLink::OnResimRun(r.frame, r.resim, s.phase != Phase::Lockstep);
             Net::GameLink::SetFrameInputs(r.inputs);
             // This call's buffer and sample count, also when the thunk resumes an earlier
             // frame's pad read (the guest reads the same buffer at the same stack position).
-            // scePadRead returns the count; scePadReadState returns ORBIS_OK for one sample.
-            auto* data =
-                reinterpret_cast<Libraries::Pad::OrbisPadData*>(Snapshot::BoundaryPadData(f));
+            auto* data = reinterpret_cast<Libraries::Pad::OrbisPadData*>(Snapshot::BoundaryPadData(f));
             const int count = Snapshot::BoundaryPadSamples(f);
             if (player == 0 || player == 1) {
                 Net::GameLink::ApplyInput(r.inputs[player], data, count);
             }
+            if (s.phase != Phase::Lockstep || s.hashed_live != 0) {
+                RecordOwn(s, r.frame, r.inputs);
+            }
             if (!r.resim) {
+                Net::GameLink::ResimNetInfo n;
+                if (Net::GameLink::ResimNet(&n) && n.finalized != Netcore::kNoFrame) {
+                    ScoreOwn(s, n.finalized);
+                }
+                if (r.frame % 300 == 0 && s.hashed_live != 0) {
+                    LogPositions(r.frame, r.inputs);
+                }
                 LogStats(s, false);
             }
+            pause_script();
             return;
         }
         case Driver::Kind::Ended:
             LOG_WARNING(Lib_Pad, "jstars resim: match ended: {}", s.driver->EndText());
+            if (const int off = s.snap.LastOffender(); off >= 0 && s.opt.park) {
+                const auto now = s.snap.Workers().Site(off);
+                LOG_WARNING(Lib_Pad, "jstars resim: last thread that refused: {} (now call site {:#x}, stack {:#x})",
+                            Park::Describe(off), now.call_site, now.rsp);
+            }
             LogStats(s, true);
             s.phase = Phase::Off;
+            pause_script();
             return;
         case Driver::Kind::Wait:
         case Driver::Kind::Handshaking: {
+            waited = true;
             const auto now = std::chrono::steady_clock::now();
             if (now - s.last_wait_log > std::chrono::seconds(5)) {
                 s.last_wait_log = now;
                 LOG_INFO(Lib_Pad, "jstars resim: {}",
-                         r.kind == Driver::Kind::Handshaking
-                             ? "waiting for the other player"
-                             : "waiting for the other player's input");
+                         r.kind == Driver::Kind::Handshaking ? "waiting for the other player"
+                                                             : "waiting for the other player's input");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             break;
@@ -202,17 +669,26 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
 } // namespace
 
 bool Enabled() {
-    return !JStars::Resim::Enabled() && Net::GameLink::Enabled() &&
-           Net::GameLink::ResimWindow() > 0;
+    return !JStars::Resim::Enabled() && Net::GameLink::Enabled() && Net::GameLink::ResimWindow() > 0;
 }
 
 void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) {
     auto& s = Get();
+    s.opt = ParseOptions();
+    SetPresentGateEnabled(s.opt.gate);
+    s.snap.SetParkedHook(&ParkedHook, &s);
+    if (s.opt.park) {
+        // Before any guest thread starts: every one registers itself for parking.
+        s.snap.Workers().EnableGate(true);
+        Park::Bind(&s.snap.Workers());
+    }
     const int n = JStars::Resim::RegisterPadImports(sym, fns, &Hook, &s);
     Net::GameLink::AttachResim();
     LOG_INFO(Lib_Pad,
-             "jstars resim: pad read goes through the boundary thunk ({} imports, window {})", n,
-             Net::GameLink::ResimWindow());
+             "jstars resim: pad read goes through the boundary thunk ({} imports, window {}); parking {}, GPU-mapped "
+             "memory {}, present gate {}",
+             n, Net::GameLink::ResimWindow(), s.opt.park ? "on" : "OFF", s.opt.gpu ? "rewound" : "NOT rewound",
+             s.opt.gate ? "on" : "OFF");
 }
 
 void RegisterPadRead(Core::Loader::SymbolsResolver* sym, void* pad_read_fn) {

@@ -117,14 +117,6 @@ bool Tsc(uint64_t initial_tsc, uint64_t tsc_freq, uint64_t& out) {
     return true;
 }
 
-MainState SaveMain() {
-    return {MainClock().Save(), g_frame.load(std::memory_order_relaxed)};
-}
-
-void RestoreMain(const MainState& st) {
-    MainClock().Restore(st.clock);
-    g_frame.store(st.frame, std::memory_order_relaxed);
-}
 
 uint64_t DeterministicReads() {
     return g_reads.load(std::memory_order_relaxed);
@@ -222,6 +214,25 @@ uint64_t WallUs(uint64_t real_uptime_us) {
     if (!g_main_seen.load(std::memory_order_relaxed))
         return g_wall->Early();
     return g_wall->Other(real_uptime_us);
+}
+
+MainState SaveMain() {
+    MainState st{MainClock().Save(), g_frame.load(std::memory_order_relaxed)};
+    std::lock_guard lk(g_wall_mutex);
+    if (g_wall != nullptr) {
+        st.has_wall = true;
+        st.wall = g_wall->Save();
+    }
+    return st;
+}
+
+void RestoreMain(const MainState& st) {
+    MainClock().Restore(st.clock);
+    g_frame.store(st.frame, std::memory_order_relaxed);
+    std::lock_guard lk(g_wall_mutex);
+    if (g_wall != nullptr && st.has_wall) {
+        g_wall->Restore(st.wall);
+    }
 }
 
 uint64_t WallReads() {

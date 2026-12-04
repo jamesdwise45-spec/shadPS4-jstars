@@ -17,6 +17,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <vector>
 #include <span>
 #include <string>
 
@@ -78,7 +80,29 @@ public:
     void Send(int to, std::span<const uint8_t> data) override;
     int Receive(int& from, uint8_t* buf, size_t cap) override;
 
+    // Test-only impairment (netplay test switches JSTARS_NETPLAY_TEST_LAG_MS / _LOSS_PCT; off by default): every
+    // received datagram is held `lag_us` before Receive hands it up (both copies set it: lag each way), and every
+    // sent datagram is dropped with probability `loss_pct` / 100 (deterministic per seed).
+    void SetTestImpairment(int64_t lag_us, double loss_pct, uint64_t seed);
+    struct ImpairStats {
+        uint64_t held = 0, dropped = 0;
+    };
+    const ImpairStats& Impairment() const { return impair_stats_; }
+
 private:
+    int ReceiveRaw(int& from, uint8_t* buf, size_t cap);
+    struct Held {
+        int64_t due;
+        int from;
+        std::vector<uint8_t> bytes;
+    };
+    int64_t lag_us_ = 0;
+    uint32_t loss_ppm_ = 0;
+    uint64_t rng_ = 0;
+    std::deque<Held> held_;
+    std::array<uint8_t, kMaxDatagram> rx_held_{};
+    ImpairStats impair_stats_;
+
     struct Slot {
         bool bound = false;
         NetAddress addr;

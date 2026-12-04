@@ -20,7 +20,8 @@
 //    call with the Gpu's own permission (stock behaviour, bit for bit); otherwise the range is
 //    split into runs of (Gpu permission AND Snapshot permission).
 //  - Snapshot calls issue OS calls only for pages whose effective protection changes.
-// The arbiter only exists when the synctest asks for it (JSTARS_SYNCTEST ... gpu=1); otherwise the
+// The arbiter only exists when the synctest asks for it (JSTARS_SYNCTEST ... gpu=1) or resim netplay is
+// on (GuestArbiterRequested); otherwise the
 // page manager calls the OS exactly as before (one atomic load of a null pointer on its paths).
 //
 // CowJournal: copy-on-first-write pre-images of a set of ranges. Arm() write-protects the ranges
@@ -113,6 +114,26 @@ public:
         return page;
     }
 
+    // ---- per-frame epochs (resim netplay: rewind to any of the last saved frames) ----
+    /// Arm() and start epoch `tag` (a frame number).
+    void ArmEpochs(std::vector<Range> ranges, u64 tag);
+    /// A frame was saved: starts epoch `tag`. The pages written since the previous epoch began are
+    /// write-protected again, so their next write keeps a pre-image for this epoch. A tag equal to
+    /// the newest epoch's is a no-op (nothing ran in between).
+    void NewEpoch(u64 tag);
+    /// Puts back every page written since epoch `tag` began (newest epoch first, so the oldest
+    /// pre-image of a page wins), forgets the later epochs and empties `tag`'s; the restored pages
+    /// are write-protected again. False (nothing written) when there is no epoch `tag` or a
+    /// pre-image was dropped since it began (store full). GPU-thread pages only if include_other.
+    bool RestoreToEpoch(u64 tag, bool include_other, RestoreResult* out);
+    /// The epochs before `tag` are no longer needed; their store is reused (compacted when half full).
+    void DiscardEpochsBefore(u64 tag);
+    size_t EpochCount() const {
+        return epochs.size();
+    }
+    /// Pages journaled since epoch `tag` began (0 if there is no such epoch).
+    size_t PagesSince(u64 tag) const;
+
     // Counters of the current arm (reset by Arm()).
     u64 armed_pages = 0;  // pages write-protected at Arm()
     u64 faults = 0;       // write faults inside the armed ranges
@@ -129,7 +150,13 @@ private:
         uintptr_t page;
         bool other;
     };
+    struct Epoch {
+        u64 tag;
+        size_t start;   // first entry index of this epoch
+        u64 dropped;    // `dropped` when the epoch began
+    };
     bool InRanges(uintptr_t addr) const;
+    void Compact();     // arbiter lock held
     u8* SlabFor(size_t index); // commits on demand; null = full
 
     ProtectionArbiter& arbiter;
@@ -138,12 +165,15 @@ private:
     std::atomic<bool> armed{false};
     std::vector<Range> ranges;
     std::vector<Entry> entries;
+    std::vector<Epoch> epochs;
+    size_t live_start = 0; // entries before this belong to discarded epochs
     u8* slab = nullptr;
     size_t slab_committed = 0;
     size_t slab_reserved = 0;
 };
 
-/// Whether JSTARS_SYNCTEST asks for gpu=1 (read once).
+/// Whether JSTARS_SYNCTEST asks for gpu=1, or resim netplay is on (JSTARS_NETPLAY with
+/// JSTARS_NETPLAY_WINDOW > 0, unless JSTARS_NETPLAY_RESIM_GPU=0). Read once.
 bool GuestArbiterRequested();
 /// Creates the process-wide arbiter (page manager, before any protection call). Idempotent.
 GuestArbiter* EnableGuestArbiter(GuestArbiter::OsProtectFn os_protect);

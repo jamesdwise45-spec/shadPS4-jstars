@@ -1,0 +1,62 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "common/types.h"
+#include "jstars/snapshot/gpu_cow.h"
+#include "jstars/snapshot/region_set.h"
+
+// What the in-game synctest (synctest_glue.cpp) and the resim netplay link (resim_link.cpp) share
+// to save and rewind the game: resolving the fight-state region list at a frame boundary (its
+// run-time kinds, see synctest_regions.h), the GPU-mapped ranges the copy-on-first-write journal
+// covers, and the fight-state hashes (the 20 netplay sync items) used as the cross-PC checksum.
+namespace JStars::Resim::Rewind {
+
+/// One resolution of the region list (JSON or text) at a frame boundary on the main thread.
+struct RegionLoad {
+    Snapshot::RegionSet regions;
+    u64 boundary_rsp = 0;
+    u64 main_stack_top = 0;
+    bool stack_from_list = false;
+    bool pending = false;    // a required chain did not resolve yet (the fight has not started)
+    bool check_only = false; // only the require entries are evaluated (nothing is added)
+    std::string note;        // why the last entry did not resolve
+    const char* tag = "synctest"; // log prefix: "jstars <tag>: ..."
+};
+
+/// Main thread stack from `rsp` up to its top.
+bool MainStack(u64 rsp, u64* addr, u64* size);
+/// Module base by name ("eboot", "eboot.bin").
+bool ModuleBase(std::string_view mod, u64* out);
+/// MemoryProt::CpuExec.
+bool Executable(u32 prot);
+/// The SynctestRegions resolver for RegionSet::ParseJson (`ctx` = RegionLoad*).
+bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64* addr, u64* size);
+
+/// Parses `text` into `rl.regions` (adds the main stack above rl.boundary_rsp if the list did not
+/// name it). False: `rl.pending` (not there yet) or a bad list (`*error`).
+bool Parse(RegionLoad& rl, const std::string& text, std::string* error);
+/// True when every require entry of the list resolves now (cheap; adds nothing).
+bool RequirementsMet(const std::string& text, std::string* note);
+
+/// GPU-mapped, CPU-writable, non-executable guest ranges (the region walk leaves them out).
+std::vector<Snapshot::CowJournal::Range> GpuRanges(u64* bytes);
+
+/// Fight-state hashes: one per netplay sync item (Net::DefaultItemsV102), 0 when the item's chain
+/// does not resolve (before the fight). Main thread, at a boundary.
+std::vector<u64> FightHashes();
+/// Names of the items whose hashes differ.
+std::string FightDiff(const std::vector<u64>& a, const std::vector<u64>& b);
+size_t FightItemCount();
+
+/// Starts a batch of fight-state reads (forgets the cached readable ranges). FightHashes() calls it.
+void BeginReads();
+/// Fighter i's position (transform x, z) from the fight-state items; false when not resolvable.
+bool FighterXZ(int i, float* x, float* z);
+
+} // namespace JStars::Resim::Rewind

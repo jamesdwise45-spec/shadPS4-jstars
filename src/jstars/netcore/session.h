@@ -89,6 +89,8 @@ struct SessionStats {
     uint64_t dropped_local_inputs = 0; // overlap after a delay lowering
     uint64_t leave_conflicts = 0;      // must stay 0
     uint64_t desync_queries = 0;
+    uint64_t checkpoints_agreed = 0;  // remote checkpoint chain values that matched ours (each covers every frame before it)
+    Frame agreed_frame = kNoFrame;    // newest checkpoint frame both PCs agree on
     double AvgResimDepth() const { return resims ? double(resim_frames) / double(resims) : 0.0; }
     double MispredictRate() const {
         return predicted_inputs ? double(mispredicted_inputs) / double(predicted_inputs) : 0.0;
@@ -113,6 +115,11 @@ public:
     void SynchronizeState(std::vector<Request>& out);
     // Host's answer to a Checksum request. regions: optional per-region hashes (<= kMaxRegions).
     void SetChecksum(Frame frame, uint64_t value, std::span<const uint64_t> regions = {});
+    // Local cap on prediction (0..max_prediction, default max_prediction). 0 = this PC runs a frame only once every
+    // input for it is known (no saves, no corrections); the other PC is not affected. Raise it once the game can be
+    // saved and rewound.
+    void SetPredictionLimit(int frames);
+    int PredictionLimit() const { return limit_; }
     // Leave voluntarily: tells the other PCs, then the session ends.
     void Leave(int64_t now_us);
 
@@ -245,6 +252,7 @@ private:
     int64_t now_ = 0, start_us_ = -1, last_adv_us_ = 0, last_hello_us_ = INT64_MIN / 2;
 
     Frame cur_ = 0;
+    int limit_ = 0; // SetPredictionLimit; max_prediction after construction
     Frame first_incorrect_ = kFrameMax;
     Frame last_final_ = kNoFrame;
     Frame last_check_ = kNoFrame;

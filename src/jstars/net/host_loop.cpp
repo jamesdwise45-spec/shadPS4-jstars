@@ -228,6 +228,8 @@ void HostLoop::StartSession(int64_t now) {
     sc.disconnect_ms = cfg_.disconnect_ms;
     sc.handshake_timeout_ms = 15000;
     session_ = std::make_unique<Session>(sc, *mux_);
+    if (limit_ >= 0)
+        session_->SetPredictionLimit(limit_);
     phase_ = Phase::Session;
     session_->Poll(now);
     DrainEvents(now);
@@ -557,6 +559,12 @@ void HostLoop::Poll() {
         Resend(now);
         break;
     }
+}
+
+void HostLoop::SetPredictionLimit(int frames) {
+    limit_ = frames;
+    if (session_)
+        session_->SetPredictionLimit(frames);
 }
 
 void HostLoop::Quit() {

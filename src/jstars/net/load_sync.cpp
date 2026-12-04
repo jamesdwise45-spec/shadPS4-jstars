@@ -642,8 +642,6 @@ Config ConfigFromEnv(const GetEnvFn& getenv_fn) {
     const char* np = get("JSTARS_NETPLAY");
     if (np == nullptr || *np == '\0' || std::strcmp(np, "0") == 0)
         return c;
-    if (ToLong(get("JSTARS_NETPLAY_WINDOW"), 0) > 0)
-        return c; // resim mode has its own frame boundaries
     c.mode = int(std::clamp<long>(ToLong(get("JSTARS_NETPLAY_LOAD_SYNC"), 1), 0, 2));
     if (c.mode == 0)
         return c;

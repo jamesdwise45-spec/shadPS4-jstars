@@ -1,0 +1,427 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+
+#include <fmt/format.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include "common/logging/log.h"
+#include "common/singleton.h"
+#include "core/libraries/kernel/threads/pthread.h"
+#include "core/libraries/kernel/threads/thread_state.h"
+#include "core/linker.h"
+#include "jstars/m0/m0_internal.h"
+#include "jstars/net/state_sync.h"
+#include "jstars/resim/rewind_common.h"
+#include "jstars/resim/synctest_regions.h"
+#include "jstars/snapshot/hash64.h"
+
+namespace JStars::Resim::Rewind {
+
+namespace SR = SynctestRegions;
+
+bool MainStack(u64 rsp, u64* addr, u64* size) {
+    auto* t = Libraries::Kernel::g_curthread;
+    if (t == nullptr || t->attr.stackaddr_attr == nullptr) {
+        return false;
+    }
+    const u64 top = reinterpret_cast<u64>(t->attr.stackaddr_attr) + t->attr.stacksize_attr;
+    if (rsp >= top || top - rsp >= (64ull << 20)) {
+        return false;
+    }
+    *addr = rsp;
+    *size = top - rsp;
+    return true;
+}
+
+bool ModuleBase(std::string_view mod, u64* out) {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    for (s32 i = 0;; ++i) {
+        Core::Module* m = linker->GetModule(i);
+        if (m == nullptr) {
+            return false;
+        }
+        if (m->name == mod || m->file.stem().string() == mod ||
+            m->file.filename().string() == mod) {
+            *out = m->GetBaseAddress();
+            return true;
+        }
+    }
+}
+
+bool Executable(u32 prot) {
+    return (prot & 4u) != 0; // MemoryProt::CpuExec
+}
+
+namespace {
+
+// Fault-free guest read (zeros where nothing is readable, which a chain treats as unresolved).
+bool ReadU64(u64 addr, u64* out) {
+    if (addr == 0) {
+        return false;
+    }
+    M0::ReadGuest(addr, reinterpret_cast<u8*>(out), sizeof(*out));
+    return true;
+}
+
+bool ResolveChain(const SR::Chain& c, u64* out, std::string* why) {
+    return SR::Resolve(c, &ModuleBase, &ReadU64, out, why);
+}
+
+// Host-readable runs of [start, end): committed, not guard / no-access. Never touches the pages.
+std::vector<SR::Range> ReadableRuns(u64 start, u64 end) {
+    std::vector<SR::Range> out;
+#ifdef _WIN32
+    u64 a = start;
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)) == 0) {
+            break;
+        }
+        const u64 rend =
+            std::min<u64>(reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize, end);
+        const DWORD p = mbi.Protect & 0xFF;
+        const bool ok = mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 &&
+                        p != PAGE_NOACCESS && p != 0;
+        if (ok) {
+            if (!out.empty() && out.back().end == a) {
+                out.back().end = rend;
+            } else {
+                out.push_back({a, rend});
+            }
+        }
+        if (rend <= a) {
+            break;
+        }
+        a = rend;
+    }
+#else
+    out.push_back({start, end});
+#endif
+    return out;
+}
+
+// Every thread's guest stack (none of them is fight state; the main thread's live part is its own
+// region, its host frames below the boundary rsp must never be restored).
+std::vector<SR::Range> ThreadStacks() {
+    std::vector<SR::Range> out;
+    auto* ts = Libraries::Kernel::ThrState::Instance();
+    {
+        std::scoped_lock lk{ts->thread_list_lock};
+        for (const Libraries::Kernel::Pthread* t : ts->threads) {
+            if (t != nullptr && t->attr.stackaddr_attr != nullptr && t->attr.stacksize_attr != 0) {
+                const u64 a = reinterpret_cast<u64>(t->attr.stackaddr_attr);
+                out.push_back({a, a + t->attr.stacksize_attr});
+            }
+        }
+    }
+    if (auto* t = Libraries::Kernel::g_curthread; t != nullptr && t->attr.stackaddr_attr) {
+        const u64 a = reinterpret_cast<u64>(t->attr.stackaddr_attr);
+        out.push_back({a, a + t->attr.stacksize_attr});
+    }
+    return out;
+}
+
+// eboot.bin's writable, non-executable mapping (.data/.bss).
+bool EbootData(const RegionLoad& rl, u64* addr, u64* size, std::string* why) {
+    u64 base = 0;
+    if (!ModuleBase("eboot.bin", &base) && !ModuleBase("eboot", &base)) {
+        *why = "eboot.bin not loaded";
+        return false;
+    }
+    const auto ranges = M0::WritableRanges();
+    for (const auto& r : ranges) {
+        if (r.name == "eboot.bin" && r.start >= base && !r.gpu && !Executable(r.prot)) {
+            const u64 hint = *size;
+            *addr = r.start;
+            *size = r.end - r.start;
+            if (hint != 0 && hint != *size) {
+                LOG_WARNING(Lib_Pad,
+                            "jstars {}: eboot_data is {:#x} bytes at eboot+{:#x} (list says "
+                            "{:#x}); using the mapping",
+                            rl.tag, *size, *addr - base, hint);
+            }
+            return true;
+        }
+    }
+    *why = "no writable eboot.bin data mapping";
+    return false;
+}
+
+// Adds one region per host-readable piece of every CPU-writable guest mapping, minus GPU-mapped
+// memory, executable mappings and thread stacks. Overlaps with other entries are removed later.
+void AddWritableMappings(RegionLoad& rl) {
+    const auto ranges = M0::WritableRanges();
+    const auto stacks = ThreadStacks();
+    u64 added = 0, gpu = 0, exec = 0, unreadable = 0, stack = 0;
+    u32 count = 0;
+    for (const auto& r : ranges) {
+        const u64 len = r.end - r.start;
+        if (r.gpu) {
+            gpu += len;
+            continue;
+        }
+        if (Executable(r.prot)) {
+            exec += len;
+            continue;
+        }
+        u64 kept = 0, readable = 0;
+        for (const SR::Range& p : SR::Subtract({r.start, r.end}, stacks)) {
+            kept += p.end - p.start;
+            for (const SR::Range& run : ReadableRuns(p.start, p.end)) {
+                const u64 n = run.end - run.start;
+                rl.regions.Add(fmt::format("{}:{}@{:#x}", r.type, r.name, run.start),
+                               reinterpret_cast<void*>(run.start), n);
+                readable += n;
+                ++count;
+            }
+        }
+        added += readable;
+        stack += len - kept;
+        unreadable += kept - readable;
+    }
+    LOG_INFO(Lib_Pad,
+             "jstars {}: all_cpu_writable: {} pieces, {} MiB; skipped GPU-mapped {} MiB, "
+             "executable {} MiB, thread stacks {} KiB, not host-readable {} KiB",
+             rl.tag, count, added >> 20, gpu >> 20, exec >> 20, stack >> 10, unreadable >> 10);
+}
+
+} // namespace
+
+bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64* addr, u64* size) {
+    auto* s = static_cast<RegionLoad*>(ctx);
+    SR::Kind k;
+    std::string why;
+    if (!SR::ParseKind(kind, &k, &why)) {
+        s->note = std::string(name) + ": " + why;
+        return false;
+    }
+    if (s->check_only && k.type != SR::KindType::Require &&
+        k.type != SR::KindType::RequireNonzero) {
+        *size = 0;
+        return true;
+    }
+    switch (k.type) {
+    case SR::KindType::MainStack:
+        if (MainStack(s->boundary_rsp, addr, size)) {
+            s->stack_from_list = true;
+            s->main_stack_top = *addr + *size;
+            return true;
+        }
+        s->note = std::string(name) + ": main thread stack not found";
+        return false;
+    case SR::KindType::EbootData:
+        if (EbootData(*s, addr, size, &why)) {
+            return true;
+        }
+        s->note = std::string(name) + ": " + why;
+        return false;
+    case SR::KindType::AllCpuWritable:
+        AddWritableMappings(*s);
+        *size = 0;
+        return true;
+    case SR::KindType::Chain:
+    case SR::KindType::OptionalChain:
+        if (*size == 0) {
+            s->note = std::string(name) + ": a chain entry needs \"size\"";
+            return false;
+        }
+        if (ResolveChain(k.chain, addr, &why)) {
+            return true;
+        }
+        if (k.type == SR::KindType::OptionalChain) {
+            LOG_INFO(Lib_Pad, "jstars {}: optional region {} skipped: {}", s->tag, name, why);
+            *size = 0;
+            return true;
+        }
+        s->pending = true;
+        s->note = std::string(name) + ": " + why;
+        return false;
+    case SR::KindType::Require:
+    case SR::KindType::RequireNonzero: {
+        u64 at = 0;
+        if (!ResolveChain(k.chain, &at, &why)) {
+            s->pending = true;
+            s->note = std::string(name) + ": " + why;
+            return false;
+        }
+        if (k.type == SR::KindType::RequireNonzero) {
+            u32 v = 0;
+            M0::ReadGuest(at, reinterpret_cast<u8*>(&v), sizeof(v));
+            if (v == 0) {
+                s->pending = true;
+                s->note = fmt::format("{}: u32 at {:#x} is 0", name, at);
+                return false;
+            }
+        }
+        *size = 0;
+        return true;
+    }
+    }
+    return false;
+}
+
+bool Parse(RegionLoad& rl, const std::string& text, std::string* error) {
+    const bool json = text.find('{') != std::string::npos;
+    const bool ok = json ? rl.regions.ParseJson(text, error, &ResolveRegion, &rl)
+                         : rl.regions.Parse(text, error);
+    if (!ok) {
+        return false;
+    }
+    if (!rl.stack_from_list && !rl.check_only) {
+        u64 addr = 0, size = 0;
+        if (MainStack(rl.boundary_rsp, &addr, &size)) {
+            rl.main_stack_top = addr + size;
+            rl.regions.Add("main_stack", reinterpret_cast<void*>(addr), size);
+        }
+    }
+    return true;
+}
+
+bool RequirementsMet(const std::string& text, std::string* note) {
+    if (text.find('{') == std::string::npos) {
+        return true; // a plain text list has no require entries
+    }
+    RegionLoad rl;
+    rl.check_only = true;
+    std::string error;
+    const bool ok = rl.regions.ParseJson(text, &error, &ResolveRegion, &rl);
+    if (note != nullptr) {
+        *note = rl.note.empty() ? error : rl.note;
+    }
+    return ok && !rl.pending;
+}
+
+std::vector<Snapshot::CowJournal::Range> GpuRanges(u64* bytes) {
+    std::vector<Snapshot::CowJournal::Range> out;
+    u64 total = 0;
+    for (const auto& r : M0::WritableRanges()) {
+        if (r.gpu && !Executable(r.prot) && r.end > r.start) {
+            out.push_back({r.start, r.end});
+            total += r.end - r.start;
+        }
+    }
+    if (bytes != nullptr) {
+        *bytes = total;
+    }
+    return out;
+}
+
+// ---- fight state: the items the netplay sync check compares ------------------------------------
+
+namespace {
+
+const std::vector<Net::SyncItem>& FightItems() {
+    static const std::vector<Net::SyncItem> items = Net::DefaultItemsV102();
+    return items;
+}
+
+// Readable host ranges seen since the last BeginReads() (VirtualQuery is slow over the emulator's
+// huge reservation; one batch of chain reads touches few distinct mappings).
+struct ReadableRange {
+    u64 lo, hi;
+};
+thread_local std::vector<ReadableRange> tl_readable;
+
+bool FightRead(u64 addr, void* dst, size_t n) {
+    if (addr == 0 || addr + n < addr) {
+        return false;
+    }
+#ifdef _WIN32
+    bool known = false;
+    for (const auto& r : tl_readable) {
+        if (addr >= r.lo && addr + n <= r.hi) {
+            known = true;
+            break;
+        }
+    }
+    if (!known) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) == 0 ||
+            mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
+            addr + n > reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize) {
+            return false;
+        }
+        if (tl_readable.size() >= 64) {
+            tl_readable.erase(tl_readable.begin());
+        }
+        const u64 lo = reinterpret_cast<u64>(mbi.BaseAddress);
+        tl_readable.push_back({lo, lo + mbi.RegionSize});
+    }
+#endif
+    std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
+    return true;
+}
+
+bool FightModuleBase(const std::string& mod, u64& base) {
+    return ModuleBase(mod, &base);
+}
+
+bool ItemAddress(const Net::SyncItem& it, u64* a) {
+    Net::GuestAccess g;
+    g.module_base = &FightModuleBase;
+    g.read = &FightRead;
+    Net::Chain c;
+    return Net::ParseChain(it.chain, c) && Net::ResolveChain(c, g, *a);
+}
+
+} // namespace
+
+size_t FightItemCount() {
+    return FightItems().size();
+}
+
+void BeginReads() {
+    tl_readable.clear();
+}
+
+std::vector<u64> FightHashes() {
+    BeginReads();
+    std::vector<u64> out;
+    std::vector<u8> bytes;
+    for (const auto& it : FightItems()) {
+        u64 a = 0;
+        bytes.resize(it.size);
+        if (!ItemAddress(it, &a) || !FightRead(a, bytes.data(), bytes.size())) {
+            out.push_back(0);
+            continue;
+        }
+        out.push_back(Snapshot::Hash64(bytes.data(), bytes.size(), 0x5eed) | 1);
+    }
+    return out;
+}
+
+std::string FightDiff(const std::vector<u64>& a, const std::vector<u64>& b) {
+    std::string out;
+    const auto& items = FightItems();
+    for (size_t i = 0; i < items.size() && i < a.size() && i < b.size(); ++i) {
+        if (a[i] != b[i]) {
+            out += (out.empty() ? "" : ", ") + items[i].name;
+        }
+    }
+    return out;
+}
+
+bool FighterXZ(int i, float* x, float* z) {
+    const std::string name = "tf" + std::to_string(i);
+    for (const auto& it : FightItems()) {
+        if (it.name != name) {
+            continue;
+        }
+        u64 a = 0;
+        // Item tf<i> starts at transform component +0x58; x at +0x90, z at +0x98.
+        return ItemAddress(it, &a) && FightRead(a + 0x38, x, 4) && FightRead(a + 0x40, z, 4);
+    }
+    return false;
+}
+
+} // namespace JStars::Resim::Rewind

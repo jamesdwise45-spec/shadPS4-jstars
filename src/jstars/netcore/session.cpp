@@ -48,6 +48,7 @@ Session::Session(const SessionConfig& cfg, Transport& transport, DelayPolicy* po
     cfg_.checksum_interval = std::clamp(cfg_.checksum_interval, 1, 1024);
     cfg_.delay_eval_frames = std::max(1, cfg_.delay_eval_frames);
     cfg_.sparse_max_gap = std::max(1, cfg_.sparse_max_gap);
+    limit_ = cfg_.max_prediction;
     cfg_.checkpoint_stride = std::clamp(cfg_.checkpoint_stride, 1, kHistRing / 4);
     if (!policy)
         own_policy_ = std::make_unique<DefaultDelayPolicy>();
@@ -139,7 +140,7 @@ Session::Status Session::AdvanceFrame(int64_t now_us, std::vector<Request>& out)
     if (state_ != State::Running)
         return Status::Ended;
     const Frame rc = RemoteConfirmed();
-    if (rc != kFrameMax && cur_ - rc > cfg_.max_prediction) {
+    if (rc != kFrameMax && cur_ - rc > limit_) {
         ++stats_.wait_calls;
         return Status::Waiting;
     }
@@ -197,6 +198,10 @@ void Session::SynchronizeState(std::vector<Request>& out) {
     cur_ = best;
     while (cur_ < end)
         EmitFrame(out, true);
+}
+
+void Session::SetPredictionLimit(int frames) {
+    limit_ = std::clamp(frames, 0, cfg_.max_prediction);
 }
 
 void Session::SetChecksum(Frame frame, uint64_t value, std::span<const uint64_t> regions) {
@@ -554,8 +559,11 @@ void Session::DesyncStep() {
                 if (c.frame == kNoFrame || c.frame <= r.agreed || c.frame >= first_bad || c.frame > last_check_)
                     continue;
                 const HistEntry* h = Hist(c.frame);
-                if (h && h->chain == c.chain)
+                if (h && h->chain == c.chain && c.frame > r.agreed) {
                     r.agreed = c.frame;
+                    ++stats_.checkpoints_agreed;
+                    stats_.agreed_frame = std::max(stats_.agreed_frame, c.frame);
+                }
             }
             if (first_bad != kFrameMax) {
                 r.desync = true;

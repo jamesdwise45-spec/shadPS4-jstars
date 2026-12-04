@@ -87,14 +87,6 @@ uint64_t FrameTimeUs();
 bool ProcessTimeUs(uint64_t real_us, uint64_t& out);
 bool Tsc(uint64_t initial_tsc, uint64_t tsc_freq, uint64_t& out);
 uint64_t DeterministicReads(); // reads answered from the frame clock (all kinds)
-// Resim (synctest dettime=1): the main thread's clock at a boundary, and putting it back at a rewind to that
-// boundary (also sets the current frame). Main thread only.
-struct MainState {
-    Clock::State clock;
-    uint64_t frame;
-};
-MainState SaveMain();
-void RestoreMain(const MainState& st);
 uint32_t BaseMoves();
 
 // ---- wall clock (date and time of day) under netplay ----
@@ -118,6 +110,19 @@ public:
     uint64_t Early();
     uint64_t Other(uint64_t real_uptime_us) const { return epoch_ + real_uptime_us; }
     uint64_t Epoch() const { return epoch_; }
+    // Resim: the clock's state at a boundary (put back at a rewind so re-run frames read the same dates).
+    struct State {
+        uint64_t frame, calls, early, last;
+        bool any;
+    };
+    State Save() const { return {frame_, calls_, early_, last_, any_}; }
+    void Restore(const State& st) {
+        frame_ = st.frame;
+        calls_ = st.calls;
+        early_ = st.early;
+        last_ = st.last;
+        any_ = st.any;
+    }
 
 private:
     uint64_t Bump(uint64_t t);
@@ -129,6 +134,17 @@ private:
     uint64_t last_ = 0;
     bool any_ = false;
 };
+
+// Resim (synctest dettime=1): the main thread's clock at a boundary, and putting it back at a rewind to that
+// boundary (also sets the current frame). Main thread only. Includes the wall clock's main-thread state.
+struct MainState {
+    Clock::State clock;
+    uint64_t frame;
+    bool has_wall = false; // the netplay wall clock (main-thread reads), when on
+    WallClock::State wall{};
+};
+MainState SaveMain();
+void RestoreMain(const MainState& st);
 
 struct WallOptions {
     bool on = false;

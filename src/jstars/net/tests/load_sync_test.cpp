@@ -676,7 +676,7 @@ int main(int argc, char** argv) {
                   c.barrier.max_wait_us == 500'000 && c.workers == kDefaultWorkers,
               "default on under netplay");
         env["JSTARS_NETPLAY_WINDOW"] = "8";
-        CHECK(ConfigFromEnv(get).mode == 0, "off in resim mode");
+        CHECK(ConfigFromEnv(get).mode == 1, "on in resim mode too (lockstep phase)");
         env["JSTARS_NETPLAY_WINDOW"] = "0";
         env["JSTARS_NETPLAY_LOAD_SYNC"] = "0";
         CHECK(ConfigFromEnv(get).mode == 0, "JSTARS_NETPLAY_LOAD_SYNC=0");

@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <string>
@@ -44,6 +45,9 @@ namespace JStars::Resim {
 /// True while the guest runs a re-simulated frame (video-out flips, GPU submits and sound starts must be skipped).
 /// Any thread may read it.
 bool InResim();
+/// Whether re-run frames take the present gate (InResim() reports them; default true). False: re-run frames submit
+/// GPU work and flips like first runs (a diagnostic switch, JSTARS_NETPLAY_RESIM_GATE=0).
+void SetPresentGateEnabled(bool on);
 
 /// Where the requests come from (the netplay session). Called on the boundary thread only.
 class RequestSource {
@@ -111,6 +115,11 @@ public:
     /// return value). Wait / Handshaking: hold the guest and call again with the same frame. Ended: EndText() says why.
     Result Boundary(Snapshot::BoundaryFrame* frame, const Netcore::Input8& local);
 
+    /// Optional cross-PC checksum: when set, a Checksum request hashes what this returns (one value per item,
+    /// e.g. the fight-state items) instead of saving and hashing every region; no snapshot is taken for it.
+    /// Return false when the state cannot be hashed (the value is then 0).
+    void SetStateHash(std::function<bool(std::vector<uint64_t>&)> fn) { state_hash_ = std::move(fn); }
+
     /// Ends the match from outside (e.g. the hook found the FP control word changed). Idempotent.
     void Fail(const std::string& reason);
 
@@ -153,6 +162,8 @@ private:
     std::deque<std::pair<Netcore::Frame, uint64_t>> saved_rsp_;              // boundary rsp of every saved frame
     uint32_t region_count_ = 0;
     DriverStats stats_;
+    std::function<bool(std::vector<uint64_t>&)> state_hash_;
+    std::vector<uint64_t> hash_scratch_;
 };
 
 } // namespace JStars::Resim

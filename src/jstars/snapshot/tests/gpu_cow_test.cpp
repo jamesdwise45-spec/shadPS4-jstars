@@ -241,6 +241,82 @@ void JournalOnMemory(bool include_gpu) {
     arb.SetAllowed(ProtectionArbiter::Gpu, g_lo, size, kAccessReadWrite);
     VirtualFree(mem, 0, MEM_RELEASE);
 }
+
+// Per-frame epochs: snapshots of the memory at every "saved frame", random writes in between,
+// rewinds to random earlier frames must give that frame's bytes back exactly; discards and
+// compaction keep working. A tiny store also proves the overflow refusal.
+void EpochsOnMemory() {
+    constexpr size_t P = 4096;
+    const size_t size = 8 << 20;
+    u8* mem = static_cast<u8*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    GuestArbiter arb(&RealOs, 48);
+    g_arb = &arb;
+    g_lo = reinterpret_cast<uintptr_t>(mem);
+    g_hi = g_lo + size;
+    for (size_t p = 0; p < size / P; p += 5) {
+        arb.SetAllowed(ProtectionArbiter::Gpu, g_lo + p * P, P, kAccessRead);
+    }
+    CowJournal journal(arb, 4 << 20); // 1024 pages: forces compaction
+    void* veh = AddVectoredExceptionHandler(1, Veh);
+    g_journal = &journal;
+    Rng rng(99);
+    std::vector<std::pair<u64, std::vector<u8>>> saved; // (frame, bytes)
+    u64 frame = 100;
+    journal.ArmEpochs({{g_lo, g_hi}}, frame);
+    saved.emplace_back(frame, std::vector<u8>(mem, mem + size));
+    u64 rewinds = 0, bad = 0;
+    for (int step = 0; step < 400; ++step) {
+        // run a frame: write ~60 random pages
+        for (int w = 0; w < 60; ++w) {
+            const size_t off = rng.Below(size - 8) & ~size_t{7};
+            const u64 v = rng.Next();
+            std::memcpy(mem + off, &v, 8);
+        }
+        ++frame;
+        if (step % 9 == 8 && saved.size() > 2) {
+            // rewind to a random kept frame
+            const size_t k = rng.Below(saved.size());
+            CowJournal::RestoreResult rr;
+            CHECK(journal.RestoreToEpoch(saved[k].first, true, &rr));
+            if (std::memcmp(mem, saved[k].second.data(), size) != 0) {
+                ++bad;
+            }
+            frame = saved[k].first;
+            saved.resize(k + 1);
+            ++rewinds;
+            continue;
+        }
+        journal.NewEpoch(frame);
+        saved.emplace_back(frame, std::vector<u8>(mem, mem + size));
+        while (saved.size() > 10) {
+            saved.erase(saved.begin());
+        }
+        journal.DiscardEpochsBefore(saved.front().first);
+    }
+    CHECK(bad == 0);
+    CHECK(rewinds > 20);
+    CHECK(!journal.Overflow());
+    std::printf("  epochs: %llu rewinds, %zu epochs kept, %llu bad rewinds\n", (unsigned long long)rewinds,
+                journal.EpochCount(), (unsigned long long)bad);
+    journal.Disarm();
+    // Overflow refusal
+    {
+        CowJournal small(arb, 16 << 10);
+        g_journal = &small;
+        small.ArmEpochs({{g_lo, g_lo + (1 << 20)}}, 1);
+        for (size_t p = 0; p < 8; ++p) {
+            mem[p * P + 3] ^= 1;
+        }
+        small.NewEpoch(2);
+        CHECK(!small.RestoreToEpoch(1, true, nullptr));
+        small.Disarm();
+    }
+    g_journal = nullptr;
+    RemoveVectoredExceptionHandler(veh);
+    arb.SetAllowed(ProtectionArbiter::Gpu, g_lo, size, kAccessReadWrite);
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
 #endif
 
 } // namespace
@@ -250,6 +326,7 @@ int main() {
 #ifdef _WIN32
     JournalOnMemory(false);
     JournalOnMemory(true);
+    EpochsOnMemory();
 #endif
     return JStars::Snapshot::Test::Finish("gpu_cow_test");
 }

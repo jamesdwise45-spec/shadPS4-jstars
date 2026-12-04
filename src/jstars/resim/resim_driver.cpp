@@ -18,11 +18,16 @@ using Snapshot::Status;
 
 namespace {
 std::atomic<bool> g_in_resim{false};
+std::atomic<bool> g_gate_on{true};
 
 void SetInResim(bool on) {
-    g_in_resim.store(on, std::memory_order_release);
+    g_in_resim.store(on && g_gate_on.load(std::memory_order_relaxed), std::memory_order_release);
 }
 } // namespace
+
+void SetPresentGateEnabled(bool on) {
+    g_gate_on.store(on, std::memory_order_relaxed);
+}
 
 bool InResim() {
     return g_in_resim.load(std::memory_order_acquire);
@@ -245,7 +250,13 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
         uint64_t value = 0;
         std::array<uint64_t, Netcore::kMaxRegions> regions{};
         int nreg = 0;
-        if (!DoSave(f, guest_, &value, &regions, &nreg)) {
+        if (state_hash_) {
+            hash_scratch_.clear();
+            if (state_hash_(hash_scratch_) && !hash_scratch_.empty()) {
+                value = Netcore::HashBytes(hash_scratch_.data(), hash_scratch_.size() * sizeof(uint64_t));
+                nreg = FoldRegions(hash_scratch_.data(), uint32_t(hash_scratch_.size()), regions);
+            }
+        } else if (!DoSave(f, guest_, &value, &regions, &nreg)) {
             return false;
         }
         ++stats_.checksums;
