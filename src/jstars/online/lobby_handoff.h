@@ -213,6 +213,20 @@ inline bool req_bye(const Handoff& link, Request* out, const std::string& reason
     return true;
 }
 
+// The words a lobby player sees after a linked match ended or failed (UX review B2, B8): no join-code, port-forwarding,
+// input-delay or relay advice (none of it is a lobby player's to act on, and this build has no relay); anything else as is.
+inline std::string lobby_words(const std::string& why)
+{
+    const auto has = [&why](const char* w) { return why.find(w) != std::string::npos; };
+    if (has("join code") || has("newest code") || has("forward") || has("UDP port") || has("shadps4.exe") || has("relay") ||
+        has("Could not reach the other player"))
+        return "Could not reach the other player. Check that both PCs allowed J-Stars through Windows Firewall, then start "
+               "again from the lobby.";
+    if (has("nput delay"))
+        return "The two games use different settings. Both players need the same release.";
+    return why;
+}
+
 // Back to the in-game lobby instead of a linked session (the launcher's own decision, e.g. the firewall dialog's Back):
 // the same as a "return" hand-off from the linked game, with the reason shown once in the lobby. No rematch: the other
 // player was told this side left.

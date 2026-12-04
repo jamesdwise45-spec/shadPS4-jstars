@@ -14,8 +14,8 @@
 
 #include "common/logging/log.h"
 #include "common/path_util.h"
-#include "common/scm_rev.h"
 #include "jstars/launcher/firewall.h"
+#include "jstars/net/glue/match_glue.h"
 #include "jstars/overlay/hub_controller.h"
 #include "jstars/overlay/lobby_controller.h"
 #include "jstars/profile/profile_store.h"
@@ -275,7 +275,7 @@ void Init() {
     c.profiles = ProfileList(*s.store);
     c.bindings = s.store->Bindings();
     c.pads_connected = 1;
-    c.build = std::string(Common::g_scm_branch) + " " + Common::g_scm_desc;
+    c.build = JStars::Net::Glue::BuildLabel(); // the launcher's build id (BUILD.json, tb1-xxxxxxx)
     c.hooks.check_name = [](const std::string& name) {
         return ToNameCheck(Get().store->CheckName(name));
     };

@@ -361,7 +361,7 @@ int main()
         Client r(rc);
         r.flow.open(Entry::Recent);
         pump(r);
-        CHECK(r.flow.screen() == Screen::Recent && r.flow.view().body.find("off") != std::string::npos);
+        CHECK(r.flow.screen() == Screen::Recent && r.flow.view().body.find("not kept in this build") != std::string::npos && r.flow.view().body.find("Settings") == std::string::npos);
         rc.recent_on = true;
         rc.recent = {RecentRow{"Zenitsu", "2 h ago", "Enhanced"}};
         Client r2(rc);

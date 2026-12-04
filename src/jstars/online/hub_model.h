@@ -75,7 +75,7 @@ namespace JStars::Online::Hub {
     X(ItemRecentPlayers, "Recent Players")                                                                                             \
     X(DescRecentPlayers, "The players you met lately.")                                                                                \
     X(DescLobbyNoLauncher, "Start the game from the launcher to play online.")                                                         \
-    X(DescLobbyNoServer, "No lobby server is set. Choose one in the launcher's Online settings.")                                      \
+    X(DescLobbyNoServer, "No lobby server is set in this build.")                                                                      \
     X(DescLobbyEnhanced, "Enhanced mode only. In Base mode, play with Create Room and Join by Code.")                                  \
     X(ValEnhancedOnly, "Enhanced only")                                                                                                \
     X(ItemPlayerCard, "Player Card")                                                                                                   \

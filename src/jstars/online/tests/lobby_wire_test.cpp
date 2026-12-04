@@ -113,6 +113,10 @@ int main()
         CHECK(parse(503, "Service Unavailable").err == Err::Unavailable);
         CHECK(parse(400, "nope").err == Err::BadAnswer);
         CHECK(reply_text(parse(429, "x")).find("closed for today") != std::string::npos);
+        // A3: no dead end: when it opens again, and nothing about the launcher or join codes
+        CHECK(std::string(err_text(Err::Unavailable)).find("00:00 UTC") != std::string::npos &&
+              std::string(err_text(Err::Unavailable)).find("launcher") == std::string::npos &&
+              std::string(err_text(Err::Unavailable)).find("code") == std::string::npos);
         // F7: our own 429 keeps its wait.
         const Reply busy = parse(429, R"({"error":"busy","message":"x","retry_after_s":150})");
         CHECK(busy.err == Err::Busy && busy.retry_after_s == 150 && reply_text(busy).find("3 minutes") != std::string::npos);

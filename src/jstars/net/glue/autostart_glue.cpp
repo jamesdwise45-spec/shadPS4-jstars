@@ -470,7 +470,7 @@ void OnLinkEnded(int end_kind, bool by_local_leave, const std::string& end_line,
     } else if (kind == EndKind::PeerLeft) {
         reason = "The other player left the match.";
     } else {
-        reason = end_line;
+        reason = JStars::Online::Lobby::lobby_words(end_line);
     }
     ReturnToLobby(reason, end_exit_s > 0 ? std::min(end_exit_s, 5) : 4, normal_end);
 }
@@ -479,7 +479,7 @@ void OnLinkFailed(const std::string& why, int end_exit_s) {
     (void)Enabled();
     StopRoute("link failed");
     if (Get().lobby) {
-        ReturnToLobby(why.empty() ? std::string("The online match could not start.") : why,
+        ReturnToLobby(why.empty() ? std::string("The online match could not start.") : JStars::Online::Lobby::lobby_words(why),
                       end_exit_s > 0 ? std::min(end_exit_s, 6) : 5);
     }
 }

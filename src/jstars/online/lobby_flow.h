@@ -64,7 +64,7 @@ inline Availability available(Entry e, Mode m, bool server_set, bool quick_in_ba
 {
     if (e == Entry::Recent) return {};
     if (!launcher) return {false, "Start the game from the launcher to play online."};
-    if (!server_set) return {false, "No lobby server is set. Choose one in the launcher's Online settings."};
+    if (!server_set) return {false, "No lobby server is set in this build."};
     if (m == Mode::Base && (e == Entry::RoomList || (e == Entry::QuickMatch && !quick_in_base)))
         return {false, "Enhanced mode only. In Base mode, play with Create Room and Join by Code."};
     return {};
@@ -1024,7 +1024,7 @@ inline FlowView Flow::view() const
     case Screen::Recent:
         v.key = "lobby_recent";
         v.title = "Recent Players";
-        if (!cfg_.recent_on) v.body = "Recent Players is off. Turn it on in Online Settings to keep the names of players you meet.";
+        if (!cfg_.recent_on) v.body = "Recent Players is not kept in this build yet.";
         else if (cfg_.recent.empty()) v.body = "No players yet. Players you meet online show here.";
         for (const auto& r : cfg_.recent) v.rows.push_back(Row{display_name(r.name, kNameMax, "Player"), r.when + "   " + r.mode, false, false});
         v.help = "Circle: back.";
