@@ -62,6 +62,8 @@ void Gate::Reset() {
         mute_ = false;
         last_frame_ = INT64_MIN;
         last_raise_us_ = 0;
+        free_start_us_ = 0;
+        valve_open_ = false;
         in_boundary_ = 0;
         main_tid_ = {};
         for (auto& p : ports_) {
@@ -200,7 +202,17 @@ Take Gate::Acquire(int port, uint32_t buffer_frames, bool consume) {
             return Take::Closed;
         }
         const bool budget = p.done < AllowedLocked(port);
-        const bool free_run = !budget && FreeRunLocked(now);
+        bool free_run = false;
+        if (!budget && FreeRunLocked(now)) {
+            // Paced at real time: one buffer per buffer period since the episode began.
+            if (free_start_us_ == 0) {
+                free_start_us_ = now;
+                ++st_.free_episodes;
+            }
+            const uint64_t credit =
+                uint64_t(now - free_start_us_) * cfg_.sample_rate / (1'000'000ull * buffer_frames) + 1;
+            free_run = p.free_granted < credit;
+        }
         if (budget || free_run) {
             if (w != nullptr) {
                 w->waiting = false;
@@ -211,6 +223,7 @@ Take Gate::Acquire(int port, uint32_t buffer_frames, bool consume) {
             }
             ++p.done;
             if (free_run) {
+                ++p.free_granted;
                 ++st_.free_run;
                 ++st_.played;
                 return Take::Play;
@@ -254,6 +267,28 @@ void Gate::ClosePort(int port) {
     main_cv_.notify_all();
 }
 
+bool Gate::HoldTicker(bool extended_before) {
+    if (!engaged_.load(std::memory_order_acquire) || cfg_.ticker_hold_us <= 0) {
+        return false;
+    }
+    std::lock_guard lk(m_);
+    if (!engaged_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const int64_t now = Now();
+    if (in_boundary_ == 0 && last_raise_us_ != 0 && now - last_raise_us_ >= cfg_.ticker_hold_us) {
+        if (!valve_open_) {
+            valve_open_ = true;
+            ++st_.ticker_valve;
+        }
+        return false;
+    }
+    if (!extended_before) {
+        ++st_.ticker_held;
+    }
+    return true;
+}
+
 void Gate::EnterBoundary() {
     std::lock_guard lk(m_);
     ++in_boundary_;
@@ -264,8 +299,13 @@ void Gate::LeaveBoundary() {
     if (in_boundary_ > 0) {
         --in_boundary_;
     }
-    // The frame starts now: the free-run clock counts from here.
+    // The frame starts now: the free-run and ticker-valve clocks count from here.
     last_raise_us_ = std::max(last_raise_us_, Now());
+    free_start_us_ = 0;
+    valve_open_ = false;
+    for (auto& p : ports_) {
+        p.free_granted = 0;
+    }
 }
 
 StepResult Gate::Step(int64_t frame, bool rerun, uint32_t units) {
@@ -302,6 +342,11 @@ StepResult Gate::Step(int64_t frame, bool rerun, uint32_t units) {
         }
     }
     last_frame_ = frame;
+    free_start_us_ = 0; // a boundary ends any free-run episode
+    valve_open_ = false;
+    for (auto& p : ports_) {
+        p.free_granted = 0;
+    }
     units_ += units;
     st_.units += units;
     mute_ = rerun;

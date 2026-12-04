@@ -28,6 +28,7 @@
 #include <unistd.h>
 #endif
 #include "jstars/m0/m0.h"
+#include "jstars/net/audio_gate.h"
 #include "jstars/net/det_time.h"
 #include "jstars/net/load_hooks.h"
 
@@ -108,11 +109,22 @@ static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTime
         token != 0) {
         // Netplay load sync: a ticker thread (CRI Server Manager) sleeps in 500 us slices so the frame barrier can
         // wake it for one pass (it paces itself with the TSC, so an early pass only shortens one sleep).
+        // Frame-paced audio (audio_gate.h): while the gate holds it, the sleep also outlasts its timer until the
+        // boundary kicks it, so the CRI server publishes player status only at frame boundaries.
         const auto start = std::chrono::steady_clock::now();
         remain = duration;
-        while (remain.count() > 0 && !JStars::Net::LoadSync::HookTickerKicked(token)) {
+        bool held = false;
+        while (!JStars::Net::LoadSync::HookTickerKicked(token)) {
+            if (remain.count() <= 0) {
+                if (!JStars::Net::AudioGate::On() || !JStars::Net::AudioGate::Global().HoldTicker(held)) {
+                    break;
+                }
+                held = true;
+            }
             std::chrono::nanoseconds slice_left;
-            const auto slice = std::min<std::chrono::nanoseconds>(remain, std::chrono::microseconds(500));
+            const auto slice = remain.count() > 0
+                                   ? std::min<std::chrono::nanoseconds>(remain, std::chrono::microseconds(500))
+                                   : std::chrono::nanoseconds(std::chrono::microseconds(500)); // held
             if (!Common::AccurateSleep(slice, &slice_left, interruptible)) {
                 uninterrupted = false;
                 break;

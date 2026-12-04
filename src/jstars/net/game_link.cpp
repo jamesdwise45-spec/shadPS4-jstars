@@ -233,6 +233,9 @@ Options ParseOptions() {
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_AUDIO_FREE_MS"); v2 != nullptr && *v2 != '\0') {
         o.audio.free_run_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 0, 60000) * 1000;
     }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_AUDIO_HOLD_MS"); v2 != nullptr && *v2 != '\0') {
+        o.audio.ticker_hold_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 0, 10000) * 1000;
+    }
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_AUDIO_PASS"); v2 != nullptr && *v2 != '\0') {
         o.audio_pass = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 0, 2);
     }
@@ -246,9 +249,10 @@ Options ParseOptions() {
     AudioGate::Configure(o.det_audio, o.audio);
     LOG_INFO(Lib_Pad,
              "jstars netplay: frame-paced audio {} (JSTARS_NETPLAY_DET_AUDIO): {} samples per game frame per port, "
-             "wait cap {} ms, free run after {} ms, {} CRI server passes, advance on {}, host ring {} ms",
+             "wait cap {} ms, paced free run after {} ms, CRI server held between boundaries (valve {} ms), {} CRI server "
+             "passes, advance on {}, host ring {} ms",
              o.det_audio ? "on" : "OFF", 48000 * o.audio.period_us / 1'000'000, o.audio.max_wait_us / 1000,
-             o.audio.free_run_us / 1000, o.audio_pass, o.audio_all ? "every boundary" : "player 1's reads",
+             o.audio.free_run_us / 1000, o.audio.ticker_hold_us / 1000, o.audio_pass, o.audio_all ? "every boundary" : "player 1's reads",
              o.audio_latency / 48);
     // Movie clock (media_gate.h): resim mode opens the movie window on first runs only (never on a re-run frame).
     MediaGate::SetFrame(JStars::FrameClock::Frame(), u64(o.det_period_us));
@@ -708,10 +712,12 @@ void Finish(State& s) {
         LOG_INFO(Lib_Pad,
                  "jstars netplay: frame-paced audio: {} boundaries, {} game frames of budget, {} waits ({} ms, max {} "
                  "ms), {} timeouts, {} idle writers, {} writers; rewinds {} ({} past the history); buffers played {} "
-                 "muted {} free-run {} bypassed {}; CRI server passes {} ({} blocked, {} timeouts, {} ms); host rings: "
+                 "muted {} free-run {} in {} stalls, bypassed {}; CRI server sleeps held to a boundary {}, released "
+                 "by the valve {}; CRI server passes {} ({} blocked, {} timeouts, {} ms); host rings: "
                  "{} underruns ({} silent frames), {} overflows ({} frames dropped), {} joins",
                  a.steps, a.units, a.waits, a.wait_us / 1000, a.max_wait_us / 1000, a.timeouts, a.idle_marks,
-                 a.writers, a.rewinds, a.rewind_misses, a.played, a.muted, a.free_run, a.bypassed, t.passes.load(),
+                 a.writers, a.rewinds, a.rewind_misses, a.played, a.muted, a.free_run, a.free_episodes, a.bypassed,
+                 a.ticker_held, a.ticker_valve, t.passes.load(),
                  t.blocked.load(), t.timeouts.load(), t.wait_us.load() / 1000, r.underruns.load(),
                  r.silent_frames.load(), r.overflows.load(), r.dropped_frames.load(), r.joins.load());
     }

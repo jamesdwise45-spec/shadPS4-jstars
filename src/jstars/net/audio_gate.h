@@ -20,9 +20,19 @@
 //     ring); a rewind puts the budget and every port's count back to what they were at that frame's boundary.
 //   * The host plays from an elastic ring per port (audio_ring.h); its rate can follow the netplay rate factor
 //     (SetPlaybackRate).
+//   * CRI server hold (HoldTicker): the CRI Server Manager publishes player status changes (a Stop becoming STOP, a
+//     Play becoming PLAYING, an end becoming PLAYEND) on its own real-time timer. Pair 094318/094325 showed a STOP
+//     landing on frame 11312 on one PC and 11313 on the other with the audio threads parked: a timer pass mid-frame
+//     on one PC, the next boundary pass on the other. While the gate is engaged its timed sleeps do not end on their
+//     own: it runs only when the boundary kicks it (TickerPass, the load gate), so every status change becomes
+//     visible at a boundary. Valve: once the main thread has been outside a boundary for ticker_hold_us (a hitch, or
+//     a frame waiting for the server) the timer runs as before (counted).
 //   * Safety valves: a writer that stops calling for idle_us during a wait is skipped (idle); with no boundary for
-//     free_run_us while the main thread is not inside a boundary (BoundaryScope), writers run free (counted) so a
-//     main thread that waits for the audio thread cannot deadlock; the boundary thread itself is never gated.
+//     free_run_us while the main thread is not inside a boundary (BoundaryScope), writers run free so a main thread
+//     that waits for the audio thread cannot deadlock. Free run is paced at real time (one buffer per buffer period
+//     since the episode began, never a burst: pair 094318/094325 granted 363k buffers in 440 ms of a GPU stall), and
+//     the counts converge again once the budget passes them (a free-run writer is ahead and waits). The boundary
+//     thread itself is never gated.
 // Netplay only: on when JSTARS_NETPLAY is set unless JSTARS_NETPLAY_DET_AUDIO=0; game_link Configures and the first
 // Step engages it. Not engaged, Acquire answers Off at once and the stock path runs unchanged.
 #pragma once
@@ -48,7 +58,8 @@ struct Config {
     uint64_t period_us = 33333;     // one game frame (30 Hz)
     int64_t max_wait_us = 50000;    // boundary wait cap
     int64_t idle_us = 20000;        // a writer silent this long during a wait is idle (skipped)
-    int64_t free_run_us = 250000;   // no boundary this long (main thread outside a boundary): writers run free; 0 never
+    int64_t free_run_us = 2000000;  // no boundary this long (main thread outside a boundary): paced free run; 0 never
+    int64_t ticker_hold_us = 100000; // CRI server held between boundaries unless the main thread is out this long; 0 off
     int64_t slice_us = 5000;        // writer wait slice (re-checks the switch and the free-run clock)
 };
 
@@ -74,6 +85,9 @@ struct Stats {
     uint64_t played = 0;        // buffers granted Play / PlayJoin
     uint64_t muted = 0;         // buffers granted Mute
     uint64_t free_run = 0;      // buffers granted by the free-run valve
+    uint64_t free_episodes = 0; // free-run episodes (stalls longer than free_run_us)
+    uint64_t ticker_held = 0;   // CRI server sleeps held past their timer until a boundary kick
+    uint64_t ticker_valve = 0;  // ... released by the valve instead (main thread out for ticker_hold_us)
     uint64_t bypassed = 0;      // calls from the boundary thread (never gated)
     uint64_t writers = 0;       // writer threads seen
 };
@@ -115,6 +129,9 @@ public:
     // game frames of budget (Mute budget if `rerun`), then waits up to max_wait_us until every live writer is blocked
     // at the new budget. Engages the gate on first use.
     StepResult Step(int64_t frame, bool rerun, uint32_t units);
+    // CRI server thread, at the end of a timed sleep: true = keep sleeping until a boundary kick (see the top).
+    // `extended_before`: this sleep was already held (counts each held sleep once).
+    bool HoldTicker(bool extended_before);
     // While a scope is open the main thread waits inside the boundary (network, load gate): no free run.
     void EnterBoundary();
     void LeaveBoundary();
@@ -141,6 +158,7 @@ private:
         uint64_t done = 0;
         bool after_mute = false;
         uint64_t closed_gen = 0;
+        uint64_t free_granted = 0; // buffers granted in the current free-run episode
     };
     struct Entry {
         int64_t frame = INT64_MIN;
@@ -165,6 +183,8 @@ private:
     bool mute_ = false;
     int64_t last_frame_ = INT64_MIN;
     int64_t last_raise_us_ = 0;
+    int64_t free_start_us_ = 0;  // current free-run episode began (0 = none)
+    bool valve_open_ = false;    // ticker valve open in the current stall (counted once)
     int in_boundary_ = 0;
     std::thread::id main_tid_{};
     Port ports_[kPorts];
