@@ -796,6 +796,21 @@ void App::LoadState(const char* argv0) {
     }
     model_ = std::make_unique<Model>(s, c);
     online_available_ = c.online_available;
+    // test only (screenshots of each main-page state): JSTARS_TEST_LAUNCHER_FOCUS = a row's index
+    // (0-5) or art key (play, mode, folder, settings, bundle, quit) focuses that row at start
+    if (const char* f = std::getenv("JSTARS_TEST_LAUNCHER_FOCUS"); f != nullptr && *f != '\0') {
+        const View v = model_->BuildView();
+        int row = -1;
+        for (size_t i = 0; i < v.rows.size(); ++i) {
+            if (std::string_view(f) == RowArtKey(v.rows[i].id) || std::string_view(f) == std::to_string(i)) {
+                row = static_cast<int>(i);
+            }
+        }
+        if (v.page == Page::Main && row >= 0) {
+            model_->Point(row);
+        }
+        LOG_INFO(Frontend, "jstars launcher: test focus '{}' -> row {}", f, row);
+    }
     if (c.online_available && c.ladder) {
         firewall_check_ = std::async(std::launch::async, [] { return !Firewall::RuleExists(); });
     }
