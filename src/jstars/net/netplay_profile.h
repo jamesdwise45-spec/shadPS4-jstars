@@ -46,6 +46,7 @@ struct Settings {
     int desync_items = 180;                // JSTARS_NETPLAY_DESYNC_ITEMS: per-item fight-state hashes of the newest N
                                            // run frames kept in memory, written (fight_items.csv) on a desync only;
                                            // 0 = off. Not a simulation setting (not in ConfigText).
+    bool record_replay = true;             // JSTARS_REPLAY_RECORD: session replay + event log (game_link.h)
 };
 Settings Tester();
 

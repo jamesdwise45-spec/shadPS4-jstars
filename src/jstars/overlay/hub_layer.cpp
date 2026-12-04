@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <deque>
 #include <string>
+#include <string_view>
 
 #include <imgui.h>
 
@@ -179,7 +180,8 @@ void HubLayer::Draw() {
 void Register() {
     // Netplay also needs the layer (status and end line), with or without the hub.
     // (The variable only: GameLink::Enabled() would parse the netplay options here, on the render thread.)
-    if (Bridge::Enabled() || Net::Profile::NetplayRole(std::getenv("JSTARS_NETPLAY"))) {
+    const char* np = std::getenv("JSTARS_NETPLAY");
+    if (Bridge::Enabled() || Net::Profile::NetplayRole(np) || (np != nullptr && std::string_view(np) == "replay")) {
         ImGui::Layer::AddLayer(&g_layer);
     }
 }

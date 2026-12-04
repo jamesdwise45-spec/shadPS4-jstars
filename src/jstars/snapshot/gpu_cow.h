@@ -189,7 +189,7 @@ private:
 /// JSTARS_NETPLAY_WINDOW > 0, unless JSTARS_NETPLAY_RESIM_GPU=0). Read once.
 bool GuestArbiterRequested();
 /// The resim-netplay half of GuestArbiterRequested() from the variables' values: JSTARS_NETPLAY
-/// as GameLink accepts it (host, host:<port>, join:<code>), WINDOW > 0, RESIM_GPU not "0", a
+/// as GameLink accepts it (host, host:<port>, join:<code>, replay), WINDOW > 0, RESIM_GPU not "0", a
 /// fight-state list (JSTARS_FIGHTSTATE; without it the link never leaves lockstep).
 bool ResimArbiterWanted(const char* netplay, const char* window, const char* resim_gpu, const char* fightstate);
 /// Creates the process-wide arbiter (page manager, before any protection call). Idempotent.

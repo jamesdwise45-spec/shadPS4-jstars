@@ -525,6 +525,17 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
                 last_after = after;
             }
         }
+    } else if (JStars::Net::GameLink::OfflineRecordOn()) {
+        // Session replay of offline play (JSTARS_REPLAY_RECORD=1 without netplay): what the game got, per boundary.
+        auto& all = *Common::Singleton<GameControllers>::Instance();
+        int player = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (all[i] == &controller) {
+                player = i;
+                break;
+            }
+        }
+        JStars::Net::GameLink::OnOfflinePadRead(player, boundary, pData, result);
     }
     if (result > 0 && JStars::LatencyProbe::Enabled()) {
         // What the game got from this read (after the pad script and netplay), per controller index.
