@@ -19,6 +19,13 @@
 //   The order is fixed and every read is a guest read, so both netplay copies pick the same T for the same guest
 //   bytes. A stale path whose freed objects no longer carry the two vtables is never used.
 //
+// Run 20261204-1816 (fight 2 by Pause -> Re-select): no candidate validated in fight 2 on either PC (owner "not
+// found (none)" from the end of fight 1 on; fight 1 itself was found through the path, never the scene object).
+// When nothing validates, resim stays in lockstep for that fight on both PCs (rewind_common.cpp, resim_link.cpp).
+// Explore() is a one-time diagnostic for that case: it searches the scene object, the battle object and the path's
+// nodes two pointer levels deep for any object that validates and reports where it hangs, so a later run shows
+// the place to add as a candidate. It never feeds a decision.
+//
 // Pure (reads through a callback) so the resim host tests drive it with fake memory (resim/tests/fight_root_test.cpp).
 
 #include <cstddef>
@@ -41,6 +48,7 @@ constexpr uint64_t kRng = 0x28;              // T: RNG object
 constexpr uint64_t kTimerVt = 0x7b99f0;      // eboot offset of the timer object's vtable
 constexpr uint64_t kRngVt = 0x7ad480;        // eboot offset of the RNG object's vtable
 constexpr int kListSteps = 16;
+constexpr uint64_t kBattle = 0x7e5bb8;       // eboot offset of the battle object pointer (FIGHT_STATE_MAP.md)
 
 enum class Source : int { None = 0, Scene, Path, List };
 
@@ -130,6 +138,63 @@ bool Find(Read&& read, uint64_t eboot, Result* out) {
         }
     }
     return false;
+}
+
+/// Explore(): one place where a valid owner hangs: root object, then [root+off1] is T (off2 < 0) or
+/// [[root+off1]+off2] is T.
+struct Hit {
+    int root = 0; // index into RootName()
+    uint64_t base = 0;
+    uint64_t off1 = 0;
+    int64_t off2 = -1;
+    uint64_t owner = 0;
+};
+
+inline const char* RootName(int root) {
+    static const char* const names[] = {"scene object", "battle object", "path P", "path Q", "path R", "path S"};
+    return root >= 0 && root < 6 ? names[root] : "?";
+}
+
+/// Diagnostic only (log once when Find fails in a fight): every valid owner reachable from the scene object, the
+/// battle object ([eboot+0x7e5bb8]) and the documented path's nodes P, Q, R, S through one or two pointer hops of
+/// up to `span` bytes each. Returns the hits found (at most `max_hits`).
+template <class Read>
+int Explore(Read&& read, uint64_t eboot, Hit* hits, int max_hits, uint64_t span = 0x400) {
+    uint64_t roots[6] = {};
+    if (const uint64_t mgr = Ptr(read, eboot + kSceneManager); mgr != 0) {
+        roots[0] = Ptr(read, mgr + kSceneObject);
+    }
+    roots[1] = Ptr(read, eboot + kBattle);
+    roots[2] = Ptr(read, eboot + kPathBase);
+    roots[3] = roots[2] != 0 ? Ptr(read, roots[2] + 0xf0) : 0;
+    roots[4] = roots[3] != 0 ? Ptr(read, roots[3] + 0x10) : 0;
+    roots[5] = roots[4] != 0 ? Ptr(read, roots[4] + 0x10) : 0;
+    // a plausible heap pointer: 8-aligned, above 4 GiB, below 2^40 (guest space)
+    const auto plausible = [](uint64_t v) { return v != 0 && (v & 7) == 0 && v >= (1ull << 32) && v < (1ull << 40); };
+    int n = 0;
+    for (int ri = 0; ri < 6 && n < max_hits; ++ri) {
+        const uint64_t root = roots[ri];
+        if (!plausible(root)) {
+            continue;
+        }
+        for (uint64_t o1 = 0; o1 < span && n < max_hits; o1 += 8) {
+            const uint64_t v = Ptr(read, root + o1);
+            if (!plausible(v)) {
+                continue;
+            }
+            if (Valid(read, eboot, v)) {
+                hits[n++] = {ri, root, o1, -1, v};
+                continue;
+            }
+            for (uint64_t o2 = 0; o2 < span && n < max_hits; o2 += 8) {
+                const uint64_t t = Ptr(read, v + o2);
+                if (plausible(t) && Valid(read, eboot, t)) {
+                    hits[n++] = {ri, root, o1, int64_t(o2), t};
+                }
+            }
+        }
+    }
+    return n;
 }
 
 /// For a chain text starting with kPrefix: true and the rest of the text (the hops after ->0x188, e.g.

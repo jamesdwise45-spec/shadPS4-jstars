@@ -326,8 +326,10 @@ bool FindFightOwner(VAddr* owner) {
     static std::atomic<u64> last_owner{~u64{0}};
     static std::atomic<int> last_source{-1};
     static std::atomic<u64> changes{0};
-    if (last_owner.exchange(r.owner, std::memory_order_relaxed) != r.owner ||
-        last_source.exchange(int(r.source), std::memory_order_relaxed) != int(r.source)) {
+    // both exchanges first (a short-circuit would skip the source update and log a spurious change next time)
+    const bool owner_changed = last_owner.exchange(r.owner, std::memory_order_relaxed) != r.owner;
+    const bool source_changed = last_source.exchange(int(r.source), std::memory_order_relaxed) != int(r.source);
+    if (owner_changed || source_changed) {
         const u64 n = changes.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 64) {
             LOG_INFO(Lib_Pad, "jstars m0: fight clock owner {} ({}{}), change {}",
@@ -541,6 +543,42 @@ void LogSummary(State* s, u64 frame) {
 
 bool FightOwner(VAddr* owner) {
     return FindFightOwner(owner);
+}
+
+void LogFightOwnerSearch(u64 boundary) {
+    VAddr eboot = 0;
+    if (!ResolveBase("eboot+0", &eboot)) {
+        return;
+    }
+    const auto read = [](u64 addr, u64* v) {
+        *v = 0;
+        ReadGuest(addr, reinterpret_cast<u8*>(v), sizeof(*v));
+        return true;
+    };
+    const auto ptr = [&](u64 a) { return FightRoot::Ptr(read, a); };
+    const u64 mgr = ptr(eboot + FightRoot::kSceneManager);
+    const u64 scene = mgr != 0 ? ptr(mgr + FightRoot::kSceneObject) : 0;
+    const u64 p = ptr(eboot + FightRoot::kPathBase);
+    const u64 q = p != 0 ? ptr(p + 0xf0) : 0;
+    const u64 r = q != 0 ? ptr(q + 0x10) : 0;
+    const u64 s = r != 0 ? ptr(r + 0x10) : 0;
+    LOG_WARNING(Lib_Pad,
+                "jstars m0: boundary {}: fight clock owner search: scene object {:#x} (+0x188 {:#x}), battle object "
+                "{:#x}, path P {:#x} Q {:#x} R {:#x} S {:#x} (S+0x188 {:#x})",
+                boundary, scene, scene != 0 ? ptr(scene + FightRoot::kOwner) : 0,
+                ptr(eboot + FightRoot::kBattle), p, q, r, s, s != 0 ? ptr(s + FightRoot::kOwner) : 0);
+    FightRoot::Hit hits[8];
+    const int n = FightRoot::Explore(read, eboot, hits, 8);
+    if (n == 0) {
+        LOG_WARNING(Lib_Pad, "jstars m0: boundary {}: no valid fight clock owner within two hops of those objects",
+                    boundary);
+    }
+    for (int i = 0; i < n; ++i) {
+        const auto& h = hits[i];
+        LOG_WARNING(Lib_Pad, "jstars m0: boundary {}: valid fight clock owner {:#x} at {} {:#x} +{:#x}{}", boundary,
+                    h.owner, FightRoot::RootName(h.root), h.base, h.off1,
+                    h.off2 < 0 ? std::string() : fmt::format(" ->+{:#x}", u64(h.off2)));
+    }
 }
 
 std::atomic<bool> g_probes_on{false};

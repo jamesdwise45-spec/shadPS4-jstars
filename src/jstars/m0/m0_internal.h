@@ -57,6 +57,9 @@ void ResetOutsideLog();
 /// current guest memory; false when no candidate carries the timer and RNG vtables (no fight).
 /// Every change is logged ("fight clock owner ...").
 bool FightOwner(VAddr* owner);
+/// Diagnostic for a fight whose owner is not found (fight_root.h Explore): logs where any valid owner hangs off the
+/// scene object, the battle object and the documented path's nodes, or that none does. Logging only.
+void LogFightOwnerSearch(u64 boundary);
 
 namespace Dump {
 

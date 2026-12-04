@@ -25,7 +25,6 @@ struct RegionLoad {
     bool stack_from_list = false;
     bool pending = false;    // a required chain did not resolve yet (the fight has not started)
     bool check_only = false; // only the require entries are evaluated (nothing is added)
-    bool clock_fallback = false; // a fight-clock require entry was met by the fighters' motion (SetFightClockHint)
     std::string note;        // why the last entry did not resolve
     const char* tag = "synctest"; // log prefix: "jstars <tag>: ..."
 };
@@ -46,11 +45,10 @@ bool Parse(RegionLoad& rl, const std::string& text, std::string* error);
 bool RequirementsMet(const std::string& text, std::string* note);
 
 /// What the fight clock (resim_link, fight_clock.h) knows, for the region list's require entries on the
-/// fight-clock chains (fight_root.h prefix): `proven` = the timer counted since the last scene change;
-/// `motion` = the fighters moved within the last few frames. An unproven timer (found through a stale
-/// path, or not found) is trusted only while the fighters move; an elapsed counter of 0 still holds
-/// the configuration back (fight intro).
-void SetFightClockHint(bool proven, bool motion);
+/// fight-clock chains (fight_root.h prefix): `proven` = the timer counted since the last scene change and
+/// owner change. An owner that is not found, or a timer that is not proven, keeps the entry unmet (the
+/// fight stays in lockstep on both PCs); an elapsed counter of 0 still holds the configuration back (fight intro).
+void SetFightClockHint(bool proven);
 
 /// GPU-mapped, CPU-writable, non-executable guest ranges (the region walk leaves them out).
 std::vector<Snapshot::CowJournal::Range> GpuRanges(u64* bytes);
