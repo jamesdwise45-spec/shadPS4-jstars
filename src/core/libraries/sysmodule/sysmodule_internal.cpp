@@ -462,6 +462,18 @@ s32 preloadModulesForLibkernel() {
             continue;
         }
 
+        // Real firmware starts libSceFios2 (3) before libc (4), relying on the system's full
+        // libSceLibcInternal. Ours lacks malloc/free/time and friends, which the linker binds to the
+        // game's libc.prx instead, so libc must already be loaded when Fios2's start code runs.
+        if (module_index == 3 && g_modules_array[4].is_loaded == 0) {
+            if (loadModuleInternal(4, 0, nullptr, nullptr) == ORBIS_OK) {
+                LOG_INFO(Lib_SysModule, "jstars: libc started before libSceFios2");
+            }
+        }
+        if (module_index == 4 && g_modules_array[4].is_loaded > 0) {
+            continue;
+        }
+
         // Load the actual module
         s32 result = loadModuleInternal(module_index, 0, nullptr, nullptr);
         if (result != ORBIS_OK) {
