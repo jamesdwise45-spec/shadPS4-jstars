@@ -103,6 +103,33 @@ void TestEventJson() {
                  "\"server\":false,\"reason\":\"Say \\\"hi\\\"\"}");
 }
 
+// The relay proxy's game side: with the game's port known, only 127.0.0.1:<that port>.
+void TestGameSide() {
+    const NetAddress game = NetAddress::Loopback4(40001);
+    NetAddress mapped; // ::ffff:127.0.0.1 (normalised to IPv4)
+    mapped.v6 = true;
+    mapped.ip[10] = 0xff;
+    mapped.ip[11] = 0xff;
+    mapped.ip[12] = 127;
+    mapped.ip[15] = 1;
+    mapped.port = 40001;
+    EXPECT(AcceptGameSide(game, 40001, false, {}));
+    EXPECT(AcceptGameSide(mapped, 40001, false, {}));
+    EXPECT(!AcceptGameSide(NetAddress::Loopback4(40002), 40001, false, {})); // another local program first
+    EXPECT(!AcceptGameSide(NetAddress::V4(127, 0, 0, 2, 40001), 40001, false, {}));
+    EXPECT(!AcceptGameSide(NetAddress::V4(192, 168, 1, 5, 40001), 40001, false, {}));
+    NetAddress v6loop;
+    v6loop.v6 = true;
+    v6loop.ip[15] = 1;
+    v6loop.port = 40001;
+    EXPECT(!AcceptGameSide(v6loop, 40001, false, {}));
+    // port not known: the first loopback sender, then only that one
+    EXPECT(AcceptGameSide(NetAddress::Loopback4(5), 0, false, {}));
+    EXPECT(AcceptGameSide(NetAddress::Loopback4(5), 0, true, NetAddress::Loopback4(5)));
+    EXPECT(!AcceptGameSide(NetAddress::Loopback4(6), 0, true, NetAddress::Loopback4(5)));
+    EXPECT(RelayEndJson(3, 7) == "{\"src\":\"net\",\"ev\":\"relay_end\",\"dropped_relay\":3,\"dropped_local\":7}");
+}
+
 void TestLinkOverLoopback(const std::filesystem::path& dir) {
     std::filesystem::remove_all(dir);
     ConnectOptions h;
@@ -316,6 +343,7 @@ int main(int argc, char** argv) {
     TestClassify();
     TestStatusFormat();
     TestEventJson();
+    TestGameSide();
     TestLinkOverLoopback(dir);
     TestShutdownStopsWaitingHost(dir);
     TestJoinerNoAnswer(dir);
