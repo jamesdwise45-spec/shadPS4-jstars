@@ -145,6 +145,63 @@ void Recorder::Checksum(Netcore::Frame frame, uint64_t value, const uint64_t* re
     }
 }
 
+void Recorder::SetItemRing(size_t frames) {
+    item_cap_ = std::min(frames, kMaxItemFrames);
+    while (items_.size() > item_cap_) {
+        items_.pop_front();
+    }
+}
+
+void Recorder::Items(Netcore::Frame frame, const uint64_t* hashes, size_t count) {
+    if (item_cap_ == 0 || frame < 0 || hashes == nullptr) {
+        return;
+    }
+    count = std::min(count, kMaxItems);
+    if (!items_.empty() && frame <= items_.back().first) {
+        // a re-run (after a rewind): replace the frame's row; older than the ring: nothing to keep
+        for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
+            if (it->first == frame) {
+                it->second.assign(hashes, hashes + count);
+                return;
+            }
+            if (it->first < frame) {
+                break;
+            }
+        }
+        return;
+    }
+    items_.emplace_back(frame, std::vector<uint64_t>(hashes, hashes + count));
+    while (items_.size() > item_cap_) {
+        items_.pop_front();
+    }
+}
+
+std::string Recorder::FightItemsCsv(const std::vector<std::string>& names) const {
+    size_t cols = 0;
+    for (const auto& [f, h] : items_) {
+        cols = std::max(cols, h.size());
+    }
+    std::string o = "frame";
+    for (size_t i = 0; i < cols; ++i) {
+        std::string n = i < names.size() && !names[i].empty() ? names[i] : "item" + std::to_string(i);
+        for (char& c : n) {
+            if (c == ',' || c == '\n' || c == '\r' || c == '"') {
+                c = '_';
+            }
+        }
+        o += "," + n;
+    }
+    o += "\n";
+    for (const auto& [f, h] : items_) {
+        o += std::to_string(f);
+        for (size_t i = 0; i < cols; ++i) {
+            o += "," + (i < h.size() ? Hex16(h[i]) : std::string());
+        }
+        o += "\n";
+    }
+    return o;
+}
+
 void Recorder::Handshake(const HandshakeInfo& local, const HandshakeInfo* remote, const std::string& verdict) {
     handshake_.clear();
     const auto describe = [](const char* who, const HandshakeInfo& i) {
@@ -379,6 +436,9 @@ bool Recorder::Write(const std::string& dir, const EndFacts& end, std::string* e
     text("handshake.log", HandshakeLog());
     if (!checks_.empty()) {
         text("checksums.csv", ChecksumsCsv());
+    }
+    if (end.kind == "desync" && !items_.empty()) {
+        text("fight_items.csv", FightItemsCsv(end.item_names));
     }
     if (!inputs_.empty()) {
         const auto bin = InputsBin();

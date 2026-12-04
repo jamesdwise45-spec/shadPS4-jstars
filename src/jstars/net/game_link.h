@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "common/types.h"
 #include "jstars/netcore/types.h"
@@ -115,6 +116,9 @@ struct ResimNetInfo {
     double rtt_ms = 0;
 };
 bool ResimNet(ResimNetInfo* out);
+/// Resim mode, every checksum taken (boundary thread): the per-item fight-state hashes of run frame `frame`, kept in
+/// the match files' ring when JSTARS_NETPLAY_DESYNC_ITEMS > 0 (tester profile) and written only on a desync.
+void RecordFightItems(Netcore::Frame frame, const std::vector<u64>& hashes);
 /// Resim mode, every Run handed to the guest (after the driver's requests): the frame-derived clock follows the
 /// session frame; first runs also get the movie window, and in lockstep (no prediction) the load gate.
 void OnResimRun(Netcore::Frame frame, bool resim, bool predicting);

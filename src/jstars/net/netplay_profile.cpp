@@ -81,6 +81,23 @@ EnvList TesterEnv() {
     e.emplace_back("JSTARS_NETPLAY_DET_AUDIO", s.det_audio ? "1" : "0");
     e.emplace_back("JSTARS_NETPLAY_END_EXIT_S", std::to_string(s.end_exit_s));
     e.emplace_back("JSTARS_FIGHTSTATE", s.fightstate);
+    e.emplace_back("JSTARS_NETPLAY_DESYNC_ITEMS", std::to_string(s.desync_items));
+    return e;
+}
+
+SessionSettings TesterSession() {
+    return SessionSettings{};
+}
+
+EnvList TesterSessionEnv(bool record_perf) {
+    const SessionSettings s = TesterSession();
+    EnvList e;
+    if (record_perf && s.perf_threads_s > 0) {
+        e.emplace_back("JSTARS_PERF_THREADS_S", std::to_string(s.perf_threads_s));
+    }
+    if (s.crash_report) {
+        e.emplace_back("JSTARS_CRASH_REPORT", "1");
+    }
     return e;
 }
 
