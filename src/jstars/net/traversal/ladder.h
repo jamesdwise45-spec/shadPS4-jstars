@@ -43,6 +43,10 @@ struct LadderConfig {
     // for 45 s. A join-code host keeps waiting instead (a friend may try the same code again).
     bool give_up_on_peer_loss = false;
     int64_t hard_cap_us = 0;              // give up after this whatever happens (lobby: 4 minutes; 0 = none)
+    // A lobby session meets only through the meeting server: when the server refuses the session or is closed for
+    // today, both PCs give up at once; when it stays busy / unavailable for service_busy_us, too.
+    bool lobby = false;
+    int64_t service_busy_us = 30'000'000;
     // API v1.3: the Worker gives relay credentials to lobby sessions only. false (join-code sessions): no relay is
     // asked for, and the support line says why.
     bool relay_allowed = true;

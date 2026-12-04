@@ -50,6 +50,12 @@ public:
     // data from a peer (Data indication or ChannelData), *has_data is true and *from_peer / *payload are set.
     bool OnDatagram(const uint8_t* p, size_t n, int64_t now_us, NetAddress* from_peer, std::vector<uint8_t>* payload,
                     bool* has_data);
+    // The same for a socket anyone can send to: a datagram whose sender is not the TURN server (address and port) is
+    // dropped and counted, never parsed (a forged ChannelData would otherwise reach the game as the other PC's data).
+    bool OnDatagramFrom(const NetAddress& from, const uint8_t* p, size_t n, int64_t now_us, NetAddress* from_peer,
+                        std::vector<uint8_t>* payload, bool* has_data);
+    uint64_t DroppedForeign() const; // datagrams OnDatagramFrom dropped
+    NetAddress Server() const;
     // Retransmissions, and refreshes before expiry: allocation (lifetime), permissions (5 min), channels (10 min).
     void Tick(int64_t now_us);
 
