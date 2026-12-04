@@ -34,8 +34,9 @@ struct Settings {
     bool art_built = false;
     std::string online_name;
     Mode::Mode mode = Mode::Mode::Base;
-    // The meeting Worker (rooms, quick match, signalling; research LOBBY_ROOMS_API.md). Empty by default: no rooms,
-    // no quick match. Only https:// (or http://127.0.0.1 for local tests) is kept.
+    // The meeting Worker (rooms, quick match, signalling, relay; research LOBBY_ROOMS_API.md). "" = none: no rooms, no
+    // quick match, and online games connect without it (home network, VPN app, IPv6, router port), with no hole
+    // punching or relay. Only https:// (or http://127.0.0.1 for local tests) is kept. See EffectiveSignalUrl.
     std::string signal_url;
     // Anonymous install id for the meeting Worker (32 lower-case hex, made once; not a secret, never shown).
     std::string install_id;

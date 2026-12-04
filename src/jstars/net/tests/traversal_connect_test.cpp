@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// traversal_connect_test.cpp -- the ladder driver over real sockets on 127.0.0.1 only (no broadcast, no router, no
+// Worker): a host and a joiner link through the written join code; Shutdown stops a waiting host; the status file
+// and the events line; address classification; the status file format.
+
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+
+#include "jstars/netcore/tests/check.h"
+#include "jstars/net/traversal/connect.h"
+#include "jstars/net/traversal/ladder_code.h"
+#include "jstars/net/traversal/status.h"
+#include "jstars/net/traversal/sys_net.h"
+
+using namespace JStars::Net;
+using namespace JStars::Net::Traversal;
+
+#define EXPECT(c) CHECK(c, "  failed: %s (line %d)\n", #c, __LINE__)
+
+namespace {
+
+std::string ReadAll(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+NetAddress V6(std::initializer_list<int> b) {
+    NetAddress a;
+    a.v6 = true;
+    size_t i = 0;
+    for (int x : b) {
+        a.ip[i++] = uint8_t(x);
+    }
+    return a;
+}
+
+void TestClassify() {
+    PathKind k{};
+    EXPECT(ClassifyAddress(NetAddress::V4(192, 168, 1, 20, 0), false, &k) && k == PathKind::Lan);
+    EXPECT(ClassifyAddress(NetAddress::V4(10, 0, 0, 5, 0), false, &k) && k == PathKind::Lan);
+    EXPECT(ClassifyAddress(NetAddress::V4(172, 20, 0, 5, 0), false, &k) && k == PathKind::Lan);
+    EXPECT(ClassifyAddress(NetAddress::V4(172, 32, 0, 5, 0), false, &k) && k == PathKind::Public);
+    EXPECT(ClassifyAddress(NetAddress::V4(100, 101, 2, 3, 0), false, &k) && k == PathKind::Vpn);
+    EXPECT(ClassifyAddress(NetAddress::V4(26, 1, 2, 3, 0), true, &k) && k == PathKind::Vpn);
+    EXPECT(ClassifyAddress(NetAddress::V4(203, 0, 113, 9, 0), false, &k) && k == PathKind::Public);
+    EXPECT(!ClassifyAddress(NetAddress::V4(127, 0, 0, 1, 0), false, &k));
+    EXPECT(!ClassifyAddress(NetAddress::V4(169, 254, 3, 3, 0), false, &k));
+    EXPECT(!ClassifyAddress(NetAddress::V4(0, 0, 0, 0, 0), false, &k));
+    EXPECT(!ClassifyAddress(NetAddress::V4(239, 255, 255, 250, 0), false, &k));
+    EXPECT(ClassifyAddress(V6({0x24, 0x0e, 0x1, 0x2}), false, &k) && k == PathKind::Ipv6);
+    EXPECT(!ClassifyAddress(V6({0xfe, 0x80}), false, &k));
+    EXPECT(!ClassifyAddress(V6({0x20, 0x01, 0, 0, 1}), false, &k)); // Teredo
+    EXPECT(!ClassifyAddress(V6({0x20, 0x02, 1}), false, &k));       // 6to4
+    EXPECT(!ClassifyAddress(V6({0xfd, 0x12}), false, &k));
+    EXPECT(ClassifyAddress(V6({0xfd, 0x7a, 0x11, 0x5c}), true, &k) && k == PathKind::Vpn);
+    EXPECT(!ClassifyAddress(V6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), false, &k));
+    EXPECT(!ClassifyAddress(V6({0xff, 0x02}), false, &k));
+    EXPECT(IsVpnAdapterName("Tailscale Tunnel") && IsVpnAdapterName("ZeroTier One [abc]") &&
+          IsVpnAdapterName("Famatech Radmin VPN Ethernet Adapter") && !IsVpnAdapterName("Ethernet 2"));
+}
+
+void TestStatusFormat() {
+    NetStatus s;
+    s.state = "connected";
+    s.path = "punch";
+    s.rtt_ms = 41;
+    s.peer_seen = true;
+    s.code_ready = true;
+    s.detail = "lan no answer; punch ok 41 ms";
+    s.reason = "two\nlines";
+    const NetStatus r = ParseNetStatus(FormatNetStatus(s));
+    EXPECT(r.state == "connected" && r.path == "punch" && r.rtt_ms == 41 && r.peer_seen && r.code_ready);
+    EXPECT(r.detail == s.detail && r.reason == "two lines");
+    EXPECT(ParseNetStatus("state=failed\r\nunknown=1\r\nreason=No answer\r\n").reason == "No answer");
+    EXPECT(ParseNetStatus("").state.empty());
+    EXPECT(std::string(PathWords("relay")) == "relay server");
+}
+
+void TestEventJson() {
+    const std::string ok = EventJson(true, true, "punch", 41, 2300, "\"lan\":\"no answer\",\"punch\":\"ok\"", true, "");
+    EXPECT(ok == "{\"src\":\"net\",\"ev\":\"path\",\"role\":\"join\",\"ok\":true,\"path\":\"punch\",\"rtt_ms\":41,"
+                "\"ms\":2300,\"tried\":{\"lan\":\"no answer\",\"punch\":\"ok\"},\"server\":true}");
+    const std::string bad = EventJson(false, false, "", -1, 9000, "", false, "Say \"hi\"");
+    EXPECT(bad == "{\"src\":\"net\",\"ev\":\"path\",\"role\":\"host\",\"ok\":false,\"ms\":9000,\"tried\":{},"
+                 "\"server\":false,\"reason\":\"Say \\\"hi\\\"\"}");
+}
+
+void TestLinkOverLoopback(const std::filesystem::path& dir) {
+    std::filesystem::remove_all(dir);
+    ConnectOptions h;
+    h.nonce = 0x1122334455667788ull;
+    h.port = 0;
+    h.code_file = (dir / "join_code.txt").string();
+    h.status_file = (dir / "host_status.txt").string();
+    h.events_file = (dir / "events.jsonl").string();
+    h.loopback_only = true;
+    ConnectPlan hp;
+    std::thread host([&] { hp = Connect(h); });
+
+    std::string code;
+    for (int i = 0; i < 300 && code.empty(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        code = ReadAll(h.code_file);
+    }
+    EXPECT(!code.empty());
+    EXPECT(ParseNetStatus(ReadAll(h.status_file)).code_ready);
+    LadderCode lc;
+    EXPECT(DecodeLadderCode(code, lc) == JoinCodeError::Ok);
+    EXPECT(lc.nonce == h.nonce && lc.cands.size() == 1);
+
+    ConnectOptions j;
+    j.joiner = true;
+    j.nonce = lc.nonce;
+    j.remote = lc.cands;
+    j.status_file = (dir / "join_status.txt").string();
+    j.events_file = h.events_file;
+    j.loopback_only = true;
+    const ConnectPlan jp = Connect(j);
+    host.join();
+    EXPECT(jp.ok && hp.ok);
+    EXPECT(jp.path == "lan" && hp.path == "lan");
+    EXPECT(!jp.loopback && jp.peer == lc.cands[0].addr);
+    EXPECT(hp.port == lc.cands[0].addr.port);
+    EXPECT(jp.port != 0 && jp.rtt_ms >= 0);
+    const NetStatus js = ParseNetStatus(ReadAll(j.status_file));
+    EXPECT(js.state == "connected" && js.path == "lan");
+    const std::string ev = ReadAll(h.events_file);
+    EXPECT(ev.find("\"role\":\"join\",\"ok\":true,\"path\":\"lan\"") != std::string::npos);
+    EXPECT(ev.find("\"role\":\"host\",\"ok\":true,\"path\":\"lan\"") != std::string::npos);
+    EXPECT(ev.find("127.0.0.1") == std::string::npos); // no addresses
+    // The ports are free again for the game's own socket.
+    LadderSocket again;
+    EXPECT(again.Open(hp.port, true, nullptr));
+    Shutdown();
+}
+
+void TestShutdownStopsWaitingHost(const std::filesystem::path& dir) {
+    ConnectOptions h;
+    h.nonce = 7;
+    h.code_file = (dir / "code2.txt").string();
+    h.loopback_only = true;
+    ConnectPlan hp;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread host([&] { hp = Connect(h); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    Shutdown();
+    host.join();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT(!hp.ok && hp.reason == "The game was closed.");
+    EXPECT(ms < 1500);
+    Shutdown(); // twice is fine
+}
+
+void TestJoinerNoAnswer(const std::filesystem::path& dir) {
+    // A code whose host is not running: the joiner gives up with plain words (no Worker set).
+    LadderSocket hold;
+    EXPECT(hold.Open(0, true, nullptr));
+    ConnectOptions j;
+    j.joiner = true;
+    j.nonce = 9;
+    j.remote = {{PathKind::Lan, NetAddress::Loopback4(hold.Port())}};
+    j.status_file = (dir / "join2.txt").string();
+    j.loopback_only = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const ConnectPlan jp = Connect(j);
+    const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT(!jp.ok && !jp.reason.empty());
+    EXPECT(s >= 10 && s <= 14);
+    EXPECT(ParseNetStatus(ReadAll(j.status_file)).state == "failed");
+    std::printf("  no answer: %s\n", jp.reason.c_str());
+    Shutdown();
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::filesystem::path dir =
+        std::filesystem::path(argc > 1 && argv[argc - 1][0] != '-' ? argv[argc - 1] : ".") / "connect";
+    TestClassify();
+    TestStatusFormat();
+    TestEventJson();
+    TestLinkOverLoopback(dir);
+    TestShutdownStopsWaitingHost(dir);
+    TestJoinerNoAnswer(dir);
+    return Check::Finish("traversal_connect_test");
+}

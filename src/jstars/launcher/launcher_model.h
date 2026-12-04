@@ -10,6 +10,7 @@
 #include "jstars/launcher/game_check.h"
 #include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
+#include "jstars/net/traversal/status.h"
 
 // The launcher's pages as a pure state machine: inputs in, a View and Actions out. The app
 // (launcher_app.cpp) paints the View in the game's art (or plainly before the art exists), turns
@@ -47,6 +48,8 @@ enum class Action : std::uint8_t {
     RunDoctor,        // run the PC checks, then call DoctorDone
     LinkAnyway,       // FirewallBlocked dialog: start the linked match anyway
     LinkBack,         // FirewallBlocked dialog: don't start it (back to the launcher)
+    AllowFirewall,    // add the Windows Firewall rule (one UAC prompt), then call FirewallDone
+    LinkCheck,        // a lobby match waits: continue it through the fallback firewall checks (firewall_prime.h)
 };
 
 enum class Page : std::uint8_t { Welcome, Main, Settings, Host, Join, Hosting, Joining, Doctor };
@@ -80,6 +83,7 @@ enum class RowId : std::uint8_t {
     CheckVulkan,
     CheckUdp,
     CheckAgain,
+    LinkPath, // Hosting / Joining with the connection ladder: how the PCs are connected
 };
 
 enum class DialogKind : std::uint8_t {
@@ -93,6 +97,7 @@ enum class DialogKind : std::uint8_t {
     ConfirmThisPc, // hosting on 127.0.0.1: only this PC can join
     NetplayEnded,  // the online match ended or could not start: the reason
     FirewallBlocked, // a lobby match is about to start and a firewall rule blocks the game
+    ConfirmFirewall, // "Allow J-Stars through Windows Firewall?" (once, before the first Host / Join)
 };
 
 /// One line of the PC check ("" text = not checked yet).
@@ -147,6 +152,9 @@ struct ModelConfig {
     bool fullscreen = false;
     std::string build_label;        // e.g. "tb1-1a2b3c4"
     CodeCheck check_code = nullptr; // null: any non-empty code is taken
+    // The connection ladder (net/traversal): the game finds the path itself, so the Host page has no address row and
+    // the Hosting / Joining pages show "Connecting..." / "Connected" from the game's status file.
+    bool ladder = false;
 };
 
 class Model {
@@ -215,8 +223,25 @@ public:
     void SetLink(const Session::NetplayLog& log);
     /// The online session's game closed: back to Main; `text` (if any) in a dialog.
     void NetplayEnded(const std::string& text, bool stopped_by_player);
+    /// The game's connection status file (traversal/status.h) and the seconds since the game started.
+    void SetNetStatus(const Net::Traversal::NetStatus& st, int seconds);
+    /// Whether Windows Firewall would block the game's incoming online traffic (the app checks for its rule).
+    void SetFirewallNeeded(bool needed) {
+        firewall_needed_ = needed;
+    }
+    /// The firewall rule was added (ok) or not (the player said no at the Windows prompt): carries on with the
+    /// Host / Join start that asked.
+    Action FirewallDone(bool ok);
     /// The PC checks finished.
     void DoctorDone(const DoctorReport& r);
+    /// The one firewall question is still due (no rule, not asked yet).
+    bool FirewallAskDue() const {
+        return firewall_needed_ && !firewall_asked_;
+    }
+    /// Asks the firewall question before `next` (a lobby match: Action::LinkCheck), or returns `next` when not due.
+    Action AskFirewallBefore(Action next) {
+        return StartOnline(next);
+    }
     /// A lobby match is about to start but Windows Firewall blocks the game: one message, Try anyway / Back.
     void FirewallBlocked();
 
@@ -243,6 +268,8 @@ private:
     RowId FocusedRow() const;
     Action OpenOnline(Page target); // Host / Join: asks to turn online on first
     Action OpenOnlinePage(Page target);
+    Action StartOnline(Action start); // asks about the firewall first (once)
+    bool Connected() const;
     void FocusRow(RowId id);
     std::string CodeProblem(std::string* pretty = nullptr) const;
     bool TypedAddress() const;
@@ -270,6 +297,11 @@ private:
     std::string code_typed_;
     std::string host_code_;
     Session::NetplayLog link_;
+    Net::Traversal::NetStatus net_;
+    int net_seconds_ = 0;
+    bool firewall_needed_ = false;
+    bool firewall_asked_ = false;
+    Action pending_start_ = Action::None;
     DoctorReport doctor_;
     bool doctor_running_ = false;
 };

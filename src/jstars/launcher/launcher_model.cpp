@@ -20,7 +20,7 @@ bool IsToggle(RowId id) {
            id == RowId::Fullscreen || id == RowId::HostAddress;
 }
 
-constexpr size_t kMaxCode = 64; // an IPv6 code is 46 symbols + dashes
+constexpr size_t kMaxCode = 340; // format 2 with 8 IPv6 addresses: 265 symbols + dashes
 constexpr size_t kMaxIp = 15;
 
 std::string PortText() {
@@ -53,12 +53,21 @@ std::vector<RowId> Model::Rows() const {
         return {RowId::RecordPerf, RowId::Fullscreen, RowId::RebuildArt, RowId::CheckPc,
                 RowId::Back};
     case Page::Host:
+        if (c_.ladder) {
+            return {RowId::StartHosting, RowId::Back};
+        }
         return {RowId::HostAddress, RowId::HostPort, RowId::StartHosting, RowId::Back};
     case Page::Join:
         return {RowId::JoinCode, RowId::PasteCode, RowId::Connect, RowId::Back};
     case Page::Hosting:
+        if (c_.ladder) {
+            return {RowId::CopyCode, RowId::LinkPath, RowId::ShowGame, RowId::StopGame};
+        }
         return {RowId::CopyCode, RowId::ShowGame, RowId::StopGame};
     case Page::Joining:
+        if (c_.ladder) {
+            return {RowId::LinkPath, RowId::ShowGame, RowId::StopGame};
+        }
         return {RowId::ShowGame, RowId::StopGame};
     case Page::Doctor:
         return {RowId::CheckGame, RowId::CheckVulkan, RowId::CheckUdp, RowId::CheckAgain,
@@ -74,7 +83,7 @@ bool Model::Enabled(RowId id) const {
     case RowId::JoinMatch:
         return !s_.game_dir.empty();
     case RowId::StartHosting:
-        return !HostIp().empty();
+        return c_.ladder || !HostIp().empty();
     case RowId::Connect:
         return CodeProblem().empty();
     case RowId::CopyCode:
@@ -166,7 +175,7 @@ Action Model::OpenOnlinePage(Page target) {
     if (page_ == Page::Main) {
         main_focus_ = focus_;
     }
-    if (target == Page::Host) {
+    if (target == Page::Host && !c_.ladder) {
         wants_addresses_ = true;
     }
     Open(target);
@@ -274,7 +283,43 @@ void Model::NetplayStarted(bool ok) {
     }
     host_code_.clear();
     link_ = {};
+    net_ = {};
+    net_seconds_ = 0;
     Open(page_ == Page::Host ? Page::Hosting : Page::Joining);
+}
+
+Action Model::StartOnline(Action start) {
+    if (firewall_needed_ && !firewall_asked_) {
+        firewall_asked_ = true;
+        pending_start_ = start;
+        OpenDialog(DialogKind::ConfirmFirewall, "Allow J-Stars through Windows Firewall?",
+                   {"So your friend's game can reach yours, Windows Firewall needs to let J-Stars receive "
+                    "online match traffic. Windows asks you to confirm once. Nothing else on this PC changes."},
+                   {"Allow", "Not now"}, 0);
+        return Action::None;
+    }
+    return start;
+}
+
+Action Model::FirewallDone(bool ok) {
+    if (ok) {
+        firewall_needed_ = false;
+    } else {
+        notice_ = "Windows Firewall was not changed. Connecting may still work; if it does not, try Allow next time.";
+        firewall_asked_ = false; // ask again next time
+    }
+    const Action a = pending_start_;
+    pending_start_ = Action::None;
+    return a;
+}
+
+void Model::SetNetStatus(const Net::Traversal::NetStatus& st, int seconds) {
+    net_ = st;
+    net_seconds_ = seconds;
+}
+
+bool Model::Connected() const {
+    return link_.linked || net_.state == "connected";
 }
 
 void Model::SetHostCode(std::string code) {
@@ -298,13 +343,16 @@ void Model::NetplayEnded(const std::string& text, bool stopped_by_player) {
     }
     host_code_.clear();
     link_ = {};
+    const Net::Traversal::NetStatus net = net_;
+    net_ = {};
     if (stopped_by_player) {
         notice_ = hosting ? "Hosting stopped." : "Joining cancelled.";
         return;
     }
-    if (!text.empty()) {
+    const std::string why = !text.empty() ? text : net.state == "failed" ? net.reason : std::string();
+    if (!why.empty()) {
         OpenDialog(DialogKind::NetplayEnded,
-                   linked ? "The online match ended" : "The match could not start", {text}, {"OK"});
+                   linked ? "The online match ended" : "The match could not start", {why}, {"OK"});
     }
 }
 
@@ -388,6 +436,9 @@ Action Model::Activate(RowId id, int dir) {
         if (dir != 0) {
             return Action::None;
         }
+        if (c_.ladder) {
+            return StartOnline(Action::HostStart);
+        }
         const std::string ip = HostIp();
         if (ip.empty()) {
             notice_ = "Choose or type the address your friend can reach first.";
@@ -413,7 +464,7 @@ Action Model::Activate(RowId id, int dir) {
             notice_ = problem;
             return Action::None;
         }
-        return Action::JoinStart;
+        return c_.ladder ? StartOnline(Action::JoinStart) : Action::JoinStart;
     }
     case RowId::PasteCode:
         return dir == 0 ? Action::PasteCode : Action::None;
@@ -427,6 +478,8 @@ Action Model::Activate(RowId id, int dir) {
         return dir == 0 ? Action::ShowGame : Action::None;
     case RowId::StopGame:
         return dir == 0 ? Action::StopGame : Action::None;
+    case RowId::LinkPath:
+        return Action::None;
     case RowId::CheckPc:
     case RowId::CheckAgain:
         if (dir != 0 || doctor_running_) {
@@ -477,6 +530,14 @@ Action Model::DialogPick(int b) {
         return b == 0 ? Action::HostStart : Action::None;
     case DialogKind::FirewallBlocked:
         return b == 0 ? Action::LinkAnyway : Action::LinkBack;
+    case DialogKind::ConfirmFirewall: {
+        if (b == 0) {
+            return Action::AllowFirewall; // FirewallDone carries on with pending_start_
+        }
+        const Action a = pending_start_;
+        pending_start_ = Action::None;
+        return a;
+    }
     default:
         return Action::None;
     }
@@ -732,6 +793,21 @@ void Model::BuildOnlineRow(RowView& r) const {
         r.label = page_ == Page::Hosting ? "Stop hosting" : "Cancel";
         r.desc = "Closes the game.";
         break;
+    case RowId::LinkPath:
+        r.label = "Connection";
+        if (Connected() && !net_.path.empty()) {
+            std::string w = Net::Traversal::PathWords(net_.path);
+            w[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(w[0])));
+            r.value = w + (net_.rtt_ms >= 0 ? ", " + std::to_string(net_.rtt_ms) + " ms" : std::string());
+        } else if (net_.state == "failed") {
+            r.value = "Not connected";
+        } else {
+            r.value = Connected() ? "Connected" : "Connecting...";
+        }
+        r.desc = net_.state == "failed" && !net_.reason.empty() ? net_.reason
+                 : !net_.detail.empty()                         ? "Paths: " + net_.detail
+                                                                : "The game tries every way to reach the other PC at once.";
+        break;
     case RowId::CheckGame:
     case RowId::CheckVulkan:
     case RowId::CheckUdp: {
@@ -779,6 +855,12 @@ View Model::BuildView() const {
     case Page::Host:
         v.key = "host";
         v.title = "Host a match";
+        if (c_.ladder) {
+            v.body = "Starts the game and makes a join code for your friend. The game finds the way to connect "
+                     "by itself: the same home network, a VPN app, IPv6, a router port it opens automatically" +
+                     std::string(s_.signal_url.empty() ? "." : ", a direct route through both routers, or a relay server.");
+            break;
+        }
         v.body = "Your friend connects to this PC. Choose the address they can reach: your "
                  "Tailscale or ZeroTier address if you both use one, your home network address on "
                  "the same router, or your internet address after a port forward.";
@@ -791,6 +873,32 @@ View Model::BuildView() const {
                  "shows the code before you connect.";
         break;
     case Page::Hosting:
+        if (c_.ladder) {
+            v.key = "hosting";
+            v.title = Connected() ? "Connected" : "Connecting...";
+            if (!problem.empty()) {
+                v.body = problem;
+            } else if (net_.state == "failed") {
+                v.body = net_.reason;
+            } else if (Connected()) {
+                v.body = "Your friend is connected. Go to the game.";
+            } else if (host_code_.empty()) {
+                v.body = "Starting the game. Your join code appears here in a few seconds.";
+            } else if (net_.peer_seen) {
+                v.body = "Your join code: " + host_code_ + " . Your friend's game is answering; connecting now.";
+            } else {
+                v.body = "Your join code: " + host_code_ + " . Send it to your friend (copy it into a chat). "
+                         "It holds this PC's network addresses, so only send it to the friend you play with. "
+                         "Leave the game running: the match starts when your friend connects.";
+                if (net_seconds_ >= 90) {
+                    v.body += s_.signal_url.empty()
+                                  ? " Still waiting? If your friend is not on your home network, both of you can "
+                                    "install the same VPN app (Tailscale, ZeroTier or Radmin VPN) and host again."
+                                  : " Still waiting? Check that your friend pasted the newest code.";
+                }
+            }
+            break;
+        }
         v.key = "hosting";
         v.title = link_.linked ? "Opponent connected" : "Waiting for opponent";
         if (!problem.empty()) {
@@ -808,6 +916,21 @@ View Model::BuildView() const {
         }
         break;
     case Page::Joining:
+        if (c_.ladder) {
+            v.key = "joining";
+            v.title = Connected() ? "Connected" : "Connecting...";
+            if (!problem.empty()) {
+                v.body = problem;
+            } else if (net_.state == "failed") {
+                v.body = net_.reason;
+            } else if (Connected()) {
+                v.body = "Connected to the host. Go to the game.";
+            } else {
+                v.body = "Connecting to the host. The game tries every way to reach it at once; this takes up to "
+                         "20 seconds.";
+            }
+            break;
+        }
         v.key = "joining";
         v.title = link_.linked ? "Connected" : "Connecting";
         if (!problem.empty()) {
