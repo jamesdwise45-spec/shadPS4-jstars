@@ -49,6 +49,11 @@ bool ParseTurnJson(const std::string& body, std::string* username, std::string* 
                    std::vector<std::string>* udp_urls); // "turn:host:port?transport=udp" only
 // "host:port" / "[v6]:port" / "turn:host:port?transport=udp" -> host, port (default_port when missing).
 bool SplitHostPort(const std::string& text, std::string* host, uint16_t* port, uint16_t default_port);
+// launcher.json signal_url, strictly: "https://host[:port][/path]" (scheme case-insensitive). Refuses userinfo, query,
+// fragment, whitespace, hosts outside [A-Za-z0-9.-] or a bracketed IPv6 literal, empty labels and a trailing dot. Plain
+// http only when the host is exactly 127.0.0.1, localhost or [::1]. host is lower-case without brackets; port defaults
+// to 443 / 80; path is "" or "/a/b" (no trailing slash).
+bool ParseSignalUrl(const std::string& url, std::string* host, uint16_t* port, bool* https, std::string* path);
 // getaddrinfo, IPv4 and IPv6 (IPv4 first). Blocking.
 std::vector<NetAddress> Resolve(const std::string& host, uint16_t port);
 
@@ -64,8 +69,24 @@ public:
     virtual int TakeTurn(TurnCreds* out) = 0;
     // The STUN servers (resolved); 0 = still resolving, 1 = filled, -1 = none.
     virtual int TakeStun(std::vector<NetAddress>* out) = 0;
-    // Plain words for the support line ("ok", "no answer", "not set", ...).
+    // Plain words for the support line ("ok", "no answer", "not set", "bad address", "closed today", ...).
     virtual std::string State() const = 0;
+
+    // Best effort POST .../bye (1.5 s timeout), then no more requests. Non-blocking; the destructor waits (at most about
+    // 2 s) for it to go out. Safe when the URL is not set, and after Linked (then ignored).
+    virtual void Bye() = 0;
+    // POST .../linked once (the Worker then expires the session), then no more polling or posting for good.
+    virtual void Linked() = 0;
+
+    // The other PC as of the newest answer: {peer: {bye, cands, age_s}, linked}. age_s counts on locally between
+    // answers (so it grows while the Worker does not answer); -1 = unknown. The ladder gives up on bye or age_s > 45.
+    struct PeerInfo {
+        bool known = false;
+        bool bye = false;
+        bool linked = false;
+        int age_s = -1;
+    };
+    virtual PeerInfo Peer() const = 0;
 };
 
 struct WorkerSignalConfig {
@@ -73,9 +94,13 @@ struct WorkerSignalConfig {
     std::string stun_server = "stun.cloudflare.com:3478";
     uint64_t nonce = 0;
     bool joiner = false;
+    std::string token;         // the lobby room member token ("" for join-code games): sent in the signalling POSTs
+                               // when set, and always in the /v1/turn body
 };
-// Runs a thread: resolves the STUN server, POSTs on Publish, polls GET on the API cadence (1 s for the first minute,
-// 3 s to 10 min, then 10 s), POST /v1/turn on RequestTurn and resolves the TURN host. `http` is owned.
+// Runs a thread: resolves the STUN server, POSTs on Publish and again every 10 s as a heartbeat, polls GET on the API
+// cadence (1 s for the first minute, 3 s to 10 min, then 10 s), POST /v1/turn on RequestTurn and resolves the TURN host;
+// all Worker requests stop after Linked, Bye or a 503 closed_today. An invalid base_url behaves as not set ("bad
+// address"). `http` is owned.
 std::unique_ptr<SignalPort> MakeWorkerSignal(const WorkerSignalConfig& cfg, std::unique_ptr<HttpClient> http);
 
 } // namespace JStars::Net::Traversal

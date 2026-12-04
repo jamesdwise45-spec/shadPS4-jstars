@@ -792,6 +792,25 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/host_loop.h
             src/jstars/net/join_code.cpp
             src/jstars/net/join_code.h
+            src/jstars/net/traversal/connect.cpp
+            src/jstars/net/traversal/connect.h
+            src/jstars/net/traversal/crypto.cpp
+            src/jstars/net/traversal/crypto.h
+            src/jstars/net/traversal/ladder.cpp
+            src/jstars/net/traversal/ladder.h
+            src/jstars/net/traversal/ladder_code.cpp
+            src/jstars/net/traversal/ladder_code.h
+            src/jstars/net/traversal/port_map.cpp
+            src/jstars/net/traversal/port_map.h
+            src/jstars/net/traversal/signal.cpp
+            src/jstars/net/traversal/signal.h
+            src/jstars/net/traversal/status.h
+            src/jstars/net/traversal/stun.cpp
+            src/jstars/net/traversal/stun.h
+            src/jstars/net/traversal/sys_net.cpp
+            src/jstars/net/traversal/sys_net.h
+            src/jstars/net/traversal/wire.cpp
+            src/jstars/net/traversal/wire.h
             src/jstars/net/load_hooks.h
             src/jstars/net/load_sync.cpp
             src/jstars/net/load_sync.h
@@ -1659,7 +1678,7 @@ target_link_libraries(shadps4 PRIVATE libprotobuf)
 target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
 target_link_libraries(shadps4 PRIVATE zstd::libzstd)
 if (WIN32)
-    target_link_libraries(shadps4 PRIVATE ws2_32)
+    target_link_libraries(shadps4 PRIVATE ws2_32 iphlpapi winhttp)
 endif()
 target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
 

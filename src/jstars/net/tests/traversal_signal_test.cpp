@@ -91,12 +91,23 @@ struct FakeWorker {
     std::mutex mu;
     Clock::time_point t0 = Clock::now();
     std::map<std::string, std::string> lists; // "<sid>/<role>" -> cands JSON array text
+    std::map<std::string, bool> byes;         // "<sid>/<role>" said bye
+    std::map<std::string, bool> linked;       // "<sid>" linked
     std::vector<Req> log;
-    int force_429 = 0;       // the next N requests answer 429
-    int retry_after_s = 0;
+    int force_n = 0;        // the next N requests (-1: all) answer force_status / force_body
+    int force_status = 0;
+    std::string force_body;
+    int age_s = 1;
     int turn_status = 200;
     std::string turn_body;
     bool drop_sessions = false; // GET answers 404 (session expired) once, then clears
+
+    void Force(int n, int status, std::string body) {
+        std::lock_guard lk(mu);
+        force_n = n;
+        force_status = status;
+        force_body = std::move(body);
+    }
 
     HttpResponse Handle(const std::string& url, const std::string& body) {
         std::lock_guard lk(mu);
@@ -108,10 +119,11 @@ struct FakeWorker {
         }
         const std::string path = url.substr(base.size());
         log.push_back({MsSince(t0), !body.empty(), path, body});
-        if (force_429 > 0) {
-            --force_429;
-            r.status = 429;
-            r.body = json{{"error", "rate_limited"}, {"message", "slow down"}, {"retry_after_s", retry_after_s}}.dump();
+        if (force_n != 0) {
+            if (force_n > 0)
+                --force_n;
+            r.status = force_status;
+            r.body = force_body;
             return r;
         }
         if (path == "/v1/turn") {
@@ -126,12 +138,29 @@ struct FakeWorker {
             r.body = R"({"error":"not_found","message":"?","retry_after_s":0})";
             return r;
         }
-        const std::string rest = path.substr(pre.size()); // sid/role
+        std::string rest = path.substr(pre.size()); // sid/role[/action]
         const size_t slash = rest.find('/');
-        const std::string sid = rest.substr(0, slash), role = rest.substr(slash + 1);
-        if (sid.size() != 32 || (role != "host" && role != "join")) {
+        const std::string sid = rest.substr(0, slash);
+        rest = slash == std::string::npos ? "" : rest.substr(slash + 1);
+        const size_t slash2 = rest.find('/');
+        const std::string role = rest.substr(0, slash2);
+        const std::string action = slash2 == std::string::npos ? "" : rest.substr(slash2 + 1);
+        if (sid.size() != 32 || (role != "host" && role != "join") ||
+            (!action.empty() && action != "bye" && action != "linked") || (!action.empty() && body.empty())) {
             r.status = 400;
             r.body = R"({"error":"bad_request","message":"?","retry_after_s":0})";
+            return r;
+        }
+        if (action == "bye") {
+            byes[sid + "/" + role] = true;
+            r.status = 200;
+            r.body = "{}";
+            return r;
+        }
+        if (action == "linked") {
+            linked[sid] = true;
+            r.status = 200;
+            r.body = "{}";
             return r;
         }
         if (!body.empty()) {
@@ -149,11 +178,17 @@ struct FakeWorker {
             r.body = R"({"error":"not_found","message":"?","retry_after_s":0})";
             return r;
         }
-        const auto other = lists.find(sid + "/" + (role == "host" ? "join" : "host"));
-        if (other == lists.end())
-            r.body = R"({"peer":null})";
+        const std::string other_key = sid + "/" + (role == "host" ? "join" : "host");
+        const auto other = lists.find(other_key);
+        const bool bye = byes.count(other_key) != 0;
+        const std::string lk_text = linked.count(sid) ? "true" : "false";
+        if (other == lists.end() && !bye)
+            r.body = R"({"peer":null,"linked":)" + lk_text + "}";
+        else if (other == lists.end())
+            r.body = R"({"peer":{"bye":true,"age_s":)" + std::to_string(age_s) + R"(},"linked":)" + lk_text + "}";
         else
-            r.body = R"({"peer":{"cands":)" + other->second + R"(,"age_s":1},"extra":"ignored"})";
+            r.body = R"({"peer":{"bye":)" + std::string(bye ? "true" : "false") + R"(,"cands":)" + other->second +
+                     R"(,"age_s":)" + std::to_string(age_s) + R"(},"linked":)" + lk_text + R"(,"extra":"ignored"})";
         r.status = 200;
         return r;
     }
@@ -161,6 +196,10 @@ struct FakeWorker {
     std::vector<Req> Log() {
         std::lock_guard lk(mu);
         return log;
+    }
+    size_t Count() {
+        std::lock_guard lk(mu);
+        return log.size();
     }
 };
 
@@ -176,8 +215,10 @@ private:
     std::shared_ptr<FakeWorker> w_;
 };
 
-static WorkerSignalConfig Cfg(uint64_t nonce, bool joiner, const std::string& base = "https://worker.test/") {
+static WorkerSignalConfig Cfg(uint64_t nonce, bool joiner, const std::string& base = "https://worker.test/",
+                              const std::string& token = "") {
     WorkerSignalConfig c;
+    c.token = token;
     c.base_url = base;
     c.stun_server = "localhost:3478"; // never a real host name in tests
     c.nonce = nonce;
@@ -237,6 +278,9 @@ static void TestJson() {
     has = true;
     CHECK(ParsePeerJson(R"({"peer":null})", &has, &back) && !has && back.empty(), "peer null");
     CHECK(ParsePeerJson(R"({"peer":{"cands":[],"age_s":3}})", &has, &back) && has && back.empty(), "empty list");
+    CHECK(ParsePeerJson(R"({"peer":{"bye":true,"age_s":3},"linked":false})", &has, &back) && has && back.empty(),
+          "bye without a list");
+    CHECK(!ParsePeerJson(R"({"peer":{"bye":false,"age_s":3}})", &has, &back), "no list and no bye rejected");
     CHECK(ParsePeerJson(R"({"peer":{"cands":[{"k":"lan","ip":"10.0.0.2","port":7,"x":1}],"age_s":3},"y":[]})", &has,
                         &back) &&
               back.size() == 1 && back[0].addr == NetAddress::V4(10, 0, 0, 2, 7),
@@ -437,11 +481,8 @@ static void TestCadence() {
 
 static void Test429() {
     auto w = std::make_shared<FakeWorker>();
-    {
-        std::lock_guard lk(w->mu);
-        w->force_429 = 1;
-        w->retry_after_s = 40; // 400 ms at 10 ms per second
-    }
+    // 400 ms at 10 ms per second
+    w->Force(1, 429, R"({"error":"rate_limited","message":"slow down","retry_after_s":40})");
     auto s = Internal::MakeWorkerSignalScaled(Cfg(6, true), std::make_unique<FakeHttp>(w), 10);
     s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
     CHECK(WaitFor([&] { return s->State() == "busy"; }, 1000), "busy after 429: %s", s->State().c_str());
@@ -479,7 +520,7 @@ static void TestTurn() {
         CHECK(log.size() == 1 && log[0].path == "/v1/turn", "one turn POST");
         if (!log.empty()) {
             const json j = json::parse(log[0].body, nullptr, false);
-            CHECK(j.is_object() && j["sid"] == SessionId(7) && j["role"] == "join", "turn body: %s",
+            CHECK(j.is_object() && j["sid"] == SessionId(7) && j["role"] == "join" && j["token"] == "", "turn body: %s",
                   log[0].body.c_str());
         }
         s->RequestTurn(); // once only
@@ -526,6 +567,276 @@ static void TestFastStop() {
     CHECK(MsSince(t0) < 150, "destructor is fast (%lld ms)", (long long)MsSince(t0));
 }
 
+// ------------------------------------------------------------------------------------------------ API v1.2
+
+static void TestUrl() {
+    std::string h, path;
+    uint16_t port = 0;
+    bool https = false;
+    CHECK(ParseSignalUrl("https://jstars-meet.example.workers.dev", &h, &port, &https, &path) &&
+              h == "jstars-meet.example.workers.dev" && port == 443 && https && path.empty(),
+          "plain https");
+    CHECK(ParseSignalUrl("https://[::1]:8787/path", &h, &port, &https, &path) && h == "::1" && port == 8787 && https &&
+              path == "/path",
+          "v6 literal with port and path");
+    CHECK(ParseSignalUrl("HTTPS://Worker.Example.COM/", &h, &port, &https, &path) && h == "worker.example.com" &&
+              port == 443 && path.empty(),
+          "uppercase scheme and host accepted, lower-cased");
+    CHECK(ParseSignalUrl("http://127.0.0.1:8787", &h, &port, &https, &path) && h == "127.0.0.1" && port == 8787 &&
+              !https,
+          "http loopback v4");
+    CHECK(ParseSignalUrl("http://localhost", &h, &port, &https, &path) && h == "localhost" && port == 80, "http localhost");
+    CHECK(ParseSignalUrl("HTTP://[::1]:1/a/b-c_d~e.f/", &h, &port, &https, &path) && h == "::1" && port == 1 &&
+              path == "/a/b-c_d~e.f",
+          "http [::1] with path, trailing slash dropped");
+    const char* bad[] = {
+        "http://127.0.0.1.evil.example", "https://user@host", "https://user:pw@host", "https://host?x", "https://host/?x",
+        "https://host#f", "http://example.com", "http://localhost.", "http://127.0.0.1./", "http://[::2]/",
+        "https://host.", "https://host./x", "https://.host", "https://a..b", "https://host_x", "https://", "https:///x",
+        "https://:443", "https://host:", "https://host:0", "https://host:65536", "https://host:44a", "https://ho st",
+        " https://host", "https://host ", "https://host\t", "ftp://host", "host.example", "//host", "https://[::1",
+        "https://[1.2.3.4]", "https://[::1]x", "https://host/../x", "https://host/a//b", "https://host/a%2f",
+        "https://host\\x", "https://h\xc3\xa9st", "",
+    };
+    for (const char* b : bad)
+        CHECK(!ParseSignalUrl(b, &h, &port, &https, &path), "url rejected: '%s'", b);
+
+    // An invalid URL behaves as not set.
+    auto w = std::make_shared<FakeWorker>();
+    auto s = MakeWorkerSignal(Cfg(20, false, "http://127.0.0.1.evil.example"), std::make_unique<FakeHttp>(w));
+    CHECK(s->State() == "bad address", "state bad address: %s", s->State().c_str());
+    std::vector<NetAddress> stun;
+    CHECK(s->TakeStun(&stun) == -1, "bad address: stun -1");
+    s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    s->RequestTurn();
+    TurnCreds tc;
+    CHECK(s->TakeTurn(&tc) == -1, "bad address: turn -1");
+    s->Bye();
+    s->Linked();
+    s.reset();
+    CHECK(w->Count() == 0, "bad address: no requests");
+}
+
+static bool HasReq(FakeWorker& w, const std::string& path, bool post, std::string* body = nullptr,
+                   int64_t* t = nullptr) {
+    for (const auto& r : w.Log())
+        if (r.path == path && r.post == post) {
+            if (body)
+                *body = r.body;
+            if (t)
+                *t = r.t_ms;
+            return true;
+        }
+    return false;
+}
+static size_t CountRole(FakeWorker& w, const std::string& sid, const std::string& role, int64_t after_ms) {
+    size_t n = 0;
+    for (const auto& r : w.Log())
+        if (r.t_ms > after_ms && (r.path.rfind("/v1/s/" + sid + "/" + role, 0) == 0 || r.path == "/v1/turn"))
+            ++n;
+    return n;
+}
+
+static void TestByeLinked() {
+    const std::string token = "0123456789abcdef0123456789abcdef";
+    { // Bye: the request path and body, the peer sees it, nothing after it
+        auto w = std::make_shared<FakeWorker>();
+        const uint64_t nonce = 21;
+        const std::string sid = SessionId(nonce);
+        auto host = Internal::MakeWorkerSignalScaled(Cfg(nonce, false, "https://worker.test", token),
+                                                     std::make_unique<FakeHttp>(w), 10);
+        auto join = Internal::MakeWorkerSignalScaled(Cfg(nonce, true, "https://worker.test", token),
+                                                     std::make_unique<FakeHttp>(w), 10);
+        host->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        join->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 2, 2)}});
+        std::vector<Candidate> got;
+        CHECK(WaitFor([&] { return host->TakePeer(&got); }, 1500), "exchange before bye");
+        CHECK(!host->Peer().bye && host->Peer().known, "peer known, no bye yet");
+        join->Bye();
+        std::string body;
+        int64_t t_bye = 0;
+        CHECK(WaitFor([&] { return HasReq(*w, "/v1/s/" + sid + "/join/bye", true, &body, &t_bye); }, 1000),
+              "bye POST path");
+        const json j = json::parse(body, nullptr, false);
+        CHECK(j.is_object() && j["token"] == token, "bye body carries the token: %s", body.c_str());
+        CHECK(WaitFor([&] { return host->Peer().bye; }, 1000), "the peer's bye is surfaced");
+        CHECK(WaitFor([&] { return join->State() == "bye"; }, 500), "state bye: %s", join->State().c_str());
+        join->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 3, 3)}});
+        join->RequestTurn();
+        TurnCreds tc;
+        CHECK(join->TakeTurn(&tc) == -1, "turn after bye -> -1");
+        join->Linked(); // ignored after bye
+        SleepMs(300);   // 30 scaled seconds: polls and a heartbeat would have run
+        CHECK(CountRole(*w, sid, "join", t_bye) == 0, "no join request after bye");
+    }
+    { // Linked: request path, the peer sees it, polling and posting stop for good
+        auto w = std::make_shared<FakeWorker>();
+        const uint64_t nonce = 22;
+        const std::string sid = SessionId(nonce);
+        auto host = Internal::MakeWorkerSignalScaled(Cfg(nonce, false), std::make_unique<FakeHttp>(w), 10);
+        auto join = Internal::MakeWorkerSignalScaled(Cfg(nonce, true), std::make_unique<FakeHttp>(w), 10);
+        host->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        join->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 2, 2)}});
+        std::vector<Candidate> got;
+        CHECK(WaitFor([&] { return join->TakePeer(&got); }, 1500), "exchange before linked");
+        host->Linked();
+        std::string body;
+        int64_t t_link = 0;
+        CHECK(WaitFor([&] { return HasReq(*w, "/v1/s/" + sid + "/host/linked", true, &body, &t_link); }, 1000),
+              "linked POST path");
+        CHECK(body == "{}", "linked body without token: %s", body.c_str());
+        CHECK(WaitFor([&] { return join->Peer().linked; }, 1000), "linked surfaced to the peer");
+        CHECK(WaitFor([&] { return host->State() == "linked"; }, 500), "state linked");
+        host->Linked();
+        host->Bye(); // ignored after linked
+        host->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 9, 9)}});
+        SleepMs(300);
+        CHECK(CountRole(*w, sid, "host", t_link) == 0, "no host request after linked");
+        size_t linked_posts = 0;
+        for (const auto& r : w->Log())
+            linked_posts += r.path == "/v1/s/" + sid + "/host/linked";
+        CHECK(linked_posts == 1, "linked sent once");
+    }
+    { // Bye right before destruction still goes out; Bye on a not-set port is harmless
+        auto w = std::make_shared<FakeWorker>();
+        auto s = MakeWorkerSignal(Cfg(23, false), std::make_unique<FakeHttp>(w));
+        s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        s->Bye();
+        const auto t0 = Clock::now();
+        s.reset();
+        CHECK(HasReq(*w, "/v1/s/" + SessionId(23) + "/host/bye", true), "bye from the destructor path");
+        CHECK(MsSince(t0) < 500, "destructor with bye: %lld ms", (long long)MsSince(t0));
+        auto n = MakeWorkerSignal(Cfg(24, false, ""), std::make_unique<FakeHttp>(w));
+        n->Bye();
+        n->Linked();
+        CHECK(n->Peer().age_s == -1 && !n->Peer().known, "not set: peer unknown");
+    }
+}
+
+static void TestPeerAge() {
+    auto w = std::make_shared<FakeWorker>();
+    w->age_s = 50;
+    auto host = Internal::MakeWorkerSignalScaled(Cfg(25, false), std::make_unique<FakeHttp>(w), 10);
+    auto join = Internal::MakeWorkerSignalScaled(Cfg(25, true), std::make_unique<FakeHttp>(w), 10);
+    CHECK(host->Peer().age_s == -1 && !host->Peer().known, "age unknown at first");
+    host->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    join->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 2, 2)}});
+    CHECK(WaitFor([&] { return host->Peer().known; }, 1500), "peer known");
+    const auto p = host->Peer();
+    CHECK(p.age_s >= 50 && p.age_s < 60 && !p.bye && !p.linked, "age_s surfaced: %d", p.age_s);
+    // The Worker stops answering: age_s keeps counting locally.
+    w->Force(-1, 0, "");
+    SleepMs(200); // 20 scaled seconds
+    CHECK(host->Peer().age_s >= 65, "age_s grows without answers: %d", host->Peer().age_s);
+    CHECK(host->State() == "no answer", "state no answer: %s", host->State().c_str());
+}
+
+static void TestHeartbeat() {
+    auto w = std::make_shared<FakeWorker>();
+    const auto t0 = Clock::now();
+    {
+        std::lock_guard lk(w->mu);
+        w->t0 = t0;
+    }
+    auto s = Internal::MakeWorkerSignalScaled(Cfg(26, false), std::make_unique<FakeHttp>(w), 10);
+    s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    SleepMs(1050); // 105 scaled seconds: the first POST plus ~10 heartbeats
+    s.reset();
+    std::vector<int64_t> posts;
+    for (const auto& r : w->Log())
+        if (r.post)
+            posts.push_back(r.t_ms);
+    CHECK(posts.size() >= 8 && posts.size() <= 12, "heartbeat posts: %zu", posts.size());
+    int64_t min_gap = 1 << 30;
+    for (size_t i = 1; i < posts.size(); ++i)
+        min_gap = std::min(min_gap, posts[i] - posts[i - 1]);
+    CHECK(min_gap >= 90, "heartbeat every 10 scaled s (min gap %lld ms)", (long long)min_gap);
+    bool same = true;
+    for (const auto& r : w->Log())
+        if (r.post && r.body != w->Log()[0].body)
+            same = false;
+    CHECK(same, "heartbeat re-posts the same list");
+}
+
+static void TestClosedToday() {
+    auto w = std::make_shared<FakeWorker>();
+    w->Force(-1, 503, R"({"error":"closed_today","message":"The online lobby is closed for today.","retry_after_s":0})");
+    auto s = Internal::MakeWorkerSignalScaled(Cfg(27, true), std::make_unique<FakeHttp>(w), 10);
+    s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    s->RequestTurn();
+    CHECK(WaitFor([&] { return s->State() == "closed today"; }, 1000), "state closed today: %s", s->State().c_str());
+    TurnCreds tc;
+    CHECK(s->TakeTurn(&tc) == -1, "closed today: turn -1");
+    std::vector<NetAddress> stun;
+    CHECK(s->TakeStun(&stun) == 1 && !stun.empty(), "STUN keeps working");
+    const size_t n = w->Count();
+    s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 2, 1)}});
+    s->Bye();
+    SleepMs(300);
+    CHECK(w->Count() == n && n == 1, "no Worker request after closed_today (%zu)", w->Count());
+    s.reset();
+    CHECK(w->Count() == 1, "no bye either");
+    // closed_today on the TURN call
+    auto w2 = std::make_shared<FakeWorker>();
+    w2->Force(-1, 503, R"({"error":"closed_today","message":"x","retry_after_s":0})");
+    auto s2 = Internal::MakeWorkerSignalScaled(Cfg(28, true), std::make_unique<FakeHttp>(w2), 10);
+    s2->RequestTurn();
+    CHECK(WaitFor([&] { return s2->TakeTurn(&tc) == -1; }, 1000) && s2->State() == "closed today", "turn closed today");
+}
+
+static void TestUnavailable() {
+    const char* html = "<!DOCTYPE html><html><head><title>Worker exceeded resource limits</title></head>"
+                       "<body>Error 1027</body></html>";
+    for (int status : {503, 429, 530, 1027}) {
+        auto w = std::make_shared<FakeWorker>();
+        w->Force(1, status, html);
+        auto s = Internal::MakeWorkerSignalScaled(Cfg(29, false), std::make_unique<FakeHttp>(w), 10);
+        s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        CHECK(WaitFor([&] { return s->State() == "unavailable"; }, 1000), "%d html -> unavailable: %s", status,
+              s->State().c_str());
+        if (status == 503) {
+            SleepMs(450); // the back-off is 60 scaled s = 600 ms
+            CHECK(w->Count() == 1, "backed off (%zu requests)", w->Count());
+            CHECK(WaitFor([&] { return s->State() == "ok"; }, 1000), "retried after the back-off");
+            const auto log = w->Log();
+            if (log.size() >= 2)
+                CHECK(log[1].t_ms - log[0].t_ms >= 580, "60 s back-off: %lld ms", (long long)(log[1].t_ms - log[0].t_ms));
+        }
+    }
+    // A JSON 503 busy is not "unavailable".
+    auto w = std::make_shared<FakeWorker>();
+    w->Force(1, 503, R"({"error":"busy","message":"x","retry_after_s":2})");
+    auto s = Internal::MakeWorkerSignalScaled(Cfg(30, false), std::make_unique<FakeHttp>(w), 10);
+    s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    CHECK(WaitFor([&] { return s->State() == "busy"; }, 1000), "json 503 busy: %s", s->State().c_str());
+}
+
+static void TestToken() {
+    const std::string token = "fedcba9876543210fedcba9876543210";
+    auto w = std::make_shared<FakeWorker>();
+    w->turn_body = R"({"username":"u","credential":"c","ttl_s":3600,"urls":["turn:127.0.0.1:3478?transport=udp"]})";
+    auto s = Internal::MakeWorkerSignalScaled(Cfg(31, false, "https://worker.test", token),
+                                              std::make_unique<FakeHttp>(w), 10);
+    s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    s->RequestTurn();
+    TurnCreds tc;
+    CHECK(WaitFor([&] { return s->TakeTurn(&tc) != 0; }, 1000) && s->TakeTurn(&tc) == 1, "turn with token");
+    std::string post, turn;
+    CHECK(HasReq(*w, "/v1/s/" + SessionId(31) + "/host", true, &post) && HasReq(*w, "/v1/turn", true, &turn),
+          "requests made");
+    const json jp = json::parse(post, nullptr, false), jt = json::parse(turn, nullptr, false);
+    CHECK(jp.is_object() && jp["token"] == token && jp["cands"].size() == 1, "signal POST token: %s", post.c_str());
+    CHECK(jt.is_object() && jt["token"] == token && jt["sid"] == SessionId(31) && jt["role"] == "host",
+          "turn body token: %s", turn.c_str());
+    // No token: no "token" key in the signalling POST.
+    auto w2 = std::make_shared<FakeWorker>();
+    auto s2 = Internal::MakeWorkerSignalScaled(Cfg(32, false), std::make_unique<FakeHttp>(w2), 10);
+    s2->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    CHECK(WaitFor([&] { return HasReq(*w2, "/v1/s/" + SessionId(32) + "/host", true, &post); }, 1000) &&
+              post.find("token") == std::string::npos,
+          "no token key for join codes: %s", post.c_str());
+}
+
 // ------------------------------------------------------------------------------------------------ WinHTTP
 
 #ifdef _WIN32
@@ -536,6 +847,7 @@ struct TinyServer {
     std::thread th;
     std::vector<SOCKET> held; // connections never answered (/slow)
     std::string last_method, last_body, last_ctype;
+    std::vector<std::string> paths;
     std::mutex mu;
 
     bool Start() {
@@ -617,6 +929,7 @@ struct TinyServer {
             std::lock_guard lk(mu);
             last_method = method;
             last_body = req.substr(hdr_end + 4);
+            paths.push_back(path);
         }
         int status = 200;
         std::string body;
@@ -694,6 +1007,26 @@ static void TestWinHttp() {
         s.reset();
         CHECK(MsSince(t0) < 500, "cancel in-flight request: %lld ms", (long long)MsSince(t0));
     }
+    // Bye while a POST hangs: the POST is aborted, the bye goes out (and times out after 1.5 s here).
+    {
+        WorkerSignalConfig c = Cfg(12, true, base + "/never/");
+        auto s = MakeWorkerSignal(c, MakeSystemHttpClient());
+        s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        SleepMs(200);
+        t0 = Clock::now();
+        s->Bye();
+        s.reset();
+        const int64_t took_bye = MsSince(t0);
+        bool saw_bye = false;
+        {
+            std::lock_guard lk(srv.mu);
+            for (const auto& p : srv.paths)
+                saw_bye |= p == "/never/v1/s/" + SessionId(12) + "/join/bye";
+        }
+        CHECK(saw_bye, "bye reached the server after aborting the hung POST");
+        CHECK(took_bye >= 1300 && took_bye < 2300, "bye timeout 1.5 s, destructor bounded: %lld ms",
+              (long long)took_bye);
+    }
     srv.Stop();
 }
 #endif
@@ -710,6 +1043,13 @@ int main(int argc, char** argv) {
     TestTurn();
     TestNotSet();
     TestFastStop();
+    TestUrl();
+    TestByeLinked();
+    TestPeerAge();
+    TestHeartbeat();
+    TestClosedToday();
+    TestUnavailable();
+    TestToken();
 #ifdef _WIN32
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);

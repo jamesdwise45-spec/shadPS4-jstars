@@ -210,24 +210,56 @@ int RetryAfterS(const std::string& body) {
 
 } // namespace
 
-bool ParsePeerJson(const std::string& body, bool* has_peer, std::vector<Candidate>* cands) {
+namespace {
+
+// {peer: {bye?, cands, age_s?} | null, linked?}. cands may be missing only when bye is true.
+bool ParsePeerAnswer(const std::string& body, bool* has_peer, std::vector<Candidate>* cands,
+                     SignalPort::PeerInfo* info) {
     const json j = json::parse(body, nullptr, false);
     if (!j.is_object())
         return false;
     const auto it = j.find("peer");
     if (it == j.end())
         return false;
+    SignalPort::PeerInfo pi;
+    const auto linked = j.find("linked");
+    if (linked != j.end() && linked->is_boolean())
+        pi.linked = linked->get<bool>();
     if (it->is_null()) {
         *has_peer = false;
         cands->clear();
+        *info = pi;
         return true;
     }
-    std::vector<Candidate> v;
-    if (!ParseCands(*it, &v))
+    if (!it->is_object())
         return false;
+    pi.known = true;
+    const auto bye = it->find("bye");
+    if (bye != it->end() && bye->is_boolean())
+        pi.bye = bye->get<bool>();
+    const auto pl = it->find("linked");
+    if (pl != it->end() && pl->is_boolean() && pl->get<bool>())
+        pi.linked = true;
+    const auto age = it->find("age_s");
+    if (age != it->end() && age->is_number() && age->get<double>() >= 0)
+        pi.age_s = int(std::min(age->get<double>(), 1e6));
+    std::vector<Candidate> v;
+    if (it->find("cands") == it->end() && pi.bye) {
+        // a bye without a list
+    } else if (!ParseCands(*it, &v)) {
+        return false;
+    }
     *has_peer = true;
     *cands = std::move(v);
+    *info = pi;
     return true;
+}
+
+} // namespace
+
+bool ParsePeerJson(const std::string& body, bool* has_peer, std::vector<Candidate>* cands) {
+    SignalPort::PeerInfo info;
+    return ParsePeerAnswer(body, has_peer, cands, &info);
 }
 
 bool ParseTurnJson(const std::string& body, std::string* username, std::string* credential,
@@ -329,6 +361,101 @@ bool SplitHostPort(const std::string& text0, std::string* host, uint16_t* port, 
     return true;
 }
 
+bool ParseSignalUrl(const std::string& url, std::string* host_out, uint16_t* port_out, bool* https_out,
+                    std::string* path_out) {
+    if (url.empty() || url.size() > 512)
+        return false;
+    for (unsigned char c : url)
+        if (c <= 0x20 || c >= 0x7f || c == '?' || c == '#' || c == '@' || c == '\\' || c == '%')
+            return false;
+    const std::string lower = Lower(url);
+    bool https = false;
+    size_t at = 0;
+    if (lower.rfind("https://", 0) == 0) {
+        https = true;
+        at = 8;
+    } else if (lower.rfind("http://", 0) == 0) {
+        at = 7;
+    } else {
+        return false;
+    }
+    const size_t slash = url.find('/', at);
+    const std::string authority = url.substr(at, slash == std::string::npos ? std::string::npos : slash - at);
+    std::string path = slash == std::string::npos ? std::string() : url.substr(slash);
+    std::string host, port_text;
+    bool v6 = false;
+    if (!authority.empty() && authority[0] == '[') {
+        const size_t close = authority.find(']');
+        if (close == std::string::npos)
+            return false;
+        host = authority.substr(1, close - 1);
+        const std::string rest = authority.substr(close + 1);
+        if (!rest.empty()) {
+            if (rest[0] != ':')
+                return false;
+            port_text = rest.substr(1);
+            if (port_text.empty())
+                return false;
+        }
+        NetAddress a;
+        if (host.find(':') == std::string::npos || !ParseIp(host, &a) || !a.v6)
+            return false;
+        v6 = true;
+    } else {
+        const size_t colon = authority.find(':');
+        host = authority.substr(0, colon);
+        if (colon != std::string::npos) {
+            port_text = authority.substr(colon + 1);
+            if (port_text.empty())
+                return false;
+        }
+        if (host.empty() || host.size() > 253 || host.front() == '.' || host.back() == '.' ||
+            host.find("..") != std::string::npos)
+            return false;
+        for (char c : host)
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
+                return false;
+    }
+    host = Lower(host);
+    uint32_t port = https ? 443 : 80;
+    if (!port_text.empty()) {
+        if (port_text.size() > 5)
+            return false;
+        port = 0;
+        for (char c : port_text) {
+            if (c < '0' || c > '9')
+                return false;
+            port = port * 10 + uint32_t(c - '0');
+        }
+        if (port < 1 || port > 65535)
+            return false;
+    }
+    if (!https && !(host == "127.0.0.1" || host == "localhost" || (v6 && host == "::1")))
+        return false;
+    // Path prefix: [A-Za-z0-9._~-] segments, no "." / ".." segments, trailing slashes dropped.
+    while (!path.empty() && path.back() == '/')
+        path.pop_back();
+    if (!path.empty()) {
+        size_t i = 1;
+        while (i <= path.size()) {
+            const size_t next = std::min(path.find('/', i), path.size());
+            const std::string seg = path.substr(i, next - i);
+            if (seg.empty() || seg == "." || seg == "..")
+                return false;
+            for (char c : seg)
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                      c == '-' || c == '_' || c == '~'))
+                    return false;
+            i = next + 1;
+        }
+    }
+    *host_out = host;
+    *port_out = uint16_t(port);
+    *https_out = https;
+    *path_out = path;
+    return true;
+}
+
 std::vector<NetAddress> Resolve(const std::string& host, uint16_t port) {
     std::vector<NetAddress> v4, v6;
     if (host.empty())
@@ -381,7 +508,8 @@ namespace {
 class CancellableHttp {
 public:
     virtual ~CancellableHttp() = default;
-    virtual void Cancel() = 0;
+    virtual void Cancel() = 0;       // abort the in-flight request and refuse all later ones
+    virtual void AbortCurrent() = 0; // abort only the in-flight request (if any)
 };
 
 #ifdef _WIN32
@@ -428,6 +556,14 @@ std::string WinHttpErrorWord(DWORD e) {
 class WinHttpClient final : public HttpClient, public CancellableHttp {
 public:
     ~WinHttpClient() override { Cancel(); }
+
+    void AbortCurrent() override {
+        std::lock_guard lk(mu_);
+        if (active_) {
+            WinHttpCloseHandle(active_);
+            active_ = nullptr;
+        }
+    }
 
     void Cancel() override {
         std::lock_guard lk(mu_);
@@ -658,35 +794,94 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr int kSignalTimeoutMs = 5000;
+constexpr int kSignalTimeoutMs = 4000;
 constexpr int kTurnTimeoutMs = 8000;
+constexpr int kByeTimeoutMs = 1500;
+constexpr int kFinalWaitMs = 2000;      // the destructor waits this long for a pending bye / linked to go out
 constexpr int kTurnMaxRetryAfterS = 30;
+constexpr int kHeartbeatS = 10;         // re-POST of this PC's list, so the peer's age_s stays fresh
+constexpr int kUnavailableBackoffS = 60;
+
+enum class Answer { Ok, RateLimited, ClosedToday, Unavailable, Busy, Expired, Refused, NoAnswer, ServerError };
+
+// What an HTTP answer from the Worker means. retry_after_s is set for RateLimited / Busy.
+Answer Classify(const HttpResponse& r, int* retry_after_s) {
+    *retry_after_s = 0;
+    if (r.status == 0)
+        return Answer::NoAnswer;
+    if (r.status >= 1000 && r.status < 2000) // Cloudflare's own 1xxx errors
+        return Answer::Unavailable;
+    if (r.status >= 200 && r.status < 300)
+        return Answer::Ok;
+    const json j = json::parse(r.body, nullptr, false);
+    if (!j.is_object()) {
+        // A non-JSON page (Cloudflare's HTML error page: the free quota is used up, the Worker is down).
+        if (r.status == 429 || r.status >= 500)
+            return Answer::Unavailable;
+        return r.status == 404 || r.status == 410 ? Answer::Expired
+                                                  : (r.status < 500 ? Answer::Refused : Answer::ServerError);
+    }
+    std::string err;
+    if (const auto e = j.find("error"); e != j.end() && e->is_string())
+        err = e->get<std::string>();
+    if (r.status == 503 && err == "closed_today")
+        return Answer::ClosedToday;
+    if (r.status == 429) {
+        *retry_after_s = RetryAfterS(r.body);
+        return Answer::RateLimited;
+    }
+    if (r.status == 503) {
+        *retry_after_s = RetryAfterS(r.body);
+        return Answer::Busy;
+    }
+    if (r.status == 404 || r.status == 410)
+        return Answer::Expired;
+    if (r.status >= 400 && r.status < 500)
+        return Answer::Refused;
+    return Answer::ServerError;
+}
 
 class WorkerSignal final : public SignalPort {
 public:
     WorkerSignal(const WorkerSignalConfig& cfg, std::unique_ptr<HttpClient> http, int ms_per_second)
         : cfg_(cfg), http_(std::move(http)), unit_ms_(std::max(ms_per_second, 1)) {
-        while (!cfg_.base_url.empty() && cfg_.base_url.back() == '/')
-            cfg_.base_url.pop_back();
         sid_ = SessionId(cfg_.nonce);
         role_ = cfg_.joiner ? "join" : "host";
-        if (cfg_.base_url.empty() || !http_) {
-            state_ = "not set";
+        bool bad = false;
+        if (!cfg_.base_url.empty()) {
+            std::string host, path;
+            uint16_t port = 0;
+            bool https = false;
+            if (ParseSignalUrl(cfg_.base_url, &host, &port, &https, &path)) {
+                base_ = std::string(https ? "https://" : "http://") +
+                        (host.find(':') != std::string::npos ? "[" + host + "]" : host);
+                if (port != (https ? 443 : 80))
+                    base_ += ":" + std::to_string(port);
+                base_ += path;
+            } else {
+                bad = true;
+            }
+        }
+        if (base_.empty() || !http_) {
+            state_ = bad ? "bad address" : "not set";
             stun_result_ = -1;
             return;
         }
+        cancellable_ = dynamic_cast<CancellableHttp*>(http_.get());
         state_ = "starting";
         thread_ = std::thread([this] { Run(); });
     }
 
     ~WorkerSignal() override {
         {
-            std::lock_guard lk(mu_);
+            std::unique_lock lk(mu_);
+            if (final_kind_ != Final::None && !final_done_)
+                cv_.wait_for(lk, std::chrono::milliseconds(kFinalWaitMs), [this] { return final_done_; });
             stop_ = true;
         }
         cv_.notify_all();
-        if (auto* c = dynamic_cast<CancellableHttp*>(http_.get()))
-            c->Cancel();
+        if (cancellable_)
+            cancellable_->Cancel();
         if (thread_.joinable())
             thread_.join();
     }
@@ -696,6 +891,8 @@ public:
             return;
         {
             std::lock_guard lk(mu_);
+            if (final_kind_ != Final::None || closed_)
+                return;
             pending_pub_ = cands;
         }
         cv_.notify_all();
@@ -716,7 +913,7 @@ public:
             if (turn_requested_)
                 return;
             turn_requested_ = true;
-            if (!thread_.joinable())
+            if (!thread_.joinable() || final_kind_ != Final::None || closed_)
                 turn_result_ = -1;
         }
         cv_.notify_all();
@@ -743,7 +940,41 @@ public:
         return state_;
     }
 
+    void Bye() override { Finish(Final::Bye); }
+    void Linked() override { Finish(Final::Linked); }
+
+    PeerInfo Peer() const override {
+        std::lock_guard lk(mu_);
+        PeerInfo p = peer_info_;
+        if (p.age_s >= 0) {
+            const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - peer_info_at_).count();
+            p.age_s = int(std::min<int64_t>(int64_t(p.age_s) + ms / unit_ms_, 1'000'000));
+        }
+        return p;
+    }
+
 private:
+    enum class Final { None, Linked, Bye };
+
+    void Finish(Final kind) {
+        if (!thread_.joinable())
+            return;
+        {
+            std::lock_guard lk(mu_);
+            if (final_kind_ != Final::None)
+                return;
+            final_kind_ = kind;
+            pending_pub_.reset();
+            if (turn_requested_ && turn_result_ == 0)
+                turn_result_ = -1;
+            // Do not let a slow poll hold the bye back. (A request that is between our unlock and the client's own
+            // bookkeeping is not caught; it then ends by its timeout.)
+            if (in_flight_ && cancellable_)
+                cancellable_->AbortCurrent();
+        }
+        cv_.notify_all();
+    }
+
     Clock::duration Units(int64_t seconds) const { return std::chrono::milliseconds(seconds * unit_ms_); }
 
     Clock::duration Interval(Clock::time_point now) const {
@@ -752,7 +983,16 @@ private:
         return std::chrono::milliseconds(int64_t(Internal::PollIntervalMs(scaled_ms)) * unit_ms_ / 1000);
     }
 
-    std::string SignalUrl() const { return cfg_.base_url + "/v1/s/" + sid_ + "/" + role_; }
+    std::string SignalUrl() const { return base_ + "/v1/s/" + sid_ + "/" + role_; }
+
+    std::string PostBody(const std::vector<Candidate>& cands) const {
+        json j = json::parse(CandidatesJson(cands), nullptr, false);
+        if (!cfg_.token.empty())
+            j["token"] = cfg_.token;
+        return j.dump();
+    }
+
+    std::string TokenBody() const { return cfg_.token.empty() ? "{}" : json{{"token", cfg_.token}}.dump(); }
 
     // Called without the lock.
     void ResolveStun() {
@@ -766,14 +1006,29 @@ private:
         stun_result_ = stun_.empty() ? -1 : 1;
     }
 
+    // Lock held. Every Worker request stops for good.
+    void CloseToday() {
+        closed_ = true;
+        state_ = "closed today";
+        pending_pub_.reset();
+        if (turn_result_ == 0)
+            turn_result_ = -1;
+    }
+
     // Handles a signalling answer (POST or GET). Lock held.
     void OnSignalAnswer(const HttpResponse& r, Clock::time_point now, const std::vector<Candidate>* posted) {
-        if (r.status == 200) {
+        int retry_s = 0;
+        const Answer a = Classify(r, &retry_s);
+        if (a == Answer::Ok) {
             bool has = false;
             std::vector<Candidate> c;
-            if (ParsePeerJson(r.body, &has, &c)) {
+            PeerInfo pi;
+            if (ParsePeerAnswer(r.body, &has, &c, &pi)) {
                 state_ = "ok";
-                if (has && (!peer_seen_ || !SameList(c, peer_))) {
+                peer_info_ = pi;
+                peer_info_at_ = now;
+                const bool list_given = has && !(pi.bye && c.empty());
+                if (list_given && (!peer_seen_ || !SameList(c, peer_))) {
                     peer_ = std::move(c);
                     peer_seen_ = true;
                     peer_new_ = true;
@@ -787,43 +1042,57 @@ private:
             }
             return;
         }
-        // Not a 200: decide whether to retry the POST.
         bool requeue = posted != nullptr;
-        if (r.status == 0) {
+        switch (a) {
+        case Answer::NoAnswer:
             state_ = "no answer";
             backoff_until_ = now + Interval(now);
-        } else if (r.status == 429) {
+            break;
+        case Answer::RateLimited:
             state_ = "busy";
-            backoff_until_ = now + Units(RetryAfterS(r.body));
-        } else if (r.status == 503) {
+            backoff_until_ = now + Units(retry_s);
+            break;
+        case Answer::ClosedToday:
+            CloseToday();
+            requeue = false;
+            break;
+        case Answer::Unavailable:
+            state_ = "unavailable";
+            backoff_until_ = now + Units(kUnavailableBackoffS);
+            break;
+        case Answer::Busy:
             state_ = "busy";
-            backoff_until_ = now + std::max(Units(RetryAfterS(r.body)), Interval(now));
-        } else if (r.status == 404 || r.status == 410) {
-            // The session's lists expired on the Worker: publish ours again.
+            backoff_until_ = now + std::max(Units(retry_s), Interval(now));
+            break;
+        case Answer::Expired:
+            // The session's lists expired on the Worker: publish ours again (a POST should not 404: no loop).
             state_ = "expired";
-            if (!posted && published_) {
-                if (!pending_pub_)
-                    pending_pub_ = last_pub_;
-            }
+            if (!posted && published_ && !pending_pub_)
+                pending_pub_ = last_pub_;
             backoff_until_ = now + Interval(now);
-            if (posted)
-                requeue = false; // a POST should not 404; do not loop on it
-        } else if (r.status >= 400 && r.status < 500) {
+            requeue = false;
+            break;
+        case Answer::Refused:
             state_ = "refused"; // 400 bad_request, 403: retrying the same list will not help
             requeue = false;
-        } else {
+            break;
+        case Answer::ServerError:
+        case Answer::Ok:
             state_ = "server error";
             backoff_until_ = now + Interval(now);
+            break;
         }
-        if (requeue && !pending_pub_)
+        if (requeue && !pending_pub_ && final_kind_ == Final::None)
             pending_pub_ = *posted; // a newer Publish wins
     }
 
     void DoTurn() {
-        const std::string body = json{{"sid", sid_}, {"role", role_}}.dump();
-        const HttpResponse r = http_->Request(cfg_.base_url + "/v1/turn", body, kTurnTimeoutMs);
+        const std::string body = json{{"sid", sid_}, {"role", role_}, {"token", cfg_.token}}.dump();
+        const HttpResponse r = http_->Request(base_ + "/v1/turn", body, kTurnTimeoutMs);
         const auto now = Clock::now();
-        if (r.status == 200) {
+        int retry_s = 0;
+        const Answer a = Classify(r, &retry_s);
+        if (a == Answer::Ok) {
             std::string user, cred;
             std::vector<std::string> urls;
             TurnCreds creds;
@@ -839,10 +1108,10 @@ private:
                         if (stop_)
                             return;
                     }
-                    for (const auto& a : Resolve(host, port)) {
-                        auto& list = a.v6 ? v6 : v4;
-                        if (std::find(list.begin(), list.end(), a) == list.end())
-                            list.push_back(a);
+                    for (const auto& addr : Resolve(host, port)) {
+                        auto& list = addr.v6 ? v6 : v4;
+                        if (std::find(list.begin(), list.end(), addr) == list.end())
+                            list.push_back(addr);
                     }
                 }
                 creds.username = std::move(user);
@@ -851,6 +1120,8 @@ private:
                 creds.servers.insert(creds.servers.end(), v6.begin(), v6.end());
             }
             std::lock_guard lk(mu_);
+            if (turn_result_ != 0)
+                return; // Bye / Linked meanwhile
             if (!creds.servers.empty()) {
                 turn_ = std::move(creds);
                 turn_result_ = 1;
@@ -860,13 +1131,46 @@ private:
             return;
         }
         std::lock_guard lk(mu_);
-        if (r.status == 429) {
-            const int s = RetryAfterS(r.body);
-            backoff_until_ = now + Units(s);
-            if (s <= kTurnMaxRetryAfterS)
-                return; // try again after the wait
+        if (a == Answer::ClosedToday) {
+            CloseToday();
+            return;
         }
-        turn_result_ = -1;
+        if (a == Answer::RateLimited) {
+            backoff_until_ = now + Units(retry_s);
+            if (retry_s <= kTurnMaxRetryAfterS)
+                return; // try again after the wait
+        } else if (a == Answer::Unavailable) {
+            state_ = "unavailable";
+            backoff_until_ = now + Units(kUnavailableBackoffS);
+        }
+        if (turn_result_ == 0)
+            turn_result_ = -1;
+    }
+
+    // Lock held on entry and exit.
+    void SendFinal(std::unique_lock<std::mutex>& lk) {
+        const Final kind = final_kind_;
+        if (closed_) {
+            final_done_ = true;
+            cv_.notify_all();
+            return;
+        }
+        in_flight_ = true;
+        lk.unlock();
+        const HttpResponse r = http_->Request(SignalUrl() + (kind == Final::Bye ? "/bye" : "/linked"), TokenBody(),
+                                              kind == Final::Bye ? kByeTimeoutMs : kSignalTimeoutMs);
+        lk.lock();
+        in_flight_ = false;
+        final_done_ = true;
+        int retry_s = 0;
+        const Answer a = Classify(r, &retry_s);
+        if (a == Answer::Ok)
+            state_ = kind == Final::Bye ? "bye" : "linked";
+        else if (a == Answer::ClosedToday)
+            CloseToday();
+        else if (r.status == 0)
+            state_ = "no answer";
+        cv_.notify_all();
     }
 
     void Run() {
@@ -874,51 +1178,72 @@ private:
         ResolveStun();
         std::unique_lock lk(mu_);
         Clock::time_point next_poll = Clock::time_point::max();
+        Clock::time_point last_post{};
         while (!stop_) {
-            const auto now = Clock::now();
-            if (now < backoff_until_) {
-                cv_.wait_until(lk, backoff_until_, [&] { return stop_; });
+            if (final_kind_ != Final::None && !final_done_) {
+                SendFinal(lk); // ignores a 429 wait: best effort, once
                 continue;
             }
+            if (closed_ || final_done_) {
+                cv_.wait(lk, [this] { return stop_; });
+                continue;
+            }
+            const auto now = Clock::now();
+            if (now < backoff_until_) {
+                cv_.wait_until(lk, backoff_until_, [this] { return stop_ || final_kind_ != Final::None; });
+                continue;
+            }
+            if (published_ && !pending_pub_ && now >= last_post + Units(kHeartbeatS))
+                pending_pub_ = last_pub_; // heartbeat
             if (pending_pub_) {
                 const std::vector<Candidate> cands = std::move(*pending_pub_);
                 pending_pub_.reset();
+                in_flight_ = true;
+                last_post = now;
                 lk.unlock();
-                const HttpResponse r = http_->Request(SignalUrl(), CandidatesJson(cands), kSignalTimeoutMs);
+                const HttpResponse r = http_->Request(SignalUrl(), PostBody(cands), kSignalTimeoutMs);
                 lk.lock();
+                in_flight_ = false;
                 const auto t = Clock::now();
                 OnSignalAnswer(r, t, &cands);
                 next_poll = t + Interval(t); // the POST answer counts as a poll
                 continue;
             }
             if (turn_requested_ && turn_result_ == 0) {
+                in_flight_ = true;
                 lk.unlock();
                 DoTurn();
                 lk.lock();
+                in_flight_ = false;
                 continue;
             }
             if (published_ && now >= next_poll) {
+                in_flight_ = true;
                 lk.unlock();
                 const HttpResponse r = http_->Request(SignalUrl(), {}, kSignalTimeoutMs);
                 lk.lock();
+                in_flight_ = false;
                 const auto t = Clock::now();
                 OnSignalAnswer(r, t, nullptr);
                 next_poll = t + Interval(t);
                 continue;
             }
-            const auto wake = published_ ? next_poll : Clock::time_point::max();
-            auto ready = [&] { return stop_ || pending_pub_.has_value() || (turn_requested_ && turn_result_ == 0); };
-            if (wake == Clock::time_point::max())
+            auto ready = [this] {
+                return stop_ || pending_pub_.has_value() || (turn_requested_ && turn_result_ == 0) ||
+                       final_kind_ != Final::None;
+            };
+            if (!published_)
                 cv_.wait(lk, ready);
             else
-                cv_.wait_until(lk, wake, ready);
+                cv_.wait_until(lk, std::min(next_poll, last_post + Units(kHeartbeatS)), ready);
         }
     }
 
     WorkerSignalConfig cfg_;
     std::unique_ptr<HttpClient> http_;
+    CancellableHttp* cancellable_ = nullptr;
     const int64_t unit_ms_;
-    std::string sid_, role_;
+    std::string base_, sid_, role_;
     Clock::time_point start_{};
 
     mutable std::mutex mu_;
@@ -928,14 +1253,20 @@ private:
     std::optional<std::vector<Candidate>> pending_pub_;
     std::vector<Candidate> last_pub_;
     bool published_ = false;
+    bool in_flight_ = false;
     std::vector<Candidate> peer_;
     bool peer_seen_ = false, peer_new_ = false;
+    PeerInfo peer_info_;
+    Clock::time_point peer_info_at_{};
     bool turn_requested_ = false;
     int turn_result_ = 0;
     TurnCreds turn_;
     int stun_result_ = 0;
     std::vector<NetAddress> stun_;
     Clock::time_point backoff_until_{};
+    Final final_kind_ = Final::None;
+    bool final_done_ = false;
+    bool closed_ = false;
 
     std::thread thread_; // last: started after every member above exists
 };

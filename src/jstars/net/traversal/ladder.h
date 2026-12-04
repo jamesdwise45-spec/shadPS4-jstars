@@ -39,6 +39,10 @@ struct LadderConfig {
     int64_t settle_us = 250'000;          // after the first answer, wait this long for faster paths
     int64_t nominate_us = 1'000'000;      // joiner: nominate this long at most, then go anyway
     int64_t linger_us = 300'000;          // host: keep answering this long after the nomination
+    // Lobby sessions (both roles) and joiners: give up when the Worker says the other PC said bye or has not posted
+    // for 45 s. A join-code host keeps waiting instead (a friend may try the same code again).
+    bool give_up_on_peer_loss = false;
+    int64_t hard_cap_us = 0;              // give up after this whatever happens (lobby: 4 minutes; 0 = none)
 };
 
 struct PathReport {

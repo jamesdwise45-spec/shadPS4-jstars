@@ -408,7 +408,7 @@ struct Ladder::Impl {
                 tc.username = creds.username;
                 tc.password = creds.credential;
                 turn = std::make_unique<TurnClient>(
-                    tc, [this](const NetAddress& to, const uint8_t* p, size_t n) { send(to, p, n); });
+                    tc, [fn = send](const NetAddress& to, const uint8_t* p, size_t n) { fn(to, p, n); }); // outlives the ladder (TakeTurn)
                 turn->Start(now);
                 relay_state = 2;
             }
@@ -567,6 +567,21 @@ void Ladder::Step(int64_t now_us) {
             d.result.rtt_us = keep.rtt_us;
         }
         return;
+    }
+    if (d.chosen < 0 && d.cfg.hard_cap_us > 0 && now_us - d.start >= d.cfg.hard_cap_us) {
+        d.Finish(false, now_us, "The other player could not start the match in time.");
+        return;
+    }
+    if (d.sig != nullptr && d.chosen < 0 && d.cfg.give_up_on_peer_loss) {
+        const SignalPort::PeerInfo pi = d.sig->Peer();
+        if (pi.bye) {
+            d.Finish(false, now_us, "The other player left before the match started.");
+            return;
+        }
+        if (pi.known && pi.age_s > 45) {
+            d.Finish(false, now_us, "The other player's game stopped answering before the match started.");
+            return;
+        }
     }
     if (d.sig != nullptr) {
         std::vector<Candidate> peer;
