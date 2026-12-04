@@ -166,6 +166,11 @@ bool LoadFightStateList(const std::string& value, std::string& text, std::string
             canon.push_back(c);
         }
     }
+    if (!builtin) {
+        // A file: hand out the CR-free text, so everything digested from it (the label here, the manifest's region
+        // list hash, the parsed list) is the same for a CRLF copy and an LF copy. The builtin text is used as is.
+        text = canon;
+    }
     label = (builtin ? "builtin-" + std::string(FightState::kBuiltinName) + "-" : std::string("file-")) +
             Hex32(Fnv64(canon));
     return true;
@@ -238,6 +243,20 @@ std::string BuildLabel(const std::string& build_json, const std::string& scm_rev
         }
     }
     return "dev-" + scm_rev.substr(0, std::min<size_t>(7, scm_rev.size()));
+}
+
+std::string BuildLabelInDir(const std::string& exe_dir, const std::string& scm_rev) {
+    std::string text;
+    if (!exe_dir.empty()) {
+        const std::filesystem::path p =
+            std::filesystem::path(std::u8string(exe_dir.begin(), exe_dir.end())) / "BUILD.json";
+        if (std::ifstream in(p, std::ios::binary); in) {
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            text = ss.str();
+        }
+    }
+    return BuildLabel(text, scm_rev);
 }
 
 } // namespace JStars::Net::Profile

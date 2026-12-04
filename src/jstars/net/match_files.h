@@ -18,8 +18,11 @@
 // Standard library only (host-testable); the recorder is fed from the netplay thread and written once at the end.
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -75,7 +78,9 @@ public:
     void Total(const std::string& name, const std::string& value);
 
     /// Writes every file into `dir` (created if missing; the report is named after the local time). Once: later
-    /// calls return true and do nothing. Files with nothing to say (no frames recorded) are left out.
+    /// calls return true and do nothing. Files with nothing to say (no frames recorded) are left out. Each file is
+    /// written as "<name>.part" and then renamed, so a process killed mid-write never leaves a cut-short file under
+    /// the real name. netplay.json (small) goes first. Not thread-safe: the caller serialises (WriteGate).
     bool Write(const std::string& dir, const EndFacts& end, std::string* err = nullptr);
     bool Written() const { return written_; }
     std::vector<std::string> WrittenFiles() const { return files_; }
@@ -103,6 +108,45 @@ private:
     std::vector<std::string> notes_;
     std::vector<std::pair<std::string, std::string>> totals_;
     std::vector<std::string> files_;
+};
+
+/// Who writes the session files (once per process) and how the exit path waits for that writer. The game thread
+/// (match end) and the main thread (window closed) can both reach the end; the first to Claim() writes and then calls
+/// Done(), the other one returns at once. Before the process exits, WaitDone() gives a writer already busy on another
+/// thread a bounded time to finish.
+class WriteGate {
+public:
+    /// True for the first caller only; that caller writes and then calls Done().
+    bool Claim() {
+        std::lock_guard lk(m_);
+        if (claimed_) {
+            return false;
+        }
+        claimed_ = true;
+        return true;
+    }
+    void Done() {
+        {
+            std::lock_guard lk(m_);
+            done_ = true;
+        }
+        cv_.notify_all();
+    }
+    bool Claimed() const {
+        std::lock_guard lk(m_);
+        return claimed_;
+    }
+    /// True when nobody claimed the gate or the writer has finished; false when the writer is still busy after
+    /// `timeout`.
+    bool WaitDone(std::chrono::milliseconds timeout) {
+        std::unique_lock lk(m_);
+        return cv_.wait_for(lk, timeout, [this] { return !claimed_ || done_; });
+    }
+
+private:
+    mutable std::mutex m_;
+    std::condition_variable cv_;
+    bool claimed_ = false, done_ = false;
 };
 
 /// The session folder: JSTARS_SESSION_DIR when set (the launcher's folder for this game start), else

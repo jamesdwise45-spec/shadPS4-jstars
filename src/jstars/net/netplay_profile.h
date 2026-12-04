@@ -70,7 +70,8 @@ bool TesterActive(const GetEnvFn& get);
 
 /// The text of the list a JSTARS_FIGHTSTATE value names: "builtin:v102" (or "builtin") = the list in the exe, else a
 /// file path (UTF-8). `label` = "builtin-v102-xxxxxxxx" or "file-xxxxxxxx" (FNV of the text, CR ignored): what the
-/// handshake compares. False with a plain `err` when the value is empty or the file can't be read.
+/// handshake compares. A file's `text` comes back with CR removed (line endings normalised), so a CRLF copy and an LF
+/// copy give the same text and digests. False with a plain `err` when the value is empty or the file can't be read.
 bool LoadFightStateList(const std::string& value, std::string& text, std::string& label, std::string& err);
 
 // ---- what both PCs compare ----
@@ -87,5 +88,9 @@ uint64_t Fnv64(const std::string& text);
 /// The build label shown to players ("tb1-1a2b3c4"): "build_id" from the release's BUILD.json text, else
 /// "dev-" + the first 7 characters of the source revision.
 std::string BuildLabel(const std::string& build_json, const std::string& scm_rev);
+
+/// BuildLabel of the BUILD.json in `exe_dir` (UTF-8; the folder of the running exe, not the working directory, so a
+/// shortcut with another "Start in" gets the same label). Missing or unreadable file: the "dev-" fallback.
+std::string BuildLabelInDir(const std::string& exe_dir, const std::string& scm_rev);
 
 } // namespace JStars::Net::Profile

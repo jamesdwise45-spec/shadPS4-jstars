@@ -4,14 +4,19 @@
 // match_files_test.cpp -- the session files a netplay match leaves for the support bundle: names the bundle script
 // looks for, netplay.json fields it reads (session_id, side), the match report's session_id/side lines, the
 // inputs.bin layout and size cap, checksums.csv, handshake.log (no eboot hash, no address), write-once, the session
-// folder choice.
+// folder choice, whole-file writes (.part + rename), the one-writer gate and the bounded exit wait, the eboot check
+// skipped when a hash is unknown.
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "jstars/net/match_files.h"
 #include "jstars/netcore/tests/check.h"
@@ -171,6 +176,90 @@ int main(int argc, char** argv) {
                   fs::exists(fs::path(d2) / "handshake.log"),
               "only what exists");
         CHECK(ReadAll(fs::path(d2) / "handshake.log").find("other PC: no answer") != std::string::npos, "no answer");
+    }
+
+    // files go in whole: no ".part" left over; a stale .part and an older, longer file are replaced
+    {
+        bool part_left = false;
+        for (const auto& de : fs::directory_iterator(dir))
+            part_left = part_left || de.path().extension() == ".part";
+        CHECK(!part_left, "no .part file left after a write");
+        const std::string d3 = work + "/sessions/replace";
+        fs::create_directories(d3);
+        std::ofstream(fs::path(d3) / "netplay.json.part", std::ios::binary) << "{\"cut short";
+        std::ofstream(fs::path(d3) / "netplay.json", std::ios::binary) << std::string(100000, 'x');
+        MatchFiles::Recorder again;
+        again.Begin(f);
+        again.Input(0, Netcore::InputFrame{});
+        CHECK(again.Write(d3, e, &err), "write over old files: %s", err.c_str());
+        CHECK(ReadAll(fs::path(d3) / "netplay.json") == again.NetplayJson(e), "old netplay.json replaced whole");
+        CHECK(!fs::exists(fs::path(d3) / "netplay.json.part"), "stale .part replaced");
+    }
+
+    // eboot hash unknown on one PC: the log says the check was skipped, not that the files differ
+    {
+        MatchFiles::Recorder u;
+        u.Begin(f);
+        HandshakeInfo unknown = remote;
+        unknown.eboot_sha256 = kEbootUnknown;
+        u.Handshake(local, &unknown, "");
+        const std::string hlu = u.HandshakeLog();
+        CHECK(hlu.find("check skipped") != std::string::npos && hlu.find("game files differ") == std::string::npos &&
+                  hlu.find("other PC eboot hash: unknown") != std::string::npos,
+              "unknown eboot hash logged as skipped");
+    }
+
+    // exit path (N1): the game thread and the main thread both reach the end; only one writes, and the main thread
+    // waits (bounded) for that writer before the process exits, so the files are complete.
+    {
+        MatchFiles::WriteGate idle;
+        CHECK(idle.WaitDone(std::chrono::milliseconds(0)), "nobody claimed: no wait");
+
+        MatchFiles::WriteGate g;
+        std::atomic<int> winners{0};
+        std::vector<std::thread> ts;
+        for (int i = 0; i < 8; ++i)
+            ts.emplace_back([&] { winners += g.Claim() ? 1 : 0; });
+        for (auto& t : ts)
+            t.join();
+        CHECK(winners.load() == 1 && g.Claimed(), "exactly one writer claims (%d)", winners.load());
+        CHECK(!g.WaitDone(std::chrono::milliseconds(30)), "busy writer: the wait times out (bounded)");
+        g.Done();
+        CHECK(g.WaitDone(std::chrono::milliseconds(0)), "done: no wait");
+
+        // a big match written on a "game thread" while the "main thread" closes the window
+        MatchFiles::Recorder big;
+        big.Begin(f);
+        for (Netcore::Frame fr = 0; fr < Netcore::Frame(MatchFiles::kMaxInputFrames); ++fr) {
+            big.Input(fr, Netcore::InputFrame{});
+            big.Checksum(fr, uint64_t(fr) * 0x9e3779b97f4a7c15ull, nullptr, 0);
+        }
+        MatchFiles::WriteGate gate;
+        const std::string d4 = work + "/sessions/exit";
+        std::atomic<bool> started{false};
+        bool wrote = false;
+        std::thread game([&] {
+            if (gate.Claim()) {
+                started = true;
+                wrote = big.Write(d4, e, nullptr);
+                gate.Done();
+            }
+        });
+        while (!started.load())
+            std::this_thread::yield();
+        const bool main_claimed = gate.Claim(); // OnExit's EndMatchFiles: the game thread already writes
+        const bool finished = gate.WaitDone(std::chrono::milliseconds(2000));
+        // what the process sees right after the wait (quick_exit would follow here)
+        const auto bin = big.InputsBin();
+        std::error_code fec;
+        const bool inputs_whole = fs::exists(fs::path(d4) / "inputs.bin", fec) &&
+                                  fs::file_size(fs::path(d4) / "inputs.bin", fec) == bin.size();
+        const bool csv_whole = ReadAll(fs::path(d4) / "checksums.csv") == big.ChecksumsCsv();
+        game.join();
+        CHECK(!main_claimed, "main thread does not write a second time");
+        CHECK(finished && wrote, "main thread waited for the writer");
+        CHECK(inputs_whole && csv_whole, "files complete when the wait returns (inputs.bin %zu bytes)", bin.size());
+        RESULT("match_files_exit_wait_inputs_bytes", "%zu", bin.size());
     }
 
     // folder choice and JSON escaping

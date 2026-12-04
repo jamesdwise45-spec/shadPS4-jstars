@@ -90,7 +90,8 @@ enum class Phase { Setup, Linked, Ended, Off };
 
 struct State {
     Options opt;
-    Phase phase = Phase::Setup;
+    // Read by the main thread at exit (OnExit) while the game thread moves it on.
+    std::atomic<Phase> phase{Phase::Setup};
     UdpTransport udp;
     std::unique_ptr<HostLoop> loop;
     Netcore::InputFrame current{}; // inputs of the frame being simulated
@@ -127,11 +128,21 @@ struct State {
     u64 diverge_from = 0, diverge_to = UINT64_MAX;
     u64 media_windows_logged = 0;
     // Session files (match_files.h) and the on-screen line.
+    // rec is fed from the game thread and written by whichever thread ends the match first (game thread at the end of
+    // the match, main thread when the window is closed); rec_mutex covers every use after Begin (taken after
+    // loop_mutex when both are held). files_gate: one writer, and the exit path waits for it.
     MatchFiles::Recorder rec;
+    std::mutex rec_mutex;
+    MatchFiles::WriteGate files_gate;
+    // Set (release) once `loop` exists; the main thread checks it (acquire) before touching loop or rec at exit.
+    std::atomic<bool> loop_ready{false};
     std::string fightstate_label;
     s64 last_overlay_us = 0;
-    bool files_done = false;
+    bool eboot_note_logged = false;
 };
+
+// How long the exit path waits for a session-file writer busy on the game thread.
+constexpr auto kExitFilesWait = std::chrono::milliseconds(2000);
 
 thread_local bool tl_boundary = false;
 thread_local int tl_player = -1;
@@ -488,7 +499,9 @@ void FillMatchInfo(State& s, HandshakeInfo& info, HostLoopConfig& lc) {
         LOG_INFO(Lib_Pad, "jstars netplay: game file hash computed in {} ms (compared with the other PC, not logged)",
                  (NowUs() - t0) / 1000);
     } else {
-        LOG_WARNING(Lib_Pad, "jstars netplay: could not hash this PC's eboot.bin; the game file check is off");
+        info.eboot_sha256 = kEbootUnknown; // sent as "unknown": the other PC skips the game file check
+        LOG_WARNING(Lib_Pad, "jstars netplay: could not hash this PC's eboot.bin; sending 'unknown', so the game file "
+                             "check is skipped for this match");
     }
     s.fightstate_label = "none";
     if (s.opt.window > 0) {
@@ -516,7 +529,24 @@ void BeginMatchFiles(State& s, const HandshakeInfo& info) {
     f.config_text = info.config_text;
     f.window = s.opt.window;
     f.players = 2;
+    std::lock_guard lk(s.rec_mutex);
     s.rec.Begin(f);
+}
+
+// Once, when the match runs: say so in the log when the game file check was skipped because a PC sent "unknown".
+// Called with loop_mutex held.
+void LogEbootCheck(State& s) {
+    if (s.eboot_note_logged || !s.loop) {
+        return;
+    }
+    s.eboot_note_logged = true;
+    const Handshake& hs = s.loop->GetHandshake();
+    const bool mine = EbootKnown(hs.Local().eboot_sha256);
+    const bool theirs = hs.HaveRemote() && EbootKnown(hs.Remote().eboot_sha256);
+    if (!mine || !theirs) {
+        LOG_WARNING(Lib_Pad, "jstars netplay: game file check skipped: the eboot hash is unknown on {}",
+                    !mine && !theirs ? "both PCs" : !mine ? "this PC" : "the other PC");
+    }
 }
 
 // After every Run: the newly confirmed inputs and finalized checksums into the recorder, and the status line.
@@ -525,8 +555,16 @@ void RecordFrames(State& s) {
     {
         std::lock_guard lk(s.loop_mutex);
         const Netcore::Session* ses = s.loop ? s.loop->GetSession() : nullptr;
-        if (ses == nullptr || !s.rec.Begun()) {
+        if (ses == nullptr) {
             return;
+        }
+        LogEbootCheck(s);
+        if (s.files_gate.Claimed()) {
+            return; // files already being written: nothing more goes in
+        }
+        std::lock_guard rk(s.rec_mutex);
+        if (!s.rec.Begun() || s.files_gate.Claimed()) {
+            return; // not begun, or claimed by the other thread meanwhile
         }
         const Netcore::Frame conf = ses->ConfirmedFrame();
         for (Netcore::Frame f = std::max<Netcore::Frame>(s.rec.LastInput() + 1, conf - 64); f <= conf; ++f) {
@@ -566,14 +604,30 @@ std::string EndLine(const EndInfo& e) {
     }
 }
 
-// Once per process: the session files (netplay.json, report, checksums.csv, inputs.bin, handshake.log).
+// Once per process: the session files (netplay.json, report, checksums.csv, inputs.bin, handshake.log). Game thread
+// (match end) or main thread (window closed), whichever comes first; the other returns at once (OnExit then waits).
 void EndMatchFiles(State& s, const EndInfo& e) {
-    if (s.files_done || !s.rec.Begun() || !s.loop) {
+    if (!s.loop_ready.load(std::memory_order_acquire)) {
         return;
     }
-    s.files_done = true;
+    {
+        std::lock_guard rk(s.rec_mutex);
+        if (!s.rec.Begun()) {
+            return;
+        }
+    }
+    if (!s.files_gate.Claim()) {
+        return;
+    }
+    struct DoneOnExit {
+        MatchFiles::WriteGate& g;
+        ~DoneOnExit() {
+            g.Done();
+        }
+    } done{s.files_gate};
     {
         std::lock_guard lk(s.loop_mutex);
+        std::lock_guard rk(s.rec_mutex);
         const Handshake& hs = s.loop->GetHandshake();
         s.rec.Handshake(hs.Local(), hs.HaveRemote() ? &hs.Remote() : nullptr,
                         e.kind == EndKind::Refused || e.kind == EndKind::Timeout ? e.message : std::string());
@@ -603,14 +657,18 @@ void EndMatchFiles(State& s, const EndInfo& e) {
     }
     ef.local_value = e.local_value;
     ef.remote_value = e.remote_value;
-    const std::string dir = MatchFiles::SessionDir(Env("JSTARS_SESSION_DIR"), Glue::UserDir(), Glue::LocalStamp(),
-                                                   s.rec.GetFacts().side);
-    std::string err;
-    if (s.rec.Write(dir, ef, &err)) {
-        std::string names;
+    std::string err, names;
+    bool ok;
+    {
+        std::lock_guard rk(s.rec_mutex);
+        const std::string dir = MatchFiles::SessionDir(Env("JSTARS_SESSION_DIR"), Glue::UserDir(),
+                                                       Glue::LocalStamp(), s.rec.GetFacts().side);
+        ok = s.rec.Write(dir, ef, &err);
         for (const auto& n : s.rec.WrittenFiles()) {
             names += (names.empty() ? "" : ", ") + n;
         }
+    }
+    if (ok) {
         LOG_INFO(Lib_Pad, "jstars netplay: match files written to the session folder: {}", names);
     } else {
         LOG_WARNING(Lib_Pad, "jstars netplay: match files: {}", err);
@@ -768,10 +826,14 @@ bool SetupLink(State& s) {
     }
     // Sync check: needs the fight-state region list; until then only the inputs are compared.
     lc.disconnect_ms = 8000; // the other copy may be busy loading for a few seconds
-    s.loop = std::make_unique<HostLoop>(lc, s.udp, std::move(hooks));
-    if (s.pred_limit >= 0) {
-        s.loop->SetPredictionLimit(s.pred_limit);
+    {
+        std::lock_guard lk(s.loop_mutex);
+        s.loop = std::make_unique<HostLoop>(lc, s.udp, std::move(hooks));
+        if (s.pred_limit >= 0) {
+            s.loop->SetPredictionLimit(s.pred_limit);
+        }
     }
+    s.loop_ready.store(true, std::memory_order_release);
     // Keeps answering the other PC while this game is not reading the pad (loading, saving),
     // so a long load is not mistaken for a lost connection.
     s.keepalive = std::thread([&s] {
@@ -1533,10 +1595,10 @@ void OnExit() {
         return;
     }
     auto& s = Get();
-    if (!s.loop) {
+    if (!s.loop_ready.load(std::memory_order_acquire)) {
         return;
     }
-    if (s.phase == Phase::Linked) {
+    if (s.phase.load() == Phase::Linked) {
         // The player closed the window mid-match: tell the other PC (it ends there at once instead of waiting for
         // the link to time out), and keep the files of this side.
         {
@@ -1556,7 +1618,14 @@ void OnExit() {
         std::lock_guard lk(s.loop_mutex);
         e = s.loop->End();
     }
+    // Writes the files here unless the game thread got there first (its next tick after Quit ends the match too);
+    // then wait for that writer before the process quick_exits. Files are renamed into place only when complete, so
+    // even a writer cut off after the wait leaves no short file under a real name.
     EndMatchFiles(s, e);
+    if (!s.files_gate.WaitDone(kExitFilesWait)) {
+        LOG_WARNING(Lib_Pad, "jstars netplay: the match files were still being written after {} ms; closing anyway",
+                    kExitFilesWait.count());
+    }
 }
 
 std::string StatusLine() {

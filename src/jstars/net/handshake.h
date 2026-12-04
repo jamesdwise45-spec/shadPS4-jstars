@@ -29,13 +29,20 @@ inline constexpr size_t kMaxConfigText = 255;
 
 enum class Role : uint8_t { Host = 0, Join = 1 };
 
+// The eboot hash a PC sends when it could not compute its own (module not found, file unreadable): all zero, which no
+// real SHA-256 is. A PC sending it is not refused on the game file check; the check is skipped for the pair (logged).
+inline constexpr std::array<uint8_t, 32> kEbootUnknown{};
+inline bool EbootKnown(const std::array<uint8_t, 32>& h) {
+    return h != kEbootUnknown;
+}
+
 struct HandshakeInfo {
     Role role = Role::Host;
     uint8_t core_protocol = 0;          // Netcore::kProtocolVersion
     uint64_t build_id = 0;              // fork build word
     std::string build_label;            // shown in the refusal text, e.g. "tb1-1a2b3c4" (<= 31 printable ASCII)
     uint32_t game_version = 0;          // 102 = v1.02
-    std::array<uint8_t, 32> eboot_sha256{};
+    std::array<uint8_t, 32> eboot_sha256{}; // kEbootUnknown when this PC could not hash its eboot
     uint64_t config_digest = 0;         // settings that change the simulation
     // The same settings as "key=value" words separated by spaces (netplay_profile.h ConfigText), so a refusal can name
     // the one that differs. Optional trailing field of the Hello (<= kMaxConfigText printable ASCII); "" = not sent.

@@ -37,13 +37,32 @@ std::string GameVersionText(uint32_t v) {
     return b;
 }
 
+// Writes "<p>.part", then renames it to p: a process killed mid-write leaves at most a .part file, never a cut-short
+// file under the real name.
 bool WriteBytes(const fs::path& p, const void* data, size_t n) {
-    std::ofstream out(p, std::ios::binary | std::ios::trunc);
-    if (!out) {
+    fs::path part = p;
+    part += ".part";
+    {
+        std::ofstream out(part, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        out.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
+        out.flush();
+        if (!out) {
+            out.close();
+            std::error_code ec;
+            fs::remove(part, ec);
+            return false;
+        }
+    }
+    std::error_code ec;
+    fs::rename(part, p, ec);
+    if (ec) {
+        fs::remove(part, ec);
         return false;
     }
-    out.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
-    return static_cast<bool>(out);
+    return true;
 }
 
 void PutU16(std::vector<uint8_t>& o, uint16_t v) {
@@ -140,11 +159,8 @@ void Recorder::Handshake(const HandshakeInfo& local, const HandshakeInfo* remote
                       static_cast<unsigned long long>(i.config_digest));
         std::vector<std::string> out{b};
         out.push_back(std::string(who) + " config: " + (i.config_text.empty() ? "(not sent)" : i.config_text));
-        bool zero = true;
-        for (const uint8_t x : i.eboot_sha256) {
-            zero = zero && x == 0;
-        }
-        out.push_back(std::string(who) + " eboot hash: " + (zero ? "not computed" : "computed (not written here)"));
+        out.push_back(std::string(who) + " eboot hash: " +
+                      (EbootKnown(i.eboot_sha256) ? "computed (not written here)" : "unknown (could not be computed)"));
         return out;
     };
     for (auto& l : describe("this PC", local)) {
@@ -155,7 +171,10 @@ void Recorder::Handshake(const HandshakeInfo& local, const HandshakeInfo* remote
             handshake_.push_back(std::move(l));
         }
         handshake_.push_back(std::string("eboot: ") +
-                             (local.eboot_sha256 == remote->eboot_sha256 ? "same game files" : "game files differ"));
+                             (!EbootKnown(local.eboot_sha256) || !EbootKnown(remote->eboot_sha256)
+                                  ? "check skipped (hash unknown on one PC)"
+                              : local.eboot_sha256 == remote->eboot_sha256 ? "same game files"
+                                                                           : "game files differ"));
     } else {
         handshake_.push_back("other PC: no answer");
     }

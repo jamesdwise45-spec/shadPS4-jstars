@@ -166,8 +166,8 @@ Verdict Compare(const HandshakeInfo& a, const HandshakeInfo& b) {
         r = Refusal::Build;
     else if (a.game_version != b.game_version)
         r = Refusal::GameVersion;
-    else if (a.eboot_sha256 != b.eboot_sha256)
-        r = Refusal::Eboot;
+    else if (EbootKnown(a.eboot_sha256) && EbootKnown(b.eboot_sha256) && a.eboot_sha256 != b.eboot_sha256)
+        r = Refusal::Eboot; // an unknown hash on either PC skips the check (both PCs decide the same way)
     else if (a.config_digest != b.config_digest)
         r = Refusal::Config;
     else if (a.determinism_digest != b.determinism_digest || a.mxcsr != b.mxcsr)

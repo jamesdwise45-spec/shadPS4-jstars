@@ -60,16 +60,10 @@ bool EbootSha256(std::array<u8, 32>& out) {
     return true;
 }
 
+// BUILD.json next to the exe (not the working directory: a shortcut with another "Start in" must not change the label).
 std::string BuildLabel() {
-    std::string text;
-    std::error_code ec;
-    const fs::path p = fs::current_path(ec) / "BUILD.json";
-    if (std::ifstream in(p, std::ios::binary); in) {
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        text = ss.str();
-    }
-    return Profile::BuildLabel(text, Common::g_scm_rev);
+    const char* base = SDL_GetBasePath(); // the exe's folder, UTF-8, owned by SDL
+    return Profile::BuildLabelInDir(base != nullptr ? std::string(base) : std::string(), Common::g_scm_rev);
 }
 
 std::string UserDir() {

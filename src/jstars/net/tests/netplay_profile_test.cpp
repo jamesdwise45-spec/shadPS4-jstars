@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -141,6 +142,20 @@ int main(int argc, char** argv) {
         CHECK(Profile::LoadFightStateList(p1, a, la, err) && Profile::LoadFightStateList(p2, b, lb, err) && la == lb &&
                   la.rfind("file-", 0) == 0 && la != label,
               "file labels %s %s", la.c_str(), lb.c_str());
+        // N3c: the text itself comes back CR-free, so the manifest's region list hash (Fnv64 of the text, game_link)
+        // matches between a CRLF copy and an LF copy too, not only the handshake label
+        CHECK(a == b && a.find('\r') == std::string::npos && Profile::Fnv64(a) == Profile::Fnv64(b),
+              "CRLF and LF list files give the same text and digest");
+        // mixed endings normalise the same way
+        const std::string p3 = work + "/list_mixed.json";
+        std::ofstream(p3, std::ios::binary) << "{\r\n \"regions\": []\n}\r\n";
+        std::string c, lc;
+        CHECK(Profile::LoadFightStateList(p3, c, lc, err) && c == a && lc == la, "mixed endings");
+        // builtin:v102 is unaffected: its text is exactly the list compiled into the exe
+        std::string bt, bl;
+        CHECK(Profile::LoadFightStateList("builtin:v102", bt, bl, err) &&
+                  bt == std::string(FightState::kBuiltinV102) && bl == label,
+              "builtin text unchanged");
     }
 
     // ---- config text and the refusal
@@ -234,6 +249,25 @@ int main(int argc, char** argv) {
         CHECK(Profile::BuildLabel("", "abcdef0123") == "dev-abcdef0", "dev fallback");
         CHECK(Profile::BuildLabel("{\"build_id\": \"\"}", "abc") == "dev-abc", "empty id");
         CHECK(Profile::BuildLabel("{\"build_id\": \"has space\"}", "abc") == "dev-abc", "bad id");
+        // N3b: BUILD.json is read next to the exe, whatever the working directory is
+        namespace fs = std::filesystem;
+        const fs::path exe_dir = fs::absolute(fs::path(work) / "exe dir");
+        fs::create_directories(exe_dir);
+        std::ofstream(exe_dir / "BUILD.json", std::ios::binary) << "{\"build_id\": \"tb1-5e5e5e5\"}";
+        const fs::path elsewhere = fs::absolute(fs::path(work) / "start in");
+        fs::create_directories(elsewhere);
+        std::ofstream(elsewhere / "BUILD.json", std::ios::binary) << "{\"build_id\": \"tb1-wrong00\"}";
+        const fs::path old_cwd = fs::current_path();
+        fs::current_path(elsewhere); // a shortcut with another "Start in"
+        const auto u8 = exe_dir.u8string();
+        const std::string dir(u8.begin(), u8.end());
+        CHECK(Profile::BuildLabelInDir(dir, "abcdef0123") == "tb1-5e5e5e5", "label from the exe's folder");
+        CHECK(Profile::BuildLabelInDir(dir + "/", "abcdef0123") == "tb1-5e5e5e5", "trailing separator");
+        fs::current_path(old_cwd);
+        CHECK(Profile::BuildLabelInDir(fs::absolute(fs::path(work) / "no build here").string(), "abcdef0123") ==
+                  "dev-abcdef0",
+              "no BUILD.json: dev fallback");
+        CHECK(Profile::BuildLabelInDir("", "abcdef0123") == "dev-abcdef0", "no exe folder: dev fallback");
     }
     return Check::Finish("netplay_profile_test");
 }
