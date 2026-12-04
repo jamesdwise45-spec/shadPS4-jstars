@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 #include "jstars/snapshot/boundary.h"
+#include "jstars/snapshot/dirty_hint.h"
 #include "jstars/snapshot/kobject_journal.h"
 #include "jstars/snapshot/quiescence.h"
 #include "jstars/snapshot/snapshot_engine.h"
@@ -37,6 +38,9 @@ struct SessionConfig {
     u64 park_timeout_us = 2000; // bounded wait for workers to reach their idle wait (or park)
     u64 settle_us = 1000;       // gate on: SettleNextSave / Load retry interval (see quiescence.h)
     bool check_fp = true;       // assert MXCSR / x87 CW at every boundary capture
+    /// Settled saves accept at once when every thread is parked at a call site where an earlier
+    /// settled save proved it idle (quiescence.h, learned idle sites).
+    bool settle_fast = true;
 };
 
 class Session {
@@ -72,6 +76,34 @@ public:
     /// Quiescence id of the thread that calls Save/Load (-1: not a registered thread).
     void SetBoundaryWorker(int id) {
         self = id;
+    }
+    /// Dirty-page hint source (dirty_hint.h): Save/Load then compare only the pages written since
+    /// the newest save (full detection whenever the tracker cannot vouch for every page).
+    /// Configure() configures it. nullptr = every Save/Load compares the whole set.
+    void SetDirtyTracker(RegionDirtyTracker* t) {
+        dirty = t;
+    }
+    RegionDirtyTracker* DirtyTracker() const {
+        return dirty;
+    }
+
+    /// Where the time of the last Save / Load went (milliseconds, steady clock).
+    struct OpTiming {
+        double total_ms = 0;
+        double park_ms = 0;   // Begin / BeginSettled / CheckRestore (the settle pause included)
+        double hook_ms = 0;   // parked hook (side state: stacks, GPU-mapped journal, clock)
+        double prep_ms = 0;   // dirty tracker: collect + re-protect + hint
+        double engine_ms = 0; // compare / copy
+        double end_ms = 0;    // race check, release, journals
+        u64 hint_pages = 0;   // pages the dirty hint named (0 = full)
+        bool full = true;     // no dirty hint (keyframe, re-arm, verify, tracker off)
+        u64 missed = 0;       // verify: chunks the hint would have missed
+    };
+    const OpTiming& LastSaveTiming() const {
+        return save_timing;
+    }
+    const OpTiming& LastLoadTiming() const {
+        return load_timing;
     }
     /// The thread named by the last WorkerNotParked / WorkerSiteMismatch / WorkerRaced (-1: none).
     int LastOffender() const {
@@ -138,6 +170,8 @@ private:
     bool last_settled = false;
     int last_offender = -1;
     u32 last_woke = 0;
+    RegionDirtyTracker* dirty = nullptr;
+    OpTiming save_timing, load_timing;
 };
 
 } // namespace JStars::Snapshot

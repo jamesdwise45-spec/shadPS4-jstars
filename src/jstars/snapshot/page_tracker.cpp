@@ -55,12 +55,32 @@ bool RangeArbiter::DefaultOsProtect(void* addr, size_t size, u8 access) {
 RangeArbiter::RangeArbiter(void* base_, size_t size_, size_t page_size_, OsProtectFn fn)
     : base(reinterpret_cast<uintptr_t>(base_)), size(size_), page_size(page_size_), os_protect(fn) {
     const size_t pages = (size + page_size - 1) / page_size;
-    wish.assign(pages, 0x3f);         // every client allows read+write
+    wish.assign(pages, 0xff);         // every client allows read+write
     effective.assign(pages, kAccessReadWrite);
 }
 
 u8 RangeArbiter::Intersect(u8 w) {
-    return static_cast<u8>((w & 3) & ((w >> 2) & 3) & ((w >> 4) & 3));
+    return static_cast<u8>((w & 3) & ((w >> 2) & 3) & ((w >> 4) & 3) & ((w >> 6) & 3));
+}
+
+void RangeArbiter::ResyncLocked(uintptr_t addr, size_t len) {
+    if (len == 0 || addr + len <= base || addr >= base + size) {
+        return;
+    }
+    const uintptr_t lo = addr < base ? base : addr;
+    const uintptr_t hi = addr + len > base + size ? base + size : addr + len;
+    size_t p = (lo - base) / page_size;
+    const size_t last = (hi - base + page_size - 1) / page_size;
+    while (p < last) {
+        size_t q = p + 1;
+        while (q < last && effective[q] == effective[p]) {
+            ++q;
+        }
+        os_protect(reinterpret_cast<void*>(base + p * page_size), (q - p) * page_size, effective[p]);
+        ++os_calls;
+        os_pages += q - p;
+        p = q;
+    }
 }
 
 void RangeArbiter::SetAllowedLocked(Client c, uintptr_t addr, size_t len, u8 allowed) {
@@ -206,6 +226,18 @@ bool DirtyPageTracker::IsDirty(size_t g) const {
 
 namespace {
 std::atomic<DirtyPageTracker*> g_tracker{nullptr};
+std::atomic<HostWriteFaultFn> g_hook_fn{nullptr};
+std::atomic<void*> g_hook_ctx{nullptr};
+
+bool Dispatch(void* addr) {
+    DirtyPageTracker* t = g_tracker.load(std::memory_order_acquire);
+    if (t && t->OnWriteFault(addr)) {
+        return true;
+    }
+    const HostWriteFaultFn fn = g_hook_fn.load(std::memory_order_acquire);
+    return fn != nullptr && fn(g_hook_ctx.load(std::memory_order_acquire), addr);
+}
+
 #ifdef _WIN32
 void* g_veh = nullptr;
 
@@ -213,8 +245,7 @@ LONG CALLBACK HostVeh(EXCEPTION_POINTERS* ep) {
     const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
         rec->ExceptionInformation[0] == 1) {
-        DirtyPageTracker* t = g_tracker.load(std::memory_order_acquire);
-        if (t && t->OnWriteFault(reinterpret_cast<void*>(rec->ExceptionInformation[1]))) {
+        if (Dispatch(reinterpret_cast<void*>(rec->ExceptionInformation[1]))) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
@@ -222,10 +253,10 @@ LONG CALLBACK HostVeh(EXCEPTION_POINTERS* ep) {
 }
 #else
 struct sigaction g_old_action;
+bool g_posix_installed = false;
 
 void HostSegv(int sig, siginfo_t* info, void* uctx) {
-    DirtyPageTracker* t = g_tracker.load(std::memory_order_acquire);
-    if (t && t->OnWriteFault(info->si_addr)) {
+    if (Dispatch(info->si_addr)) {
         return;
     }
     // Not ours: hand it to the handler that was installed before (it keeps its installation, so
@@ -244,6 +275,12 @@ void HostSegv(int sig, siginfo_t* info, void* uctx) {
 #endif
 } // namespace
 
+bool InstallHostWriteFaultHook(HostWriteFaultFn fn, void* ctx) {
+    g_hook_ctx.store(ctx, std::memory_order_release);
+    g_hook_fn.store(fn, std::memory_order_release);
+    return InstallHostFaultHandler(g_tracker.load(std::memory_order_acquire));
+}
+
 bool InstallHostFaultHandler(DirtyPageTracker* tracker) {
     g_tracker.store(tracker, std::memory_order_release);
 #ifdef _WIN32
@@ -252,23 +289,31 @@ bool InstallHostFaultHandler(DirtyPageTracker* tracker) {
     }
     return g_veh != nullptr;
 #else
+    if (g_posix_installed) {
+        return true; // installing twice would chain the handler to itself
+    }
     struct sigaction sa{};
     sa.sa_sigaction = HostSegv;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
-    return sigaction(SIGSEGV, &sa, &g_old_action) == 0;
+    g_posix_installed = sigaction(SIGSEGV, &sa, &g_old_action) == 0;
+    return g_posix_installed;
 #endif
 }
 
 void RemoveHostFaultHandler() {
     g_tracker.store(nullptr, std::memory_order_release);
+    g_hook_fn.store(nullptr, std::memory_order_release);
 #ifdef _WIN32
     if (g_veh) {
         RemoveVectoredExceptionHandler(g_veh);
         g_veh = nullptr;
     }
 #else
-    sigaction(SIGSEGV, &g_old_action, nullptr);
+    if (g_posix_installed) {
+        sigaction(SIGSEGV, &g_old_action, nullptr);
+        g_posix_installed = false;
+    }
 #endif
 }
 

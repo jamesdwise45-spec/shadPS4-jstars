@@ -59,7 +59,7 @@ u8 GuestArbiter::Denied(uintptr_t page) const {
 
 namespace {
 inline u8 EffectiveOf(u8 denied) {
-    return static_cast<u8>(3u & ~((denied | (denied >> 2) | (denied >> 4)) & 3u));
+    return static_cast<u8>(3u & ~((denied | (denied >> 2) | (denied >> 4) | (denied >> 6)) & 3u));
 }
 } // namespace
 
@@ -87,11 +87,11 @@ void GuestArbiter::SetAllowedLocked(Client c, uintptr_t addr, size_t len, u8 all
         }
         const u8 before = *b;
         *b = static_cast<u8>((before & ~mask) | bits);
-        if (c == Snapshot) {
+        if (c == Snapshot || c == SnapshotCpu) {
             const bool was = (before & mask) != 0;
             const bool is = bits != 0;
             if (was != is) {
-                snapshot_pages += is ? 1 : static_cast<u64>(-1);
+                (c == Snapshot ? snapshot_pages : cpu_pages) += is ? 1 : static_cast<u64>(-1);
             }
         }
         return before;
@@ -99,7 +99,7 @@ void GuestArbiter::SetAllowedLocked(Client c, uintptr_t addr, size_t len, u8 all
 
     if (c == Gpu) {
         ++gpu_calls;
-        if (snapshot_pages == 0) {
+        if (snapshot_pages == 0 && cpu_pages == 0) {
             // Stock behaviour: one call for the caller's exact range and permission.
             for (uintptr_t p = first; p < last; ++p) {
                 set(p);
@@ -155,6 +155,24 @@ void GuestArbiter::SetAllowedLocked(Client c, uintptr_t addr, size_t len, u8 all
         ++run_len;
     }
     flush();
+}
+
+void GuestArbiter::ResyncLocked(uintptr_t addr, size_t len) {
+    if (len == 0 || !Contains(addr)) {
+        return;
+    }
+    uintptr_t p = addr >> kPageBits;
+    const uintptr_t last = std::min<uintptr_t>((addr + len + kPage - 1) >> kPageBits,
+                                               uintptr_t{1} << (address_bits - kPageBits));
+    while (p < last) {
+        const u8 eff = EffectiveOf(Denied(p));
+        uintptr_t q = p + 1;
+        while (q < last && EffectiveOf(Denied(q)) == eff) {
+            ++q;
+        }
+        Os(p, q - p, eff);
+        p = q;
+    }
 }
 
 u8 GuestArbiter::EffectiveLocked(uintptr_t addr) const {

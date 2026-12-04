@@ -20,6 +20,7 @@ int Quiescence::Register(std::string name) {
             s.leaving.store(false, std::memory_order_relaxed);
             s.held.store(false, std::memory_order_relaxed);
             s.depth = 0;
+            s.idle_n.store(0, std::memory_order_relaxed); // a new thread: nothing learned
             s.seq.store(0, std::memory_order_release);
             s.ready.store(true, std::memory_order_release);
             u32 hw = high_water.load();
@@ -268,6 +269,13 @@ Status Quiescence::BeginSettled(u64 timeout_us, u64 settle_us, Token* token, int
     if (!gate_on.load(std::memory_order_relaxed) || settle_us == 0) {
         return Status::Ok;
     }
+    if (learn_idle && AtLearnedIdle(*token, self)) {
+        ++fast_settles;
+        if (settled) {
+            *settled = true;
+        }
+        return Status::Ok;
+    }
     Token prev = *token;
     for (;;) {
         const u64 spent = Now() - start;
@@ -281,12 +289,63 @@ Status Quiescence::BeginSettled(u64 timeout_us, u64 settle_us, Token* token, int
             return st;
         }
         if (SameSites(prev, *token, self, true)) {
+            ++full_settles;
+            if (learn_idle) {
+                LearnIdle(*token, self);
+            }
             if (settled) {
                 *settled = true;
             }
             return Status::Ok;
         }
         prev = *token;
+    }
+}
+
+bool Quiescence::AtLearnedIdle(const Token& token, int self) const {
+    for (u32 i = 0; i < token.workers; ++i) {
+        const Slot& s = slots[i];
+        if (static_cast<int>(i) == self || !s.used.load(std::memory_order_acquire)) {
+            continue;
+        }
+        // Woken during the gate and held: it has work to do, so not idle.
+        if (s.held.load(std::memory_order_seq_cst) || s.leaving.load(std::memory_order_seq_cst)) {
+            return false;
+        }
+        const u32 n = std::min<u32>(s.idle_n.load(std::memory_order_acquire), s.idle.size());
+        bool known = false;
+        for (u32 k = 0; k < n && !known; ++k) {
+            known = s.idle[k] == token.site[i];
+        }
+        if (!known || token.site[i].call_site == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Quiescence::LearnIdle(const Token& token, int self) {
+    for (u32 i = 0; i < token.workers; ++i) {
+        Slot& s = slots[i];
+        if (static_cast<int>(i) == self || !s.used.load(std::memory_order_acquire) ||
+            token.site[i].call_site == 0) {
+            continue;
+        }
+        const u32 n = std::min<u32>(s.idle_n.load(std::memory_order_acquire), s.idle.size());
+        bool known = false;
+        for (u32 k = 0; k < n && !known; ++k) {
+            known = s.idle[k] == token.site[i];
+        }
+        if (known) {
+            continue;
+        }
+        if (n < s.idle.size()) {
+            s.idle[n] = token.site[i];
+            s.idle_n.store(n + 1, std::memory_order_release);
+        } else {
+            s.idle[s.idle_next] = token.site[i]; // full: replace round-robin
+            s.idle_next = (s.idle_next + 1) % static_cast<u32>(s.idle.size());
+        }
     }
 }
 
