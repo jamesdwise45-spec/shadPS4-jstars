@@ -15,9 +15,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <mutex>
+#include <thread>
 #include <vector>
 #include <span>
 #include <string>
@@ -79,6 +83,26 @@ public:
     // Netcore::Transport
     void Send(int to, std::span<const uint8_t> data) override;
     int Receive(int& from, uint8_t* buf, size_t cap) override;
+    // Steady-clock microseconds at which the datagram the last Receive returned arrived: stamped by the receive
+    // thread when it runs (else the time Receive read it from the socket; TEST lag: the time it was released).
+    int64_t LastArrivalUs() const override { return last_arrival_us_; }
+
+    // Receive thread: blocks on the socket, reads every datagram the moment it arrives, stamps it and queues it;
+    // Receive pops the queue and WaitReadable wakes on the queue. Nothing else changes for the caller (addresses are
+    // still resolved in Receive, on the caller's thread). Start after Open; Close stops it.
+    bool StartReceiveThread();
+    bool ReceiveThreadRunning() const { return rx_thread_.joinable(); }
+
+    // Blocks until a datagram is waiting in the socket or `timeout_us` passed, whichever is first. Wakes within
+    // microseconds of the arrival (Windows: the socket signals an event, the timeout is a high-resolution waitable
+    // timer, so neither depends on the 15.6 ms system timer; elsewhere poll()). Spurious early returns are allowed;
+    // the caller just receives as usual. Does not read the socket, so it may run without the lock the receiving code
+    // holds. Returns true if data was signalled, false on timeout or when the socket is closed.
+    // One waiting thread at a time.
+    bool WaitReadable(int64_t timeout_us);
+    // Test impairment only: microseconds until the oldest held datagram is due (0 = due now), or -1 if none is held.
+    // Callers cap their WaitReadable timeout with it (held datagrams do not signal the socket). Same lock as Receive.
+    int64_t HeldDueInUs() const;
 
     // Test-only impairment (netplay test switches JSTARS_NETPLAY_TEST_LAG_MS / _LOSS_PCT; off by default): every
     // received datagram is held `lag_us` before Receive hands it up (both copies set it: lag each way), and every
@@ -110,6 +134,23 @@ private:
     bool SendTo(const NetAddress& a, const uint8_t* p, size_t n);
 
     uint64_t sock_ = ~uint64_t(0);
+    void* read_event_ = nullptr; // Windows: WSAEVENT signalled on FD_READ (WaitReadable)
+    int64_t last_arrival_us_ = -1;
+    // receive thread
+    struct Queued {
+        int64_t at;
+        std::array<uint8_t, 128> addr; // sockaddr_storage
+        std::vector<uint8_t> bytes;
+    };
+    void ReceiveThreadMain();
+    void StopReceiveThread();
+    std::thread rx_thread_;
+    std::atomic<bool> rx_stop_{false};
+    std::mutex q_mutex_;
+    std::condition_variable q_cv_;  // non-Windows
+    std::deque<Queued> q_;
+    void* q_event_ = nullptr;        // Windows: auto-reset event set on every queued datagram
+    uint64_t q_dropped_ = 0;         // queue full (consumer stalled): oldest dropped
     bool open_ = false;
     bool v6_ = false;
     bool loopback_ = true;

@@ -11,6 +11,7 @@
 #include "core/libraries/videoout/videoout_error.h"
 #include "imgui/renderer/imgui_core.h"
 #include "jstars/frame_clock.h"
+#include "jstars/net/pace.h"
 #include "jstars/resim/present_gate.h"
 #include "jstars/telemetry.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -483,6 +484,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
 
         timer.End();
+        // Netplay time sync (pace.h): the PC that runs ahead gets slightly longer vblanks. 0 offline.
+        if (const s64 adj = JStars::Net::Pace::Global().VblankAdjustNs(vblank_period.count());
+            adj != 0) {
+            timer.AddWait(std::chrono::nanoseconds(adj));
+        }
     }
 }
 

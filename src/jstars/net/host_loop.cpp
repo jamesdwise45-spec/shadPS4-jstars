@@ -46,6 +46,7 @@ class HostLoop::Mux final : public Transport {
 public:
     explicit Mux(HostLoop& o) : o_(o) {}
     void Send(int to, std::span<const uint8_t> data) override { o_.tr_.Send(to, data); }
+    int64_t LastArrivalUs() const override { return o_.tr_.LastArrivalUs(); }
     int Receive(int& from, uint8_t* buf, size_t cap) override {
         for (int guard = 0; guard < 1024; ++guard) {
             const int n = o_.tr_.Receive(from, buf, cap);
@@ -224,6 +225,22 @@ void HostLoop::StartSession(int64_t now) {
     sc.checksum_interval = 1;
     sc.adaptive_delay = cfg_.adaptive_delay;
     sc.time_sync = cfg_.time_sync;
+    sc.resend_unacked_us = cfg_.resend_unacked_us;
+    sc.time_sync_params.far_max = cfg_.time_sync_far_max;
+    if (cfg_.time_sync_max_fast > 0)
+        sc.time_sync_params.max_fast = cfg_.time_sync_max_fast;
+    if (cfg_.time_sync_max_slow > 0)
+        sc.time_sync_params.max_slow = cfg_.time_sync_max_slow;
+    sc.suggestions = cfg_.suggestions;
+    sc.arrival_time = cfg_.arrival_time;
+    sc.keep_dropped_presses = cfg_.keep_dropped_presses;
+    if (cfg_.sparse_max_gap > 0)
+        sc.sparse_max_gap = cfg_.sparse_max_gap;
+    {
+        HoldParams hp;
+        hp.ahead_frames = cfg_.hold_ahead_frames;
+        hold_.Configure(hp);
+    }
     sc.interrupt_ms = cfg_.interrupt_ms;
     sc.disconnect_ms = cfg_.disconnect_ms;
     sc.handshake_timeout_ms = 15000;
@@ -405,6 +422,13 @@ TickResult HostLoop::Tick(const Input8& local) {
         return r;
     }
 
+    if (HoldNow(now)) {
+        r.kind = Ended() ? TickKind::Ended : TickKind::Wait;
+        r.rate = RateMultiplier();
+        r.delay = session_->InputDelay();
+        return r;
+    }
+
     // The game ran the frame we handed out last time: its state now is "after frame pending_cs_".
     if (pending_cs_ != kNoFrame) {
         ChecksumResult c;
@@ -453,6 +477,7 @@ TickResult HostLoop::Tick(const Input8& local) {
     case Session::Status::Advanced:
         if (advances == 1) {
             r.kind = TickKind::Run;
+            NoteAdvance(local);
         } else {
             r.kind = TickKind::Wait;
         }
@@ -497,8 +522,12 @@ TickKind HostLoop::TickRequests(const Input8& local, std::vector<Request>& out) 
         Resend(now);
         return TickKind::Ended;
     }
+    if (HoldNow(now))
+        return Ended() ? TickKind::Ended : TickKind::Wait;
     session_->AddLocalInput(LocalPlayer(), local);
     const Session::Status st = session_->AdvanceFrame(now, out);
+    if (st == Session::Status::Advanced)
+        NoteAdvance(local);
     DrainEvents(now);
     ProcessPeerEnd(now);
     if (!Ended() && st == Session::Status::Ended)
@@ -578,6 +607,95 @@ void HostLoop::Quit() {
     end_code_ = EndCode::Quit;
     last_end_send_us_ = now;
     EndMatch(EndKind::LocalQuit, kNoFrame, false, "You left the match.", now);
+}
+
+bool HostLoop::HoldNow(int64_t now) {
+    if (!hold_.Enabled())
+        return false;
+    if (hold_next_) {
+        hold_next_ = false;
+        hold_until_us_ = now + kTickUs; // this boundary waits one tick
+    }
+    if (now >= hold_until_us_)
+        return false;
+    session_->Poll(now); // keep the network moving while the boundary is held
+    DrainEvents(now);
+    ProcessPeerEnd(now);
+    return true;
+}
+
+void HostLoop::NoteAdvance(const Input8& local) {
+    const bool same = local == last_local_;
+    last_local_ = local;
+    if (hold_.Step(session_->FrameOffset(1 - LocalPlayer()), same))
+        hold_next_ = true; // the next boundary waits one tick
+}
+
+NetStats HostLoop::GetNetStats() {
+    NetStats n;
+    n.window = cfg_.max_prediction;
+    if (phase_ != Phase::Session || !session_)
+        return n;
+    const Session& s = *session_;
+    const SessionStats& st = s.Stats();
+    const int remote = 1 - LocalPlayer();
+    n.running = s.Running();
+    n.delay = s.InputDelay();
+    n.ping_ms = s.RttMs(remote);
+    n.jitter_ms = s.RttJitterMs(remote);
+    n.frames_ahead = s.FrameOffset(remote);
+    n.rate = RateMultiplier();
+    n.rewinds = st.resims;
+    n.avg_depth = st.AvgResimDepth();
+    n.max_depth = st.max_resim_depth;
+    n.stalls = st.wait_calls;
+    n.holds = hold_.Holds();
+    n.resends = st.resends;
+    n.dropped_inputs = st.dropped_local_inputs;
+    n.carried_presses = st.carried_presses;
+    const int64_t now = hooks_.now_us();
+    const StatSample cur{now, st.resims, st.bytes_sent, st.bytes_received};
+    if (stat_samples_.empty() || now - stat_samples_.back().t >= 1'000'000)
+        stat_samples_.push_back(cur);
+    while (stat_samples_.size() > 2 && now - stat_samples_[1].t >= 60'000'000)
+        stat_samples_.erase(stat_samples_.begin());
+    const StatSample& old = stat_samples_.front();
+    const double sec = double(now - old.t) / 1e6;
+    if (sec >= 0.5) {
+        n.rewinds_per_min = double(cur.rewinds - old.rewinds) * 60.0 / sec;
+        n.kbps_out = double(cur.bytes_out - old.bytes_out) * 8.0 / 1000.0 / sec;
+        n.kbps_in = double(cur.bytes_in - old.bytes_in) * 8.0 / 1000.0 / sec;
+    }
+    return n;
+}
+
+std::string HostLoop::NetStatsLine() {
+    const NetStats n = GetNetStats();
+    if (!n.running)
+        return {};
+    char b[256];
+    std::snprintf(b, sizeof b,
+                  "ahead %+.1f f | %.1f rewinds/min | depth %.1f avg %d max | %llu stalls | %.1f/%.1f kbps | ping %d ms "
+                  "jitter %d ms",
+                  n.frames_ahead, n.rewinds_per_min, n.avg_depth, n.max_depth, (unsigned long long)n.stalls,
+                  n.kbps_out, n.kbps_in, int(std::lround(n.ping_ms)), int(std::lround(n.jitter_ms)));
+    return b;
+}
+
+void HostLoop::SuggestLocal(const Input8& pad) {
+    if (phase_ == Phase::Session && session_)
+        session_->SuggestLocalInput(LocalPlayer(), pad, hooks_.now_us());
+}
+
+void HostLoop::ResendUnacked() {
+    if (phase_ == Phase::Session && session_)
+        session_->ResendDue(hooks_.now_us());
+}
+
+double HostLoop::FrameOffset() const {
+    if (phase_ != Phase::Session || !session_)
+        return 0.0;
+    return session_->FrameOffset(1 - (cfg_.info.role == Role::Host ? 0 : 1));
 }
 
 double HostLoop::RateMultiplier() const {

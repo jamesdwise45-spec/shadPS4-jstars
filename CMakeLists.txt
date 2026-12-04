@@ -717,6 +717,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/state_sync.h
             src/jstars/net/udp_transport.cpp
             src/jstars/net/udp_transport.h
+            src/jstars/net/pace.cpp
+            src/jstars/net/pace.h
             src/jstars/netcore/delay_policy.cpp
             src/jstars/netcore/delay_policy.h
             src/jstars/netcore/hash.h
