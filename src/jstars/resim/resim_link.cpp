@@ -30,7 +30,6 @@ using Snapshot::Status;
 enum class Phase { Start, Running, Off };
 
 struct State {
-    void* pad_read = nullptr;
     Phase phase = Phase::Start;
     Snapshot::RegionSet regions;
     Snapshot::Session snap;
@@ -136,7 +135,7 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
     // What HOST_CALL does for every HLE function: the guest caller for logs and patches.
     const VAddr previous = Core::g_guest_caller_address;
     Core::g_guest_caller_address = f->ctx.rip;
-    f->result = Snapshot::CallWithFrameArgs(s.pad_read, f);
+    f->result = Snapshot::CallBoundaryPassthrough(f); // this entry's import (Read or ReadState)
     Core::g_guest_caller_address = previous;
 
     int player = -1;
@@ -164,10 +163,12 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
         switch (r.kind) {
         case Driver::Kind::Run: {
             Net::GameLink::SetFrameInputs(r.inputs);
-            // This call's buffer, count and return value, also when the thunk resumes an earlier
+            // This call's buffer and sample count, also when the thunk resumes an earlier
             // frame's pad read (the guest reads the same buffer at the same stack position).
-            auto* data = reinterpret_cast<Libraries::Pad::OrbisPadData*>(f->args[1]);
-            const int count = static_cast<int>(static_cast<s32>(f->result));
+            // scePadRead returns the count; scePadReadState returns ORBIS_OK for one sample.
+            auto* data =
+                reinterpret_cast<Libraries::Pad::OrbisPadData*>(Snapshot::BoundaryPadData(f));
+            const int count = Snapshot::BoundaryPadSamples(f);
             if (player == 0 || player == 1) {
                 Net::GameLink::ApplyInput(r.inputs[player], data, count);
             }
@@ -205,17 +206,17 @@ bool Enabled() {
            Net::GameLink::ResimWindow() > 0;
 }
 
-void RegisterPadRead(Core::Loader::SymbolsResolver* sym, void* pad_read_fn) {
+void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) {
     auto& s = Get();
-    s.pad_read = pad_read_fn;
-    Snapshot::SetBoundaryPassthrough(pad_read_fn);
-    Snapshot::SetBoundaryHook(&Hook, &s);
-    LinkSymbolImpl(sym, "q1cHNfGycLI", "libScePad", 1, "libScePad",
-                   reinterpret_cast<u64>(&jstars_snapshot_boundary_thunk),
-                   Core::Loader::SymbolType::Function);
+    const int n = JStars::Resim::RegisterPadImports(sym, fns, &Hook, &s);
     Net::GameLink::AttachResim();
-    LOG_INFO(Lib_Pad, "jstars resim: pad read goes through the boundary thunk (window {})",
+    LOG_INFO(Lib_Pad,
+             "jstars resim: pad read goes through the boundary thunk ({} imports, window {})", n,
              Net::GameLink::ResimWindow());
+}
+
+void RegisterPadRead(Core::Loader::SymbolsResolver* sym, void* pad_read_fn) {
+    Link::RegisterPadRead(sym, PadReadFns{pad_read_fn, nullptr, nullptr});
 }
 
 } // namespace JStars::Resim::Link

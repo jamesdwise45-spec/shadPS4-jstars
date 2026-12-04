@@ -860,10 +860,17 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("WFIiSfXGUq8", "libScePad", 1, "libScePad", scePadOpenExt);
     LIB_FUNCTION("71E9e6n+2R8", "libScePad", 1, "libScePad", scePadOpenExt2);
     LIB_FUNCTION("DrUu8cPrje8", "libScePad", 1, "libScePad", scePadOutputReport);
+    // Synctest / resim: the three pad-read imports go through the boundary thunk (the game
+    // imports scePadReadState). The resolver takes the first registration of a NID, but they are
+    // still registered only once.
+    const JStars::Resim::PadReadFns pad_reads{reinterpret_cast<void*>(&scePadRead),
+                                              reinterpret_cast<void*>(&scePadReadState),
+                                              reinterpret_cast<void*>(&scePadReadStateExt)};
+    const bool pad_thunk = JStars::Resim::Enabled() || JStars::Resim::Link::Enabled();
     if (JStars::Resim::Enabled()) {
-        JStars::Resim::RegisterPadRead(sym, reinterpret_cast<void*>(&scePadRead));
+        JStars::Resim::RegisterPadRead(sym, pad_reads);
     } else if (JStars::Resim::Link::Enabled()) {
-        JStars::Resim::Link::RegisterPadRead(sym, reinterpret_cast<void*>(&scePadRead));
+        JStars::Resim::Link::RegisterPadRead(sym, pad_reads);
     } else {
         LIB_FUNCTION("q1cHNfGycLI", "libScePad", 1, "libScePad", scePadRead);
     }
@@ -871,8 +878,10 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("QjwkT2Ycmew", "libScePad", 1, "libScePad", scePadReadExt);
     LIB_FUNCTION("2NhkFTRnXHk", "libScePad", 1, "libScePad", scePadReadForTracker);
     LIB_FUNCTION("3u4M8ck9vJM", "libScePad", 1, "libScePad", scePadReadHistory);
-    LIB_FUNCTION("YndgXqQVV7c", "libScePad", 1, "libScePad", scePadReadState);
-    LIB_FUNCTION("5Wf4q349s+Q", "libScePad", 1, "libScePad", scePadReadStateExt);
+    if (!pad_thunk) {
+        LIB_FUNCTION("YndgXqQVV7c", "libScePad", 1, "libScePad", scePadReadState);
+        LIB_FUNCTION("5Wf4q349s+Q", "libScePad", 1, "libScePad", scePadReadStateExt);
+    }
     LIB_FUNCTION("DscD1i9HX1w", "libScePad", 1, "libScePad", scePadResetLightBar);
     LIB_FUNCTION("+4c9xRLmiXQ", "libScePad", 1, "libScePad", scePadResetLightBarAll);
     LIB_FUNCTION("+Yp6+orqf1M", "libScePad", 1, "libScePad", scePadResetLightBarAllByPortType);

@@ -683,6 +683,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/resim/present_gate.cpp
             src/jstars/resim/present_gate.h
             src/jstars/net/address.h
+            src/jstars/net/det_time.cpp
+            src/jstars/net/det_time.h
             src/jstars/net/game_link.cpp
             src/jstars/net/game_link.h
             src/jstars/net/handshake.cpp
@@ -691,6 +693,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/host_loop.h
             src/jstars/net/join_code.cpp
             src/jstars/net/join_code.h
+            src/jstars/net/state_sync.cpp
+            src/jstars/net/state_sync.h
             src/jstars/net/udp_transport.cpp
             src/jstars/net/udp_transport.h
             src/jstars/netcore/delay_policy.cpp

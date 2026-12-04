@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "jstars/resim/synctest_glue.h"
 
 namespace Core::Loader {
 class SymbolsResolver;
@@ -19,8 +20,10 @@ namespace JStars::Resim::Link {
 /// True when netplay is on with a prediction window > 0 and the synctest is off.
 bool Enabled();
 
-/// Registers the pad-read import through the boundary thunk with the netplay hook (replaces the
-/// plain registration; call instead of LIB_FUNCTION for scePadRead).
+/// Registers the pad-read imports through the boundary thunk with the netplay hook (replaces the
+/// plain registrations; call instead of LIB_FUNCTION for scePadRead / ReadState / ReadStateExt).
+void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns);
+/// Old form: scePadRead only.
 void RegisterPadRead(Core::Loader::SymbolsResolver* sym, void* pad_read_fn);
 
 } // namespace JStars::Resim::Link

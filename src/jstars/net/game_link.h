@@ -32,6 +32,14 @@ class RequestSource;
 //                                  fight-state region list) and the pad read registered through the
 //                                  boundary thunk (jstars/resim/resim_link.h); the boundary hook then
 //                                  drives the match and this file only supplies the session.
+//   Delay-based only (jstars/net/state_sync.h): start-state sync + sync check, on with JSTARS_NETPLAY:
+//   JSTARS_NETPLAY_STATE_SYNC=0    off (A/B runs)
+//   JSTARS_NETPLAY_SEED_LIST=file  item list "name chain size [seed|check]" (default: compiled-in v1.02 list:
+//                                  global RNG = seed; timer + 9 fighters' tf/st = check); must match on both PCs
+//   JSTARS_NETPLAY_SYNC_M0=1       also check the JSTARS_M0_HASH parts
+//   JSTARS_NETPLAY_SYNC_EVERY=N    sync check every N frames (default 60, 0 = off)
+//   JSTARS_NETPLAY_DET_TIME=1      frame-derived process time / TSC on the main thread + pad timestamps
+//                                  (jstars/net/det_time.h); JSTARS_NETPLAY_DET_TIME_US = period (33333)
 // Turns on the frame clock. Every gameplay frame waits for both players'
 // inputs; this PC's pad 1 drives this player's fighter, the other PC's pad drives the other one.
 namespace JStars::Net::GameLink {

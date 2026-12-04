@@ -1,3 +1,4 @@
+#include <atomic>
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -5,25 +6,46 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include <fmt/format.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "common/logging/log.h"
+#include "common/singleton.h"
 #include "core/libraries/kernel/threads/pthread.h"
+#include "core/libraries/kernel/threads/thread_state.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/pad/pad.h"
+#include "core/linker.h"
 #include "core/tls.h"
 #include "jstars/frame_clock.h"
+#include "jstars/m0/m0_internal.h"
 #include "jstars/resim/synctest_glue.h"
+#include "jstars/resim/synctest_regions.h"
 #include "jstars/snapshot/boundary.h"
 #include "jstars/snapshot/snapshot.h"
+#include "jstars/snapshot/verify.h"
+#include "jstars/snapshot/worker_pool.h"
 
 namespace JStars::Resim {
 
 namespace {
 
 using Snapshot::Status;
+namespace SR = SynctestRegions;
 
 struct Options {
     bool on = false;
@@ -31,14 +53,17 @@ struct Options {
     u64 depth = 8;
     u64 start = 600;
     u64 max_windows = 0; // 0 = no limit
+    u64 chunk = 0;       // engine chunk size (0 = engine default)
+    bool detail = true;  // per-4 KiB digests on the first pass: mismatch offsets and words
     std::string regions_path;
 };
 
 // One pad read as the game saw it on the first pass.
 struct PadRead {
     s32 result;
-    s32 count;
-    std::vector<u8> data; // count * sizeof(OrbisPadData)
+    s32 count;                    // samples requested (num for scePadRead, 1 for ReadState)
+    Snapshot::BoundaryKind kind;  // which signature read it
+    std::vector<u8> data;         // count * sizeof(OrbisPadData)
 };
 
 enum class Phase { Idle, Record, Replay, Off };
@@ -49,9 +74,31 @@ struct FrameRecord {
     std::vector<PadRead> reads; // every pad read of this frame (after the boundary read)
 };
 
+// Mismatch localisation: block digests of every first-pass frame plus the bytes of the blocks
+// the first pass changed, so a replayed frame that differs can name the first differing word.
+struct Detail {
+    static constexpr u64 kBlock = 4096;
+    static constexpr u64 kMaxStored = 256ull << 20;
+    std::unique_ptr<Snapshot::WorkerPool> pool;
+    Snapshot::MemoryDigest digest;       // scratch; its block layout is the same every call
+    std::vector<std::vector<u64>> pass1; // block hashes, index = frame - window_start
+    // block -> (frame index, bytes) in frame order; frame 0 copies are taken at the rewind.
+    std::unordered_map<u64, std::vector<std::pair<u32, std::vector<u8>>>> bytes;
+    u64 stored = 0;
+    bool full = false;
+
+    void Clear() {
+        pass1.clear();
+        bytes.clear();
+        stored = 0;
+        full = false;
+    }
+};
+
+enum class ConfigResult { Ok, Retry, Fail };
+
 struct State {
     Options opt;
-    void* pad_read = nullptr;
     Snapshot::RegionSet regions;
     std::vector<std::string> region_names;
     Snapshot::Session session;
@@ -68,6 +115,15 @@ struct State {
     u64 main_stack_top = 0;
     u64 boundary_rsp = 0;
     bool stack_from_list = false;
+
+    // Region list resolution.
+    std::string list_text;
+    bool list_loaded = false;
+    bool pending = false;      // a required chain did not resolve yet (fight not started)
+    std::string resolve_note;  // why the last entry did not resolve
+    u64 deferred = 0;          // windows skipped while pending
+
+    Detail detail;
 };
 thread_local bool State::boundary_pending = false;
 
@@ -100,6 +156,10 @@ Options ParseOptions() {
             o.start = n;
         } else if (k == "windows") {
             o.max_windows = n;
+        } else if (k == "chunk") {
+            o.chunk = n;
+        } else if (k == "detail") {
+            o.detail = n != 0;
         }
     }
     if (o.every <= o.depth) {
@@ -126,35 +186,273 @@ bool MainStack(u64 rsp, u64* addr, u64* size) {
     return true;
 }
 
-bool ResolveRegion(void* ctx, std::string_view, std::string_view kind, u64* addr, u64* size) {
+// ---- run-time kinds ---------------------------------------------------------------------------
+
+// Module base by name ("eboot", "eboot.bin"), as the M0 hash list resolves "<module>+<off>".
+bool ModuleBase(std::string_view mod, u64* out) {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    for (s32 i = 0;; ++i) {
+        Core::Module* m = linker->GetModule(i);
+        if (m == nullptr) {
+            return false;
+        }
+        if (m->name == mod || m->file.stem().string() == mod ||
+            m->file.filename().string() == mod) {
+            *out = m->GetBaseAddress();
+            return true;
+        }
+    }
+}
+
+// Fault-free guest read (zeros where nothing is readable, which a chain treats as unresolved).
+bool ReadU64(u64 addr, u64* out) {
+    if (addr == 0) {
+        return false;
+    }
+    M0::ReadGuest(addr, reinterpret_cast<u8*>(out), sizeof(*out));
+    return true;
+}
+
+bool ResolveChain(const SR::Chain& c, u64* out, std::string* why) {
+    return SR::Resolve(c, &ModuleBase, &ReadU64, out, why);
+}
+
+// Host-readable runs of [start, end): committed, not guard / no-access. Never touches the pages.
+std::vector<SR::Range> ReadableRuns(u64 start, u64 end) {
+    std::vector<SR::Range> out;
+#ifdef _WIN32
+    u64 a = start;
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)) == 0) {
+            break;
+        }
+        const u64 rend =
+            std::min<u64>(reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize, end);
+        const DWORD p = mbi.Protect & 0xFF;
+        const bool ok = mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 &&
+                        p != PAGE_NOACCESS && p != 0;
+        if (ok) {
+            if (!out.empty() && out.back().end == a) {
+                out.back().end = rend;
+            } else {
+                out.push_back({a, rend});
+            }
+        }
+        if (rend <= a) {
+            break;
+        }
+        a = rend;
+    }
+#else
+    out.push_back({start, end});
+#endif
+    return out;
+}
+
+// Every thread's guest stack (none of them is fight state; the main thread's live part is its own
+// region, its host frames below the boundary rsp must never be restored).
+std::vector<SR::Range> ThreadStacks() {
+    std::vector<SR::Range> out;
+    auto* ts = Libraries::Kernel::ThrState::Instance();
+    {
+        std::scoped_lock lk{ts->thread_list_lock};
+        for (const Libraries::Kernel::Pthread* t : ts->threads) {
+            if (t != nullptr && t->attr.stackaddr_attr != nullptr && t->attr.stacksize_attr != 0) {
+                const u64 a = reinterpret_cast<u64>(t->attr.stackaddr_attr);
+                out.push_back({a, a + t->attr.stacksize_attr});
+            }
+        }
+    }
+    if (auto* t = Libraries::Kernel::g_curthread; t != nullptr && t->attr.stackaddr_attr) {
+        const u64 a = reinterpret_cast<u64>(t->attr.stackaddr_attr);
+        out.push_back({a, a + t->attr.stacksize_attr});
+    }
+    return out;
+}
+
+bool Executable(u32 prot) {
+    return (prot & 4u) != 0; // MemoryProt::CpuExec
+}
+
+// eboot.bin's writable, non-executable mapping (.data/.bss).
+bool EbootData(u64* addr, u64* size, std::string* why) {
+    u64 base = 0;
+    if (!ModuleBase("eboot.bin", &base) && !ModuleBase("eboot", &base)) {
+        *why = "eboot.bin not loaded";
+        return false;
+    }
+    const auto ranges = M0::WritableRanges();
+    for (const auto& r : ranges) {
+        if (r.name == "eboot.bin" && r.start >= base && !r.gpu && !Executable(r.prot)) {
+            const u64 hint = *size;
+            *addr = r.start;
+            *size = r.end - r.start;
+            if (hint != 0 && hint != *size) {
+                LOG_WARNING(Lib_Pad,
+                            "jstars synctest: eboot_data is {:#x} bytes at eboot+{:#x} (list says "
+                            "{:#x}); using the mapping",
+                            *size, *addr - base, hint);
+            }
+            return true;
+        }
+    }
+    *why = "no writable eboot.bin data mapping";
+    return false;
+}
+
+// Adds one region per host-readable piece of every CPU-writable guest mapping, minus GPU-mapped
+// memory, executable mappings and thread stacks. Overlaps with other entries are removed later.
+void AddWritableMappings(State& s) {
+    const auto ranges = M0::WritableRanges();
+    const auto stacks = ThreadStacks();
+    u64 added = 0, gpu = 0, exec = 0, unreadable = 0, stack = 0;
+    u32 count = 0;
+    for (const auto& r : ranges) {
+        const u64 len = r.end - r.start;
+        if (r.gpu) {
+            gpu += len;
+            continue;
+        }
+        if (Executable(r.prot)) {
+            exec += len;
+            continue;
+        }
+        u64 kept = 0, readable = 0;
+        for (const SR::Range& p : SR::Subtract({r.start, r.end}, stacks)) {
+            kept += p.end - p.start;
+            for (const SR::Range& run : ReadableRuns(p.start, p.end)) {
+                const u64 n = run.end - run.start;
+                s.regions.Add(fmt::format("{}:{}@{:#x}", r.type, r.name, run.start),
+                              reinterpret_cast<void*>(run.start), n);
+                readable += n;
+                ++count;
+            }
+        }
+        added += readable;
+        stack += len - kept;
+        unreadable += kept - readable;
+    }
+    LOG_INFO(Lib_Pad,
+             "jstars synctest: all_cpu_writable: {} pieces, {} MiB; skipped GPU-mapped {} MiB, "
+             "executable {} MiB, thread stacks {} KiB, not host-readable {} KiB",
+             count, added >> 20, gpu >> 20, exec >> 20, stack >> 10, unreadable >> 10);
+}
+
+bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64* addr, u64* size) {
     auto* s = static_cast<State*>(ctx);
-    if (kind == "main_stack" && MainStack(s->boundary_rsp, addr, size)) {
-        s->stack_from_list = true;
-        s->main_stack_top = *addr + *size;
+    SR::Kind k;
+    std::string why;
+    if (!SR::ParseKind(kind, &k, &why)) {
+        s->resolve_note = std::string(name) + ": " + why;
+        return false;
+    }
+    switch (k.type) {
+    case SR::KindType::MainStack:
+        if (MainStack(s->boundary_rsp, addr, size)) {
+            s->stack_from_list = true;
+            s->main_stack_top = *addr + *size;
+            return true;
+        }
+        s->resolve_note = std::string(name) + ": main thread stack not found";
+        return false;
+    case SR::KindType::EbootData:
+        if (EbootData(addr, size, &why)) {
+            return true;
+        }
+        s->resolve_note = std::string(name) + ": " + why;
+        return false;
+    case SR::KindType::AllCpuWritable:
+        AddWritableMappings(*s);
+        *size = 0;
         return true;
+    case SR::KindType::Chain:
+    case SR::KindType::OptionalChain:
+        if (*size == 0) {
+            s->resolve_note = std::string(name) + ": a chain entry needs \"size\"";
+            return false;
+        }
+        if (ResolveChain(k.chain, addr, &why)) {
+            return true;
+        }
+        if (k.type == SR::KindType::OptionalChain) {
+            LOG_INFO(Lib_Pad, "jstars synctest: optional region {} skipped: {}", name, why);
+            *size = 0;
+            return true;
+        }
+        s->pending = true;
+        s->resolve_note = std::string(name) + ": " + why;
+        return false;
+    case SR::KindType::Require:
+    case SR::KindType::RequireNonzero: {
+        u64 at = 0;
+        if (!ResolveChain(k.chain, &at, &why)) {
+            s->pending = true;
+            s->resolve_note = std::string(name) + ": " + why;
+            return false;
+        }
+        if (k.type == SR::KindType::RequireNonzero) {
+            u32 v = 0;
+            M0::ReadGuest(at, reinterpret_cast<u8*>(&v), sizeof(v));
+            if (v == 0) {
+                s->pending = true;
+                s->resolve_note = fmt::format("{}: u32 at {:#x} is 0", name, at);
+                return false;
+            }
+        }
+        *size = 0;
+        return true;
+    }
     }
     return false;
 }
 
-// Loads the region list and adds the main thread's guest stack above the boundary rsp.
-bool Configure(State& s, u64 boundary_rsp) {
+// ---- configuration ----------------------------------------------------------------------------
+
+void ResetRegions(State& s) {
+    s.regions = Snapshot::RegionSet{};
+    s.region_names.clear();
+    s.stack_from_list = false;
+    s.pending = false;
+    s.resolve_note.clear();
+}
+
+// Loads the region list (resolved now, at a frame boundary) and adds the main thread's guest
+// stack above the boundary rsp. Retry: a required chain is not there yet (before the fight).
+ConfigResult Configure(State& s, u64 boundary_rsp) {
     s.boundary_rsp = boundary_rsp;
-    std::ifstream in(s.opt.regions_path, std::ios::binary);
-    if (!in) {
-        LOG_ERROR(Lib_Pad, "jstars synctest: no region list (JSTARS_FIGHTSTATE={})",
-                  s.opt.regions_path);
-        return false;
+    if (!s.list_loaded) {
+        std::ifstream in(s.opt.regions_path, std::ios::binary);
+        if (!in) {
+            LOG_ERROR(Lib_Pad, "jstars synctest: no region list (JSTARS_FIGHTSTATE={})",
+                      s.opt.regions_path);
+            return ConfigResult::Fail;
+        }
+        std::stringstream buf;
+        buf << in.rdbuf();
+        s.list_text = buf.str();
+        s.list_loaded = true;
     }
-    std::stringstream buf;
-    buf << in.rdbuf();
-    const std::string text = buf.str();
+    ResetRegions(s);
+    const std::string& text = s.list_text;
     std::string error;
     const bool json = text.find('{') != std::string::npos;
     const bool ok = json ? s.regions.ParseJson(text, &error, &ResolveRegion, &s)
                          : s.regions.Parse(text, &error);
     if (!ok) {
-        LOG_ERROR(Lib_Pad, "jstars synctest: bad region list: {}", error);
-        return false;
+        if (s.pending) {
+            if (s.deferred++ % 20 == 0) {
+                LOG_INFO(Lib_Pad,
+                         "jstars synctest: frame {}: fight state not there yet ({}); trying again "
+                         "at the next window",
+                         s.frame, s.resolve_note);
+            }
+            ResetRegions(s);
+            return ConfigResult::Retry;
+        }
+        LOG_ERROR(Lib_Pad, "jstars synctest: bad region list: {}{}{}", error,
+                  s.resolve_note.empty() ? "" : " - ", s.resolve_note);
+        return ConfigResult::Fail;
     }
     // The main thread's guest stack above the pad-read call, if the list did not name it. The host
     // frames below rsp are never part of a snapshot.
@@ -165,32 +463,179 @@ bool Configure(State& s, u64 boundary_rsp) {
             s.regions.Add("main_stack", reinterpret_cast<void*>(addr), size);
         }
     }
+    // Entries may overlap (a heap block holding an object listed on its own, the mapping walk
+    // holding eboot .data): earlier entries keep the bytes.
+    std::vector<std::string> notes;
+    s.regions = SR::RemoveOverlaps(s.regions, &notes);
+    for (const auto& n : notes) {
+        LOG_INFO(Lib_Pad, "jstars synctest: overlap: {}", n);
+    }
     if (s.regions.Finalize() != Status::Ok) {
         LOG_ERROR(Lib_Pad, "jstars synctest: region list rejected");
-        return false;
+        return ConfigResult::Fail;
     }
-    for (const auto& r : s.regions.Regions()) {
+    const auto& regs = s.regions.Regions();
+    for (size_t i = 0; i < regs.size(); ++i) {
+        const auto& r = regs[i];
+        u64 excluded = 0;
+        for (const auto& e : r.exclude) {
+            excluded += e.size;
+        }
         s.region_names.push_back(r.name);
+        LOG_INFO(Lib_Pad, "jstars synctest: region {} {} at {:#x} size {:#x}{}", i, r.name,
+                 reinterpret_cast<u64>(r.base), r.size,
+                 excluded ? fmt::format(" ({} bytes excluded)", excluded) : std::string());
     }
     Snapshot::SessionConfig cfg;
     cfg.engine.max_frames = static_cast<u32>(s.opt.depth + 4);
+    if (s.opt.chunk != 0) {
+        cfg.engine.chunk_size = static_cast<u32>(s.opt.chunk);
+    }
     const Status st = s.session.Configure(s.regions, cfg);
     if (st != Status::Ok) {
         LOG_ERROR(Lib_Pad, "jstars synctest: configure refused: {}", Snapshot::StatusName(st));
-        return false;
+        return ConfigResult::Fail;
+    }
+    if (s.opt.detail && !s.detail.pool) {
+        s.detail.pool = std::make_unique<Snapshot::WorkerPool>(4);
     }
     LOG_INFO(Lib_Pad,
-             "jstars synctest: {} regions, main stack {:#x}-{:#x}, every {} frames, depth {}, "
-             "from frame {}",
-             s.region_names.size(), boundary_rsp, s.main_stack_top, s.opt.every, s.opt.depth,
-             s.opt.start);
-    return true;
+             "jstars synctest: {} regions, {} MiB ({} MiB included), main stack {:#x}-{:#x}, "
+             "every {} frames, depth {}, configured at frame {} (start {}){}",
+             regs.size(), s.regions.TotalBytes() >> 20, s.regions.IncludedBytes() >> 20,
+             boundary_rsp, s.main_stack_top, s.opt.every, s.opt.depth, s.frame, s.opt.start,
+             s.opt.detail ? ", mismatch detail on" : "");
+    return ConfigResult::Ok;
 }
 
+// ---- mismatch detail --------------------------------------------------------------------------
+
+void DetailRecord(State& s, u32 k) {
+    if (!s.opt.detail) {
+        return;
+    }
+    Detail& d = s.detail;
+    Snapshot::DigestMemory(s.regions, Detail::kBlock, d.pool.get(), &d.digest);
+    if (k > 0 && k - 1 < d.pass1.size() && !d.full) {
+        const auto& prev = d.pass1[k - 1];
+        const auto& regs = s.regions.Regions();
+        for (u64 b = 0; b < d.digest.block_hash.size() && b < prev.size(); ++b) {
+            if (d.digest.block_hash[b] == prev[b]) {
+                continue;
+            }
+            const auto& blk = d.digest.blocks[b];
+            if (d.stored + blk.len > Detail::kMaxStored) {
+                d.full = true;
+                break;
+            }
+            const u8* p = regs[blk.region].base + blk.offset;
+            d.bytes[b].emplace_back(k, std::vector<u8>(p, p + blk.len));
+            d.stored += blk.len;
+        }
+    }
+    d.pass1.push_back(d.digest.block_hash);
+}
+
+// After the rewind (memory = window start): the start bytes of every block the first pass changed.
+void DetailAtRewind(State& s) {
+    if (!s.opt.detail) {
+        return;
+    }
+    Detail& d = s.detail;
+    const auto& regs = s.regions.Regions();
+    for (auto& [b, copies] : d.bytes) {
+        if (b >= d.digest.blocks.size() || d.stored > Detail::kMaxStored) {
+            continue;
+        }
+        const auto& blk = d.digest.blocks[b];
+        const u8* p = regs[blk.region].base + blk.offset;
+        copies.insert(copies.begin(), {0u, std::vector<u8>(p, p + blk.len)});
+        d.stored += blk.len;
+    }
+}
+
+// Compares the live (replayed) frame k with the first pass block by block. Returns the first
+// location ("<region>+<off> (guest <addr>)") and logs up to four differing words.
+std::string DetailReport(State& s, u32 k) {
+    if (!s.opt.detail || k >= s.detail.pass1.size()) {
+        return {};
+    }
+    Detail& d = s.detail;
+    Snapshot::DigestMemory(s.regions, Detail::kBlock, d.pool.get(), &d.digest);
+    const auto& want = d.pass1[k];
+    const auto& regs = s.regions.Regions();
+    std::vector<u64> diff;
+    std::vector<u64> per_region(regs.size(), 0);
+    for (u64 b = 0; b < d.digest.block_hash.size() && b < want.size(); ++b) {
+        if (d.digest.block_hash[b] != want[b]) {
+            diff.push_back(b);
+            ++per_region[d.digest.blocks[b].region];
+        }
+    }
+    if (diff.empty()) {
+        LOG_ERROR(Lib_Pad,
+                  "jstars synctest:   no 4 KiB block differs at digest time (the bytes changed "
+                  "between the save and the digest: another thread writes them)");
+        return {};
+    }
+    std::string summary;
+    u32 listed = 0;
+    for (size_t r = 0; r < regs.size() && listed < 12; ++r) {
+        if (per_region[r] != 0) {
+            summary += fmt::format("{}{} x{}", listed ? ", " : "", regs[r].name, per_region[r]);
+            ++listed;
+        }
+    }
+    LOG_ERROR(Lib_Pad, "jstars synctest:   {} of {} blocks ({} KiB) differ: {}", diff.size(),
+              want.size(), Detail::kBlock >> 10, summary);
+    std::string first;
+    for (size_t i = 0; i < diff.size() && i < 4; ++i) {
+        const u64 b = diff[i];
+        const auto& blk = d.digest.blocks[b];
+        const auto& reg = regs[blk.region];
+        const u8* live = reg.base + blk.offset;
+        const std::vector<u8>* old = nullptr;
+        if (auto it = d.bytes.find(b); it != d.bytes.end()) {
+            for (const auto& [f, bytes] : it->second) {
+                if (f <= k) {
+                    old = &bytes;
+                }
+            }
+        }
+        std::string line;
+        if (old != nullptr && old->size() == blk.len) {
+            const u64 w = SR::FirstDiff8(old->data(), live, blk.len);
+            const u64 off = blk.offset + w;
+            line = fmt::format("{}+{:#x} (guest {:#x}): first pass {:#018x}, replay {:#018x}",
+                               reg.name, off, reinterpret_cast<u64>(reg.base) + off,
+                               SR::Word(old->data(), blk.len, w), SR::Word(live, blk.len, w));
+            if (first.empty()) {
+                first = fmt::format("{}+{:#x} (guest {:#x})", reg.name, off,
+                                    reinterpret_cast<u64>(reg.base) + off);
+            }
+        } else {
+            line = fmt::format("{}+{:#x} (guest {:#x}, {} bytes): block differs; first-pass "
+                               "bytes not kept ({})",
+                               reg.name, blk.offset, reinterpret_cast<u64>(reg.base) + blk.offset,
+                               blk.len,
+                               d.full ? "store full"
+                                      : "the first pass left it at its window-start value");
+            if (first.empty()) {
+                first = fmt::format("{} block +{:#x} (guest {:#x})", reg.name, blk.offset,
+                                    reinterpret_cast<u64>(reg.base) + blk.offset);
+            }
+        }
+        LOG_ERROR(Lib_Pad, "jstars synctest:   {}", line);
+    }
+    return first;
+}
+
+// ---- the window -------------------------------------------------------------------------------
+
 void RecordRead(State& s, const Snapshot::BoundaryFrame* f) {
-    auto* data = reinterpret_cast<const u8*>(f->args[1]);
-    const s32 count = static_cast<s32>(f->args[2]);
-    PadRead r{static_cast<s32>(f->result), count, {}};
+    auto* data = reinterpret_cast<const u8*>(Snapshot::BoundaryPadData(f));
+    const s32 count = Snapshot::BoundaryPadRequested(f);
+    PadRead r{static_cast<s32>(f->result), count, f->kind, {}};
     if (data != nullptr && count > 0 && count <= 64) {
         r.data.assign(data, data + count * sizeof(Libraries::Pad::OrbisPadData));
     }
@@ -203,8 +648,13 @@ bool ReplayRead(State& s, Snapshot::BoundaryFrame* f) {
         return false; // more reads than on the first pass: the frames already differ
     }
     const auto& r = rec.reads[s.replay_read++];
-    auto* data = reinterpret_cast<u8*>(f->args[1]);
-    if (data != nullptr && static_cast<s32>(f->args[2]) == r.count && !r.data.empty()) {
+    if (r.kind != f->kind) {
+        return false; // another pad import than on the first pass: the frames already differ
+    }
+    // Same buffer layout for both kinds: `count` samples (1 for ReadState); the result is the
+    // sample count (scePadRead) or ORBIS_OK / error (ReadState), replayed as recorded.
+    auto* data = reinterpret_cast<u8*>(Snapshot::BoundaryPadData(f));
+    if (data != nullptr && Snapshot::BoundaryPadRequested(f) == r.count && !r.data.empty()) {
         std::memcpy(data, r.data.data(), r.data.size());
     }
     f->result = static_cast<u64>(static_cast<s64>(r.result));
@@ -219,6 +669,7 @@ void Fail(State& s, const std::string& why) {
 void EndWindow(State& s) {
     s.phase = Phase::Idle;
     s.pass1.clear();
+    s.detail.Clear();
     s.session.DiscardBefore(s.frame);
     if (s.opt.max_windows != 0 && s.windows >= s.opt.max_windows) {
         s.phase = Phase::Off;
@@ -232,6 +683,10 @@ void EndWindow(State& s) {
 // Runs at a frame boundary, after the real pad read.
 void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
     ++s.frame;
+    if (s.frame == 1 || s.frame % 1800 == 0) {
+        LOG_INFO(Lib_Pad, "jstars synctest: boundary frame {} (phase {})", s.frame,
+                 static_cast<int>(s.phase));
+    }
     switch (s.phase) {
     case Phase::Off:
         return;
@@ -240,7 +695,11 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
             return;
         }
         if (!s.configured) {
-            s.configured = Configure(s, f->ctx.rsp);
+            const ConfigResult cr = Configure(s, f->ctx.rsp);
+            if (cr == ConfigResult::Retry) {
+                return; // before the fight: the next window tries again
+            }
+            s.configured = cr == ConfigResult::Ok;
             if (!s.configured) {
                 s.phase = Phase::Off;
                 return;
@@ -259,6 +718,8 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         s.pass1.assign(1, FrameRecord{res.checksum,
                                       {res.region_hashes, res.region_hashes + res.region_count},
                                       {}});
+        s.detail.Clear();
+        DetailRecord(s, 0);
         s.phase = Phase::Record;
         return;
     }
@@ -275,6 +736,7 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         s.pass1.push_back(FrameRecord{res.checksum,
                                       {res.region_hashes, res.region_hashes + res.region_count},
                                       {}});
+        DetailRecord(s, static_cast<u32>(s.frame - s.window_start));
         if (s.frame - s.window_start < s.opt.depth) {
             return;
         }
@@ -288,6 +750,7 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
             EndWindow(s);
             return;
         }
+        DetailAtRewind(s);
         const Status rs = Snapshot::RequestResume(f, ctx);
         if (rs != Status::Ok) {
             ++s.refused;
@@ -330,6 +793,11 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
             }
             Fail(s, "frame " + std::to_string(s.frame) + " (+" + std::to_string(k) +
                         ") differs in " + which);
+            const std::string at = DetailReport(s, static_cast<u32>(k));
+            if (!at.empty()) {
+                LOG_ERROR(Lib_Pad, "jstars synctest: window at frame {}: first difference at {}",
+                          s.window_start, at);
+            }
             EndWindow(s);
             return;
         }
@@ -344,11 +812,16 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
 
 void Hook(Snapshot::BoundaryFrame* f, void* user) {
     auto& s = *static_cast<State*>(user);
+    static std::atomic<u64> calls{0};
+    if (const u64 n = ++calls; n == 1 || n % 3000 == 0) {
+        LOG_INFO(Lib_Pad, "jstars synctest: pad read {} through the hook (boundary frames {})", n,
+                 s.frame);
+    }
     // What HOST_CALL does for every HLE function: the guest caller for logs and patches.
     const VAddr previous = Core::g_guest_caller_address;
     Core::g_guest_caller_address = f->ctx.rip;
     State::boundary_pending = false;
-    f->result = Snapshot::CallWithFrameArgs(s.pad_read, f);
+    f->result = Snapshot::CallBoundaryPassthrough(f); // this entry's import (Read or ReadState)
     Core::g_guest_caller_address = previous;
 
     const bool boundary = State::boundary_pending;
@@ -383,15 +856,43 @@ bool Enabled() {
     return on;
 }
 
-void RegisterPadRead(Core::Loader::SymbolsResolver* sym, void* pad_read_fn) {
+int RegisterPadImports(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns,
+                       Snapshot::BoundaryHook hook, void* user) {
+    struct Import {
+        void* fn;
+        const char* nid;
+        Snapshot::BoundaryKind kind;
+    };
+    const Import imports[] = {
+        {fns.read, "q1cHNfGycLI", Snapshot::BoundaryKind::PadRead},
+        {fns.read_state, "YndgXqQVV7c", Snapshot::BoundaryKind::PadReadState},
+        {fns.read_state_ext, "5Wf4q349s+Q", Snapshot::BoundaryKind::PadReadState},
+    };
+    static_assert(std::size(imports) <= Snapshot::kBoundaryEntries);
+    Snapshot::SetBoundaryHook(hook, user);
+    int linked = 0;
+    for (u32 i = 0; i < std::size(imports); ++i) {
+        const Import& im = imports[i];
+        if (im.fn == nullptr) {
+            continue;
+        }
+        Snapshot::SetBoundaryPassthrough(i, im.fn, im.kind);
+        LinkSymbolImpl(sym, im.nid, "libScePad", 1, "libScePad",
+                       reinterpret_cast<u64>(Snapshot::BoundaryThunk(i)),
+                       Core::Loader::SymbolType::Function);
+        ++linked;
+    }
+    return linked;
+}
+
+void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) {
     auto& s = Get();
-    s.pad_read = pad_read_fn;
-    Snapshot::SetBoundaryPassthrough(pad_read_fn);
-    Snapshot::SetBoundaryHook(&Hook, &s);
-    LinkSymbolImpl(sym, "q1cHNfGycLI", "libScePad", 1, "libScePad",
-                   reinterpret_cast<u64>(&jstars_snapshot_boundary_thunk),
-                   Core::Loader::SymbolType::Function);
-    LOG_INFO(Lib_Pad, "jstars synctest: pad read goes through the boundary thunk");
+    const int n = RegisterPadImports(sym, fns, &Hook, &s);
+    LOG_INFO(Lib_Pad, "jstars synctest: pad read goes through the boundary thunk ({} imports)", n);
+}
+
+void RegisterPadRead(Core::Loader::SymbolsResolver* sym, void* pad_read_fn) {
+    RegisterPadRead(sym, PadReadFns{pad_read_fn, nullptr, nullptr});
 }
 
 void NoteBoundary() {

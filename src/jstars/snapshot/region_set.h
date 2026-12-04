@@ -63,7 +63,9 @@ public:
 
     /// Resolves a region whose address is only known at run time (an entry with "kind" and no
     /// "addr", e.g. the main thread's stack above the boundary rsp, or a heap block found by its
-    /// allocation site). Return false to reject the entry.
+    /// allocation site). Return false to reject the entry. On entry *size holds the entry's
+    /// "size" (0 if none). Returning true with *size == 0 adds nothing for that entry (the
+    /// resolver may have added regions itself, or the entry is only a precondition).
     using Resolver = bool (*)(void* ctx, std::string_view name, std::string_view kind, u64* addr,
                               u64* size);
 
@@ -74,7 +76,8 @@ public:
     ///                    "exclude": [ { "offset": "0x120", "size": 8, "why": "cache ptr" } ] },
     ///                  { "name": "main_stack", "kind": "main_stack" } ],
     ///     "exclude": [ { "addr": "0x8012350000", "size": 16, "why": "free-running timer" } ] }
-    /// Top-level "exclude" entries are absolute and applied to whichever regions they overlap.
+    /// Top-level "exclude" entries are absolute and applied to whichever regions they overlap; an
+    /// entry with "kind" instead of "addr" goes through the resolver ({ "kind": ..., "size": 8 }).
     bool ParseJson(std::string_view text, std::string* error, Resolver resolver = nullptr,
                    void* resolver_ctx = nullptr);
 

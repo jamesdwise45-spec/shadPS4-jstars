@@ -259,8 +259,14 @@ bool RegionSet::ParseJson(std::string_view text, std::string* error, Resolver re
             if (kind && kind->type == Value::Type::String) {
                 k = kind->text;
             }
+            if (u64 hint = 0; ToU64(r.Get("size"), &hint)) {
+                size = hint; // optional size for the resolver (e.g. a pointer-chain region)
+            }
             if (!resolver || !resolver(resolver_ctx, name->text, k, &addr, &size)) {
                 return fail("unresolved region (kind \"" + std::string(k) + "\")");
+            }
+            if (size == 0) {
+                continue; // resolved to nothing here (the resolver added any regions itself)
             }
         }
         const int idx = Add(name->text, reinterpret_cast<void*>(addr), size);
@@ -280,7 +286,28 @@ bool RegionSet::ParseJson(std::string_view text, std::string* error, Resolver re
     if (const Value* ex = root.Get("exclude"); ex && ex->type == Value::Type::Array) {
         for (size_t i = 0; i < ex->items.size(); ++i) {
             u64 addr = 0, len = 0;
-            if (!ToU64(ex->items[i].Get("addr"), &addr) || !ToU64(ex->items[i].Get("size"), &len)) {
+            const Value& e = ex->items[i];
+            const Value* kind = e.Get("kind");
+            if (!e.Get("addr") && kind && kind->type == Value::Type::String) {
+                // Run-time address (e.g. an eboot-relative word): resolved like a region entry.
+                const Value* name = e.Get("name");
+                if (u64 hint = 0; ToU64(e.Get("size"), &hint)) {
+                    len = hint;
+                }
+                const std::string_view n =
+                    name && name->type == Value::Type::String ? std::string_view(name->text)
+                                                              : std::string_view("exclude");
+                if (!resolver || !resolver(resolver_ctx, n, kind->text, &addr, &len)) {
+                    *err = "exclude[" + std::to_string(i) + "]: unresolved (kind \"" + kind->text +
+                           "\")";
+                    return false;
+                }
+                if (len != 0) {
+                    ExcludeRange(reinterpret_cast<const void*>(addr), len);
+                }
+                continue;
+            }
+            if (!ToU64(e.Get("addr"), &addr) || !ToU64(e.Get("size"), &len)) {
                 *err = "exclude[" + std::to_string(i) + "]: bad addr/size";
                 return false;
             }

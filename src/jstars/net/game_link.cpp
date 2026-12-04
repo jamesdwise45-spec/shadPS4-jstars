@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -18,16 +19,26 @@
 
 #include "common/logging/log.h"
 #include "common/scm_rev.h"
+#include "common/singleton.h"
 #include "core/cpu_patches.h"
 #include "core/libraries/pad/pad.h"
+#include "core/linker.h"
+#include "jstars/frame_clock.h"
+#include "jstars/m0/m0_internal.h"
+#include "jstars/net/det_time.h"
 #include "jstars/net/game_link.h"
 #include "jstars/pad_script.h"
 #include "jstars/net/handshake.h"
 #include "jstars/net/host_loop.h"
 #include "jstars/net/join_code.h"
+#include "jstars/net/state_sync.h"
 #include "jstars/net/udp_transport.h"
 #include "jstars/mode/mode.h"
 #include "jstars/resim/resim_driver.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace JStars::Net::GameLink {
 
@@ -44,6 +55,12 @@ struct Options {
     NetAddress host_ip = NetAddress::Loopback4(0);
     std::string code_file;
     int window = 0; // resim mode when > 0
+    bool state_sync = true;   // JSTARS_NETPLAY_STATE_SYNC=0 turns it off (A/B runs)
+    std::string seed_list;    // JSTARS_NETPLAY_SEED_LIST=<file>; empty = compiled-in v1.02 list
+    bool sync_m0 = false;     // JSTARS_NETPLAY_SYNC_M0=1: also check the JSTARS_M0_HASH parts
+    int sync_every = 60;      // JSTARS_NETPLAY_SYNC_EVERY=<frames>; 0 = no sync check
+    bool det_time = false;    // JSTARS_NETPLAY_DET_TIME=1
+    s64 det_period_us = JStars::Net::DetTime::kDefaultPeriodUs;
 };
 
 enum class Phase { Setup, Linked, Ended, Off };
@@ -65,6 +82,8 @@ struct State {
     std::atomic<s64> last_game_call_us{0};
     std::thread keepalive;
     bool resim_attached = false;
+    std::unique_ptr<StateSync> sync;
+    bool det_time_logged = false;
 };
 
 thread_local bool tl_boundary = false;
@@ -124,7 +143,166 @@ Options ParseOptions() {
         o.window = std::clamp(static_cast<int>(std::strtol(w, nullptr, 10)), 0,
                               Netcore::kMaxPredictionLimit);
     }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_STATE_SYNC"); v2 != nullptr && v2[0] == '0') {
+        o.state_sync = false;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_SEED_LIST"); v2 != nullptr && *v2 != '\0') {
+        o.seed_list = v2;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_SYNC_M0"); v2 != nullptr && v2[0] == '1') {
+        o.sync_m0 = true;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_SYNC_EVERY"); v2 != nullptr && *v2 != '\0') {
+        o.sync_every = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 0, 100000);
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_TIME"); v2 != nullptr && v2[0] == '1') {
+        o.det_time = true;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_TIME_US"); v2 != nullptr && *v2 != '\0') {
+        o.det_period_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 1000, 1000000);
+    }
+    // Deterministic main-thread time: switched on here (first pad read), used from the next boundary on.
+    DetTime::Configure(o.det_time, o.det_period_us, DetTime::kDefaultBaseUs);
+    if (o.det_time) {
+        LOG_WARNING(Lib_Pad,
+                    "jstars netplay: frame-derived process time on the main thread (JSTARS_NETPLAY_DET_TIME=1, "
+                    "{} us per frame, base {} us); other threads keep the real clock",
+                    o.det_period_us, DetTime::kDefaultBaseUs);
+    }
     return o;
+}
+
+// ---- state sync glue: guest memory as the sync sees it (guest address == host address) ----
+
+#ifdef _WIN32
+bool HostAccessible(u64 addr, u64 size, bool write) {
+    while (size != 0) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) == 0 ||
+            mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+            return false;
+        }
+        const DWORD p = mbi.Protect & 0xFF;
+        const bool readable = p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
+                              p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE ||
+                              p == PAGE_EXECUTE_WRITECOPY;
+        const bool writable = p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE;
+        if (!(write ? writable : readable)) {
+            return false;
+        }
+        const u64 end = reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize;
+        const u64 n = std::min<u64>(end - addr, size);
+        addr += n;
+        size -= n;
+    }
+    return true;
+}
+#endif
+
+bool GuestRead(u64 addr, void* dst, size_t n) {
+    if (addr == 0 || addr + n < addr) {
+        return false;
+    }
+#ifdef _WIN32
+    if (HostAccessible(addr, n, false)) {
+        std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
+        return true;
+    }
+#endif
+    // Not host-readable as is (protected for tracking, or backed elsewhere): the M0 reader knows the backing.
+    JStars::M0::ReadGuest(addr, static_cast<u8*>(dst), n);
+    return true;
+}
+
+bool GuestWrite(u64 addr, const void* src, size_t n) {
+#ifdef _WIN32
+    if (addr == 0 || addr + n < addr || !HostAccessible(addr, n, true)) {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(addr), src, n);
+    return true;
+#else
+    (void)addr;
+    (void)src;
+    (void)n;
+    return false;
+#endif
+}
+
+bool ModuleBase(const std::string& mod, u64& base) {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    for (s32 i = 0;; ++i) {
+        Core::Module* m = linker->GetModule(i);
+        if (m == nullptr) {
+            return false;
+        }
+        if (m->name == mod || m->file.stem().string() == mod || m->file.filename().string() == mod) {
+            base = m->GetBaseAddress();
+            return true;
+        }
+    }
+}
+
+bool ReadTextFile(const std::string& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+// The item list: compiled-in v1.02, or JSTARS_NETPLAY_SEED_LIST; plus the M0 hash parts on request.
+bool LoadSyncItems(const Options& o, std::vector<SyncItem>& items) {
+    std::string err;
+    if (o.seed_list.empty()) {
+        items = DefaultItemsV102();
+        LOG_INFO(Lib_Pad, "jstars netplay: state sync items: compiled-in v1.02 list ({} items)",
+                 items.size());
+    } else {
+        std::string text;
+        if (!ReadTextFile(o.seed_list, text)) {
+            LOG_ERROR(Lib_Pad, "jstars netplay: cannot read JSTARS_NETPLAY_SEED_LIST {}; state sync off",
+                      o.seed_list);
+            return false;
+        }
+        if (!ParseItemList(text, items, err)) {
+            LOG_ERROR(Lib_Pad, "jstars netplay: {}: {}; state sync off", o.seed_list, err);
+            return false;
+        }
+        LOG_INFO(Lib_Pad, "jstars netplay: state sync items from {} ({} items)", o.seed_list,
+                 items.size());
+    }
+    if (o.sync_m0) {
+        const char* m0 = std::getenv("JSTARS_M0_HASH");
+        std::string text;
+        std::vector<SyncItem> more;
+        if (m0 == nullptr || !ReadTextFile(m0, text) || !ParseItemList(text, more, err)) {
+            LOG_ERROR(Lib_Pad, "jstars netplay: JSTARS_NETPLAY_SYNC_M0=1 needs a readable "
+                               "JSTARS_M0_HASH list {}",
+                      err);
+        } else {
+            const size_t n = AppendCheckItems(items, more);
+            LOG_INFO(Lib_Pad, "jstars netplay: sync check also hashes {} M0 parts from {}", n, m0);
+        }
+    }
+    return true;
+}
+
+void SyncLog(StateSync::Level l, const std::string& msg) {
+    switch (l) {
+    case StateSync::Level::Info:
+        LOG_INFO(Lib_Pad, "jstars netplay: [clock frame {}] {}", JStars::FrameClock::Frame(), msg);
+        break;
+    case StateSync::Level::Warning:
+        LOG_WARNING(Lib_Pad, "jstars netplay: [clock frame {}] {}", JStars::FrameClock::Frame(), msg);
+        break;
+    case StateSync::Level::Error:
+        LOG_ERROR(Lib_Pad, "jstars netplay: [clock frame {}] {}", JStars::FrameClock::Frame(), msg);
+        break;
+    }
 }
 
 u64 Random64() {
@@ -204,6 +382,24 @@ bool Setup(State& s) {
     HostLoopHooks hooks;
     hooks.now_us = &NowUs;
     hooks.adopter = s.opt.role == Role::Host ? &s.udp : nullptr;
+    // Start-state sync + sync check (delay-based only; the resim driver has its own frame boundaries).
+    if (s.opt.state_sync && s.opt.window == 0) {
+        StateSyncConfig sc;
+        if (LoadSyncItems(s.opt, sc.items)) {
+            sc.host = s.opt.role == Role::Host;
+            sc.nonce = info.session_nonce;
+            sc.peer_address = lc.peer_address;
+            sc.check_interval = s.opt.sync_every;
+            GuestAccess g;
+            g.module_base = &ModuleBase;
+            g.read = &GuestRead;
+            g.write = &GuestWrite;
+            s.sync = std::make_unique<StateSync>(std::move(sc), s.udp, std::move(g), &SyncLog);
+            hooks.sync = s.sync.get();
+        }
+    } else if (s.opt.state_sync) {
+        LOG_WARNING(Lib_Pad, "jstars netplay: state sync is delay-based only; off with JSTARS_NETPLAY_WINDOW");
+    }
     // Sync check: needs the fight-state region list; until then only the inputs are compared.
     lc.disconnect_ms = 8000; // the other copy may be busy loading for a few seconds
     s.loop = std::make_unique<HostLoop>(lc, s.udp, std::move(hooks));
@@ -237,8 +433,14 @@ Netcore::Input8 ToInput(const OrbisPadData& d) {
 }
 
 void Apply(const Netcore::Input8& in, OrbisPadData* data, int count) {
+    // JSTARS_NETPLAY_DET_TIME=1: sample timestamps follow the frame clock too (newest = the frame's time, older
+    // samples 1 ms apart), so a hold/repeat timer driven by them sees the same time on both PCs.
+    const u64 frame_us = DetTime::FrameTimeUs();
     for (int k = 0; k < count; ++k) {
         auto& d = data[k];
+        if (frame_us != 0) {
+            d.timestamp = frame_us - static_cast<u64>(count - 1 - k) * 1000;
+        }
         const u32 keep = static_cast<u32>(d.buttons) & ~0xFFFFu; // touch pad click stays local
         d.buttons = static_cast<Libraries::Pad::OrbisPadButtonDataOffset>(keep | in.buttons);
         d.leftStick = {in.lx, in.ly};
@@ -262,6 +464,22 @@ void Finish(State& s) {
         e = s.loop->End();
     }
     LOG_WARNING(Lib_Pad, "jstars netplay: match ended at frame {}: {}", e.frame, e.message);
+    if (s.sync) {
+        std::lock_guard lk(s.loop_mutex);
+        const auto& st = s.sync->Stats();
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: state sync totals: events {}, seeds sent {} acked {} received {} applied {}, "
+                 "frame mismatches {}, timeouts {}, rejects {}, held boundaries {}, checks {} compared {} OK {} "
+                 "mismatched {}, first desync frame {} ({})",
+                 st.events, st.seeds_sent, st.seeds_acked, st.seeds_received, st.seeds_applied,
+                 st.seed_frame_mismatches, st.seed_timeouts, st.seed_rejects, st.holds, st.checks_local,
+                 st.checks_compared, st.checks_ok, st.check_mismatches, st.first_desync_frame,
+                 st.first_desync_parts);
+    }
+    if (DetTime::On()) {
+        LOG_INFO(Lib_Pad, "jstars netplay: frame-derived time reads {}, base moves {}",
+                 DetTime::DeterministicReads(), DetTime::BaseMoves());
+    }
     SetStatus(s, e.message);
     s.phase = Phase::Ended;
 }
@@ -292,6 +510,11 @@ void Step(State& s) {
             s.current = r.inputs;
             s.have_frame = true;
             SetStatus(s, s.loop->StatusLine());
+            if (!s.det_time_logged && DetTime::DeterministicReads() != 0) {
+                s.det_time_logged = true;
+                LOG_INFO(Lib_Pad, "jstars netplay: first frame-derived time read answered (frame {})",
+                         r.frame);
+            }
             return;
         case TickKind::Ended:
             Finish(s);
@@ -334,6 +557,10 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
     auto& s = Get();
     if (player == 0 && count > 0) {
         s.local = ToInput(data[count - 1]);
+    }
+    if (boundary) {
+        // Marks this (the main) thread for the frame-derived clock; no-op unless JSTARS_NETPLAY_DET_TIME=1.
+        DetTime::OnBoundary(JStars::FrameClock::Frame());
     }
     if (s.opt.window > 0) {
         // Resim mode: the boundary hook runs the match after this read returns.

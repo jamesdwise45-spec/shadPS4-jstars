@@ -7,8 +7,11 @@
 // words above the entry rsp) and asks the thunk to resume at state 3's context. The guest must
 // continue from state 3 with every register, the stack marker, MXCSR and the x87 CW as they were,
 // and receive the hook's return value. A resume at another rsp must be refused. The FP guard must
-// flag a changed rounding mode.
+// flag a changed rounding mode. The same run goes through every thunk entry (each with its own
+// kind): the frame must name the entry and kind, and the capture / resume must be identical. With
+// no hook each entry forwards to its own passthrough; the pad helpers read both kinds right.
 
+#include <cstddef>
 #include <cstring>
 #include <vector>
 #include "jstars/snapshot/boundary.h"
@@ -34,7 +37,9 @@ struct GuestCtx {
     u16 pad;
     u64 nobs;    // +16
     Obs obs[64]; // +24
+    void* thunk; // +4632: the thunk entry the guest calls
 };
+static_assert(offsetof(GuestCtx, thunk) == 4632);
 
 } // namespace
 
@@ -78,7 +83,7 @@ test_guest_loop:
     imulq   $7, %rbx, %rax
     pushq   %rax
     movq    %r15, %rdi
-    callq   jstars_snapshot_boundary_thunk
+    callq   *4632(%r15)
     popq    %rcx
     movq    16(%r15), %rdx
     imulq   $72, %rdx, %rdx
@@ -127,12 +132,18 @@ struct HookState {
     FpControlGuard guard;
     Status guard_at_3 = Status::Ok;
     Status guard_at_4 = Status::Ok;
+    u32 want_entry = 0;
+    BoundaryKind want_kind = BoundaryKind::PadRead;
+    int bad_entry = 0;
 };
 
 void Hook(BoundaryFrame* f, void* user) {
     HookState& h = *static_cast<HookState*>(user);
     GuestCtx* g = reinterpret_cast<GuestCtx*>(f->args[0]);
     ++h.calls;
+    if (f->entry != h.want_entry || f->kind != h.want_kind) {
+        ++h.bad_entry;
+    }
     h.seen_states.push_back(g->state);
     f->result = 100 + g->state;
     if (g->state == 0) {
@@ -181,15 +192,41 @@ extern "C" __attribute__((sysv_abi)) u64 Passthrough(u64 a, u64, u64, u64, u64, 
     return 0; // ends the guest loop
 }
 
-} // namespace
+// Per-entry passthroughs: each counts its own calls.
+u64 g_entry_calls[kBoundaryEntries]{};
+u64 g_entry_arg[kBoundaryEntries]{};
+template <u32 N>
+__attribute__((sysv_abi)) u64 EntryPassthrough(u64 a, u64, u64, u64, u64, u64) {
+    ++g_entry_calls[N];
+    g_entry_arg[N] = a;
+    return 0;
+}
+void* const kEntryPassthrough[kBoundaryEntries] = {
+    reinterpret_cast<void*>(&EntryPassthrough<0>), reinterpret_cast<void*>(&EntryPassthrough<1>),
+    reinterpret_cast<void*>(&EntryPassthrough<2>), reinterpret_cast<void*>(&EntryPassthrough<3>)};
 
-int main() {
+// Hook that runs the entry's real function through CallBoundaryPassthrough.
+int g_forward_calls = 0;
+void ForwardHook(BoundaryFrame* f, void*) {
+    ++g_forward_calls;
+    f->result = CallBoundaryPassthrough(f);
+}
+
+// The save / resume run through one entry (see the file comment).
+void RunResumeTest(u32 entry, BoundaryKind kind) {
     HookState h;
+    h.want_entry = entry;
+    h.want_kind = kind;
     GuestCtx g{};
+    g.thunk = BoundaryThunk(entry);
+    CHECK(g.thunk != nullptr);
+    CHECK(SetBoundaryPassthrough(entry, nullptr, kind));
     SetBoundaryHook(&Hook, &h);
     const FpControl before = ReadFpControl();
     test_guest_loop(&g);
     const FpControl after = ReadFpControl();
+    SetBoundaryHook(nullptr, nullptr);
+    CHECK(h.bad_entry == 0);
 
     // Expected sequence of observed states: 0..5, then 3 (resumed, result 200), 4..10.
     const u64 expect[] = {0, 1, 2, 3, 4, 5, 3, 4, 5, 6, 7, 8, 9, 10};
@@ -216,15 +253,78 @@ int main() {
     CHECK(h.guard.Mismatches() == 3); // state 3 once, state 4 before and after the resume
     // The host's own FP state is intact after the loop (the guest restores defaults itself).
     CHECK(before.fcw == after.fcw || (after.fcw & 0x0f3f) == 0x027f);
+}
+
+} // namespace
+
+int main() {
+    CHECK(BoundaryThunk(0) == reinterpret_cast<void*>(&jstars_snapshot_boundary_thunk));
+    CHECK(BoundaryThunk(kBoundaryEntries) == nullptr);
+    CHECK(!SetBoundaryPassthrough(kBoundaryEntries, nullptr, BoundaryKind::PadRead));
+    for (u32 i = 0; i < kBoundaryEntries; ++i) {
+        for (u32 j = 0; j < i; ++j) {
+            CHECK(BoundaryThunk(i) != BoundaryThunk(j));
+        }
+    }
+    RunResumeTest(0, BoundaryKind::PadRead);
+    RunResumeTest(1, BoundaryKind::PadReadState);
+    RunResumeTest(2, BoundaryKind::PadReadState);
+    RunResumeTest(3, BoundaryKind::PadRead);
 
     // No hook: the thunk forwards to the passthrough with the original arguments.
     SetBoundaryHook(nullptr, nullptr);
     SetBoundaryPassthrough(reinterpret_cast<void*>(&Passthrough));
+    CHECK(BoundaryPassthrough(0) == reinterpret_cast<void*>(&Passthrough));
     GuestCtx g2{};
+    g2.thunk = reinterpret_cast<void*>(&jstars_snapshot_boundary_thunk);
     test_guest_loop(&g2);
     CHECK(PS4_PASSTHROUGH_CALLS == 1);
     CHECK(g2.nobs == 1 && g2.obs[0].rbx == 0 && g2.obs[0].result == 0);
     CHECK(g_passthrough_arg == reinterpret_cast<u64>(&g2));
+
+    // Each entry forwards to its own passthrough, without a hook and through a hook.
+    for (u32 i = 0; i < kBoundaryEntries; ++i) {
+        CHECK(SetBoundaryPassthrough(i, kEntryPassthrough[i],
+                                     i == 1 || i == 2 ? BoundaryKind::PadReadState
+                                                      : BoundaryKind::PadRead));
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        SetBoundaryHook(pass == 0 ? nullptr : &ForwardHook, nullptr);
+        for (u32 i = 0; i < kBoundaryEntries; ++i) {
+            GuestCtx gi{};
+            gi.thunk = BoundaryThunk(i);
+            test_guest_loop(&gi);
+            CHECK(gi.nobs == 1 && gi.obs[0].result == 0);
+            for (u32 j = 0; j < kBoundaryEntries; ++j) {
+                CHECK(g_entry_calls[j] == (j <= i ? pass + 1u : static_cast<u64>(pass)));
+            }
+            CHECK(g_entry_arg[i] == reinterpret_cast<u64>(&gi));
+        }
+    }
+    CHECK(g_forward_calls == static_cast<int>(kBoundaryEntries));
+    SetBoundaryHook(nullptr, nullptr);
+    CHECK(PS4_PASSTHROUGH_CALLS == 1);
+
+    // Pad helpers: scePadRead (count in args[2], result = samples) and scePadReadState (one
+    // sample, result ORBIS_OK or a negative error).
+    {
+        BoundaryFrame f{};
+        f.args[1] = 0x1000;
+        f.args[2] = 4;
+        f.kind = BoundaryKind::PadRead;
+        f.result = 3;
+        CHECK(BoundaryPadData(&f) == 0x1000);
+        CHECK(BoundaryPadRequested(&f) == 4);
+        CHECK(BoundaryPadSamples(&f) == 3);
+        f.result = static_cast<u64>(static_cast<s64>(-2137911294)); // an error code
+        CHECK(BoundaryPadSamples(&f) == 0);
+        f.kind = BoundaryKind::PadReadState;
+        f.args[2] = 0xdeadbeef; // garbage third register: ignored
+        CHECK(BoundaryPadRequested(&f) == 1);
+        CHECK(BoundaryPadSamples(&f) == 0);
+        f.result = 0; // ORBIS_OK
+        CHECK(BoundaryPadSamples(&f) == 1);
+    }
 
     // Guard on the current thread.
     FpControlGuard cur;

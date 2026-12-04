@@ -28,6 +28,7 @@
 #include <unistd.h>
 #endif
 #include "jstars/m0/m0.h"
+#include "jstars/net/det_time.h"
 
 namespace Libraries::Kernel {
 
@@ -58,7 +59,15 @@ u64 PS4_SYSV_ABI sceKernelGetCpuFrequency() {
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() {
     JStars::M0::Count(JStars::M0::Ev::TimeProcess);
     // TODO: this timer should support suspends, so initial ptc needs to be updated on wake up
-    return clock->GetTimeUS(initial_host_uptime);
+    const u64 real = clock->GetTimeUS(initial_host_uptime);
+    // JSTARS_NETPLAY + JSTARS_NETPLAY_DET_TIME=1 only: frame-derived on the game's main thread.
+    if (JStars::Net::DetTime::On()) [[unlikely]] {
+        u64 det = 0;
+        if (JStars::Net::DetTime::ProcessTimeUs(real, det)) {
+            return det;
+        }
+    }
+    return real;
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() {
@@ -72,6 +81,12 @@ u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() {
 
 u64 PS4_SYSV_ABI sceKernelReadTsc() {
     JStars::M0::Count(JStars::M0::Ev::TimeTsc);
+    if (JStars::Net::DetTime::On()) [[unlikely]] {
+        u64 det = 0;
+        if (JStars::Net::DetTime::Tsc(initial_ptc, sceKernelGetTscFrequency(), det)) {
+            return det;
+        }
+    }
     return Core::ScaleHostTsc(clock->GetUptime());
 }
 

@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include "jstars/netcore/hash.h"
+#include "state_sync.h"
 #include "udp_transport.h"
 
 namespace JStars::Net {
@@ -52,6 +53,11 @@ public:
                 return -1;
             if (IsNetPacket(buf, size_t(n))) {
                 o_.HandleNet(from, buf, size_t(n), o_.now_);
+                continue;
+            }
+            if (IsSyncPacket(buf, size_t(n))) {
+                if (o_.hooks_.sync && from == o_.cfg_.peer_address)
+                    o_.hooks_.sync->OnPacket(buf, size_t(n), o_.now_);
                 continue;
             }
             if (from != o_.cfg_.peer_address)
@@ -371,6 +377,30 @@ TickResult HostLoop::Tick(const Input8& local) {
         return r;
     }
 
+    // A frame held by the state-sync gate: keep the network moving, hand it out once the gate opens. The game has not
+    // run it, so no checksum is due and no new local input is added.
+    if (held_) {
+        session_->Poll(now);
+        hooks_.sync->Poll(now);
+        DrainEvents(now);
+        ProcessPeerEnd(now);
+        if (Ended()) {
+            held_ = false;
+            r.kind = TickKind::Ended;
+            return r;
+        }
+        if (hooks_.sync->AtBoundary(held_result_.frame, now) == Gate::Proceed) {
+            held_ = false;
+            r = held_result_;
+            r.kind = TickKind::Run;
+        } else {
+            r.kind = TickKind::Wait;
+        }
+        r.rate = RateMultiplier();
+        r.delay = session_->InputDelay();
+        return r;
+    }
+
     // The game ran the frame we handed out last time: its state now is "after frame pending_cs_".
     if (pending_cs_ != kNoFrame) {
         ChecksumResult c;
@@ -429,6 +459,15 @@ TickResult HostLoop::Tick(const Input8& local) {
         EndMatch(EndKind::ConnectionLost, kNoFrame, true, "The connection to the other player was lost.", now);
         r.kind = TickKind::Ended;
         break;
+    }
+    if (hooks_.sync) {
+        hooks_.sync->Poll(now);
+        // State sync at the boundary before this frame (seed write on the joiner, sync check on both).
+        if (r.kind == TickKind::Run && hooks_.sync->AtBoundary(r.frame, now) == Gate::Hold) {
+            held_ = true;
+            held_result_ = r;
+            r.kind = TickKind::Wait;
+        }
     }
     return r;
 }
@@ -505,6 +544,8 @@ void HostLoop::Poll() {
         break;
     case Phase::Session:
         session_->Poll(now);
+        if (hooks_.sync)
+            hooks_.sync->Poll(now);
         DrainEvents(now);
         ProcessPeerEnd(now);
         break;

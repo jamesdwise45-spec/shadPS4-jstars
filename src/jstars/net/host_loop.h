@@ -43,6 +43,7 @@
 namespace JStars::Net {
 
 class AddressAdopter;
+class StateSync;
 
 struct ChecksumResult {
     uint64_t value = 0;
@@ -68,6 +69,10 @@ struct HostLoopHooks {
     std::function<int64_t()> now_us;                                    // required: monotonic microseconds
     std::function<bool(Netcore::Frame, ChecksumResult&)> checksum;      // optional; state right after `frame` ran
     AddressAdopter* adopter = nullptr;                                  // the UdpTransport on the host; null otherwise
+    // Optional start-state sync (state_sync.h), delay-based mode only. Its 'J','S' packets are routed to it; before a
+    // frame is handed out as Run its AtBoundary(frame) gate runs, and while it answers Hold, Tick returns Wait and
+    // hands out that same frame once the gate opens (the session does not move on meanwhile).
+    StateSync* sync = nullptr;
 };
 
 enum class TickKind : uint8_t { Handshaking, Run, Wait, Ended };
@@ -168,6 +173,8 @@ private:
     int64_t refused_us_ = 0;
     int64_t wrong_reply_us_ = INT64_MIN / 2;
     Netcore::Frame pending_cs_ = Netcore::kNoFrame;
+    bool held_ = false;      // a Run result waits for the state-sync gate
+    TickResult held_result_{};
     bool interrupted_ = false;
     bool ever_interrupted_ = false;
     EndInfo end_;

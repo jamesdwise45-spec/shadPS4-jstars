@@ -15,7 +15,8 @@ namespace JStars::Snapshot {
 namespace {
 std::atomic<BoundaryHook> g_hook{nullptr};
 std::atomic<void*> g_hook_user{nullptr};
-std::atomic<void*> g_passthrough{nullptr};
+std::atomic<void*> g_passthrough[kBoundaryEntries]{};
+std::atomic<u32> g_kind[kBoundaryEntries]{};
 using SysvFn6 = u64(JSTARS_SYSV*)(u64, u64, u64, u64, u64, u64);
 } // namespace
 
@@ -25,7 +26,42 @@ void SetBoundaryHook(BoundaryHook hook, void* user) {
 }
 
 void SetBoundaryPassthrough(void* sysv_fn) {
-    g_passthrough.store(sysv_fn, std::memory_order_release);
+    SetBoundaryPassthrough(0, sysv_fn, BoundaryKind::PadRead);
+}
+
+bool SetBoundaryPassthrough(u32 entry, void* sysv_fn, BoundaryKind kind) {
+    if (entry >= kBoundaryEntries) {
+        return false;
+    }
+    g_kind[entry].store(static_cast<u32>(kind), std::memory_order_release);
+    g_passthrough[entry].store(sysv_fn, std::memory_order_release);
+    return true;
+}
+
+void* BoundaryThunk(u32 entry) {
+    switch (entry) {
+    case 0:
+        return reinterpret_cast<void*>(&jstars_snapshot_boundary_thunk);
+    case 1:
+        return reinterpret_cast<void*>(&jstars_snapshot_boundary_thunk_1);
+    case 2:
+        return reinterpret_cast<void*>(&jstars_snapshot_boundary_thunk_2);
+    case 3:
+        return reinterpret_cast<void*>(&jstars_snapshot_boundary_thunk_3);
+    default:
+        return nullptr;
+    }
+}
+static_assert(kBoundaryEntries == 4, "add the new entries to BoundaryThunk and the assembly");
+
+void* BoundaryPassthrough(u32 entry) {
+    return entry < kBoundaryEntries ? g_passthrough[entry].load(std::memory_order_acquire)
+                                    : nullptr;
+}
+
+u64 CallBoundaryPassthrough(const BoundaryFrame* f) {
+    void* fn = BoundaryPassthrough(f->entry);
+    return fn ? CallWithFrameArgs(fn, f) : 0;
 }
 
 Status RequestResume(BoundaryFrame* frame, const BoundaryContext* ctx) {
@@ -81,6 +117,9 @@ Status FpControlGuard::CheckCurrent() {
 
 extern "C" JSTARS_SYSV void jstars_snapshot_boundary_dispatch(JStars::Snapshot::BoundaryFrame* f) {
     using namespace JStars::Snapshot;
+    f->kind = f->entry < kBoundaryEntries
+                  ? static_cast<BoundaryKind>(g_kind[f->entry].load(std::memory_order_acquire))
+                  : BoundaryKind::PadRead;
     const BoundaryHook hook = g_hook.load(std::memory_order_acquire);
     if (hook) {
         hook(f, g_hook_user.load(std::memory_order_acquire));
@@ -90,19 +129,40 @@ extern "C" JSTARS_SYSV void jstars_snapshot_boundary_dispatch(JStars::Snapshot::
         }
         return;
     }
-    void* fn = g_passthrough.load(std::memory_order_acquire);
-    f->result = fn ? CallWithFrameArgs(fn, f) : 0;
+    f->result = CallBoundaryPassthrough(f);
 }
 
 // Frame layout: see BoundaryFrame. 152 bytes keep rsp 16-byte aligned at the dispatcher call
 // (rsp = 8 mod 16 at entry).
+// Each entry loads its index into r11d (caller-saved scratch, never an argument register in
+// SysV) and jumps to the shared capture path; the entries push nothing, so rsp at the capture is
+// still the guest's rsp at the call and the frame is identical for every entry.
 // clang-cl assembles module-level asm in Intel syntax by default: switch explicitly.
 __asm__(R"(
     .att_syntax prefix
     .text
     .globl jstars_snapshot_boundary_thunk
+    .globl jstars_snapshot_boundary_thunk_1
+    .globl jstars_snapshot_boundary_thunk_2
+    .globl jstars_snapshot_boundary_thunk_3
     .p2align 4
 jstars_snapshot_boundary_thunk:
+    movl    $0, %r11d
+    jmp     jstars_snapshot_boundary_common
+    .p2align 4
+jstars_snapshot_boundary_thunk_1:
+    movl    $1, %r11d
+    jmp     jstars_snapshot_boundary_common
+    .p2align 4
+jstars_snapshot_boundary_thunk_2:
+    movl    $2, %r11d
+    jmp     jstars_snapshot_boundary_common
+    .p2align 4
+jstars_snapshot_boundary_thunk_3:
+    movl    $3, %r11d
+    jmp     jstars_snapshot_boundary_common
+    .p2align 4
+jstars_snapshot_boundary_common:
     subq    $152, %rsp
     movq    %rbx, 0(%rsp)
     movq    %rbp, 8(%rsp)
@@ -125,6 +185,8 @@ jstars_snapshot_boundary_thunk:
     movq    %r9, 112(%rsp)
     movq    $0, 120(%rsp)
     movq    $0, 128(%rsp)
+    movl    %r11d, 136(%rsp)
+    movl    $0, 140(%rsp)
     movq    %rsp, %rdi
     callq   jstars_snapshot_boundary_dispatch
     movq    128(%rsp), %r11
