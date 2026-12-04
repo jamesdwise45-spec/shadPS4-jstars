@@ -63,6 +63,7 @@ public:
     std::map<std::string, Stub> stubs;   // rematch stubs by sid (requested API, LOBBY_REVIEW F11)
     std::map<std::string, int> peeks;   // rematch peeks answered, by pid (the request budget tests)
     std::string region = "FRA";
+    bool one_address = false;   // all clients share one internet address (worker.js opQuick: one waiting ticket each)
     bool room_rtt = false;      // the proposed room ping: heartbeat / ready keep "rtt_ms", member views show it per slot
 
     std::pair<int, std::string> handle(const std::string& method, const std::string& path, const std::string& body)
@@ -361,6 +362,9 @@ public:
     std::pair<int, std::string> quick(const Value& j)
     {
         Ticket me{next_hex(16), next_hex(32), j.get_str("pid"), j.get_str("name"), j.get_str("mode"), j.get_str("build"), {}, true};
+        if (one_address)   // every client behind one address: a waiting ticket from it is never paired, a second refused
+            for (const auto& kv : tickets)
+                if (kv.second.open && kv.second.room.empty() && kv.second.pid != me.pid) return err(429, "rate_limited", 15);
         for (auto& kv : tickets) {
             Ticket& o = kv.second;
             if (o.open && o.room.empty() && o.pid != me.pid && o.mode == me.mode && o.build == me.build) {
