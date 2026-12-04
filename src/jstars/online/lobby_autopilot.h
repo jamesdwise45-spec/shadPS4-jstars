@@ -40,7 +40,7 @@ inline constexpr const char* kEnvAutopilotRematch = "JSTARS_LOBBY_AUTOPILOT_REMA
 inline constexpr const char* kEnvAutopilotStep = "JSTARS_LOBBY_AUTOPILOT_STEP";         // launcher: 1 first lobby, 2 after the return
 inline constexpr const char* kEnvAutopilotSid = "JSTARS_LOBBY_AUTOPILOT_SID";           // launcher: the session to rematch (step 2)
 inline constexpr const char* kEnvAutopilotLeaveS = "JSTARS_LOBBY_AUTOPILOT_LEAVE_S";    // launcher -> linked host: leave N s after charsel
-inline constexpr const char* kEnvAutopilotLinkScript = "JSTARS_LOBBY_AUTOPILOT_LINK_SCRIPT"; // launcher only: pad script of the linked games
+inline constexpr const char* kEnvAutopilotLinkScript = "JSTARS_LOBBY_AUTOPILOT_LINK_SCRIPT"; // launcher only: pad script of the linked games ("{role}" = host / join)
 inline constexpr const char* kEnvLauncherAutostart = "JSTARS_LAUNCHER_AUTOSTART";      // "lobby" = the --lobby switch
 inline constexpr const char* kAutopilotRoomName = "autotest";
 inline constexpr const char* kAutopilotCodeFile = "code.txt";
@@ -376,6 +376,16 @@ inline const std::vector<const char*>& autopilot_strip_vars()
     return v;
 }
 
+// The linked game's pad script: "{role}" in the path becomes "host" or "join" from this link's real role (a Quick
+// Match, a Room List join or a rematch decides it in the lobby, not the launcher folder).
+inline std::string link_script_for(std::string path, bool host)
+{
+    static const std::string token = "{role}";
+    for (size_t at = path.find(token); at != std::string::npos; at = path.find(token, at))
+        path.replace(at, token.size(), host ? "host" : "join"), at += 4;
+    return path;
+}
+
 // The autopilot variables of one lobby start ("" = unset). Every strip variable is listed first, so nothing the launcher
 // inherited passes unless this start needs it.
 inline std::vector<std::pair<std::string, std::string>> autopilot_env(const ApLauncher& a, ApStart k, bool host)
@@ -405,7 +415,7 @@ inline std::vector<std::pair<std::string, std::string>> autopilot_env(const ApLa
         // the linked game needs no lobby autopilot: the hand-off's JSTARS_NETPLAY_AUTOSTART drives it; the host leaves
         // after character select so the match returns to the lobby
         if (host && a.leave_s > 0) set(kEnvAutopilotLeaveS, std::to_string(a.leave_s));
-        if (!a.link_script.empty()) set("JSTARS_PAD_SCRIPT", a.link_script);
+        if (!a.link_script.empty()) set("JSTARS_PAD_SCRIPT", link_script_for(a.link_script, host));
         break;
     case ApStart::Return:
         if (a.cfg.rematch && a.returns == 1 && is_hex(a.last_sid, 32)) {

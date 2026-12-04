@@ -168,6 +168,13 @@ int main()
                   "linked relaunch: pad-script companions cleared");
         }
         CHECK(val(eh, kEnvAutopilotLeaveS) == "8" && val(ej, kEnvAutopilotLeaveS).empty(), "only the linked host leaves");
+        // "{role}": the linked game's script follows its real link role, not the launcher folder (a rematch or a
+        // Quick Match may make the host folder's game the joiner)
+        la.link_script = "D:/pair/link_{role}.txt";
+        CHECK(val(autopilot_env(la, ApStart::Link, true), "JSTARS_PAD_SCRIPT") == "D:/pair/link_host.txt", "{role} -> host");
+        CHECK(val(autopilot_env(la, ApStart::Link, false), "JSTARS_PAD_SCRIPT") == "D:/pair/link_join.txt", "{role} -> join");
+        CHECK(link_script_for("a_{role}/b_{role}.txt", false) == "a_join/b_join.txt", "every {role} replaced");
+        CHECK(link_script_for("plain.txt", true) == "plain.txt", "no token: unchanged");
         la.link_script.clear();
         CHECK(val(autopilot_env(la, ApStart::Link, true), "JSTARS_PAD_SCRIPT").empty(),
               "no link script: the launcher's pad script does not leak into the linked relaunch");
