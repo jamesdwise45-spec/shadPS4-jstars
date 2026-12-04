@@ -411,6 +411,7 @@ void Module::LoadModuleToMemory(u32& max_tls_index, bool is_dynamic) {
 #ifdef ARCH_X86_64
     // The game's memory patches are applied first, so that the code decoded here is the code
     // that executes.
+    RedZonePatchResult reciprocal_total{};
     if (use_static_patching) {
         const bool red_zone_protection = WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
         RedZonePatchResult total{};
@@ -469,18 +470,19 @@ void Module::LoadModuleToMemory(u32& max_tls_index, bool is_dynamic) {
                      total.uncovered_inplace_cpu_patch_instruction_count,
                      total.uncovered_unsupported_cpu_patch_instruction_count);
         }
+        reciprocal_total = total;
     } else {
-        RedZonePatchResult total{};
         for (const auto& [segment_addr, segment_size] : executable_segments) {
-            total += PatchGuestRdtsc(segment_addr, segment_size, function_starts);
+            reciprocal_total += PatchGuestRdtsc(segment_addr, segment_size, function_starts);
         }
-        if (total.reciprocal_site_count != 0) {
-            LOG_INFO(Core_Linker,
-                     "jstars maths: {} reciprocal estimates set to AMD results in {}: {} patched "
-                     "({} through a trap), {} unsupported",
-                     total.reciprocal_site_count, name, total.reciprocal_patched_count,
-                     total.reciprocal_trapped_count, total.reciprocal_unsupported_count);
-        }
+    }
+    if (const auto& total = reciprocal_total; total.reciprocal_site_count != 0) {
+        LOG_INFO(Core_Linker,
+                 "jstars maths: {} reciprocal estimates set to AMD results in {} via {}: {} patched "
+                 "({} through a trap, {} found by the sweep), {} unsupported",
+                 total.reciprocal_site_count, name, GetReciprocalStatus().path_name,
+                 total.reciprocal_patched_count, total.reciprocal_trapped_count,
+                 total.reciprocal_missed_count, total.reciprocal_unsupported_count);
     }
 #endif
 }

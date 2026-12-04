@@ -79,6 +79,7 @@ EnvList TesterEnv() {
     e.emplace_back("JSTARS_NETPLAY_RESIM_GPU", s.gpu_journal ? "1" : "0");
     e.emplace_back("JSTARS_NETPLAY_DET_VOICE", s.det_voice ? "1" : "0");
     e.emplace_back("JSTARS_NETPLAY_DET_AUDIO", s.det_audio ? "1" : "0");
+    e.emplace_back("JSTARS_CPU_MATH_DET", s.cpu_math_det ? "1" : "0");
     e.emplace_back("JSTARS_NETPLAY_END_EXIT_S", std::to_string(s.end_exit_s));
     e.emplace_back("JSTARS_FIGHTSTATE", s.fightstate);
     e.emplace_back("JSTARS_NETPLAY_DESYNC_ITEMS", std::to_string(s.desync_items));

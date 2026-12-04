@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
         CHECK(Find(td, "JSTARS_NETPLAY_END_EXIT_S") == "8", "tester close after end");
         CHECK(Find(td, "JSTARS_NETPLAY_DET_VOICE") == "1", "tester voice-line agreement");
         CHECK(Find(td, "JSTARS_NETPLAY_DET_AUDIO") == "0", "tester frame-paced audio off");
+        CHECK(Find(td, "JSTARS_CPU_MATH_DET") == "1", "tester canonical CPU maths (AMD and Intel agree)");
         CHECK(Find(td, "JSTARS_NETPLAY_PROFILE") == "<unset>", "profile var itself not re-set");
         CHECK(Find(td, "JSTARS_NETPLAY_DESYNC_ITEMS") == "180", "tester desync item ring");
         FakeEnv plain;

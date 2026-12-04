@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <climits>
 #include <immintrin.h>
 #include <cstdlib>
@@ -34,6 +35,8 @@
 #include "core/libraries/kernel/time.h"
 #include "core/signals.h"
 #include "core/tls.h"
+#include "core/cpu_math_det.h"
+#include "core/cpu_math_det_emit.h"
 #include "cpu_patches.h"
 
 #ifdef _WIN32
@@ -59,14 +62,9 @@ static bool rcp_index_tables_initialized = false;
 // to the array size
 static std::array<u8, rcp_index_table_size + 3> rcp_index_table{};
 static std::array<u8, rcp_index_table_size + 3> rsqrt_index_table{};
-constexpr static std::array rcp_xor_values = {
-    0x00000000, 0x00001000, 0x00000800, 0x00001800, 0x00003000, 0x00007000,
-    0x00003800, 0x00007800, 0x0000f800, 0x0000f000, 0x0007f800, 0x0003f800,
-    0x000ff000, 0x0001f000, 0x001ff800, 0x0001f800, 0x000ff800};
-constexpr static std::array rsqrt_xor_values = {
-    0x00000000, 0x00000800, 0x00001800, 0x00001000, 0x00007000, 0x00003000, 0x0000f000, 0x00003800,
-    0x00007800, 0x0003f800, 0x0000f800, 0x0001f800, 0x0001f000, 0x0007f000, 0x0003f000, 0x000ff000,
-    0x000ff800, 0x0007f800, 0x001ff800, 0x003ff800, 0x001ff000, 0x007ff800};
+// Intel -> AMD corrections (shared with the host copy in cpu_math_det.h).
+constexpr static const auto& rcp_xor_values = CpuMathDet::kRcpXorValues;
+constexpr static const auto& rsqrt_xor_values = CpuMathDet::kRsqrtXorValues;
 
 static bool InitializeIndexTables() {
     if (rcp_index_tables_initialized) {
@@ -266,7 +264,7 @@ static bool FilterNoSSE4a(const ZydisDecodedOperand*) {
     return !cpu.has(Cpu::tSSE4a);
 }
 
-static bool FilterIntelCPU(const ZydisDecodedOperand*) {
+static bool IsIntelHost() {
 #if defined(__APPLE__)
     // Rosetta seems to emulate the reciprocal instructions with exact Intel results
     // so we enable our reciprocal translation there too
@@ -277,11 +275,93 @@ static bool FilterIntelCPU(const ZydisDecodedOperand*) {
     return cpu.has(Cpu::tINTEL);
 }
 
+static bool SelectiveReciprocalPatching();
+
+// How guest reciprocal estimates reach the AMD (PS4) result on this PC, decided once (cpu_math_det.h).
+// JSTARS_CPU_MATH_DET unset or 0: the stock rule (Intel: XOR fix from the shipped tables, NaNs passed through
+// unchanged; other CPUs: native). JSTARS_CPU_MATH_DET=1 (the tester profile): every input is checked against the
+// canonical definition at start and the cheapest exact path is used (native, XOR fix or software table); NaNs come
+// back quieted as on real hardware. JSTARS_CPU_MATH_DET=table: the software table on every CPU.
+struct ReciprocalPlanState {
+    bool canonical = false;
+    CpuMathDet::Path path = CpuMathDet::Path::Native;
+    CpuMathDet::ProbeResult probe{};
+    CpuMathDet::Tables tables;
+    const char* setting = "0";
+};
+
+static const ReciprocalPlanState& ReciprocalPlan() {
+    static const ReciprocalPlanState plan = [] {
+        ReciprocalPlanState s;
+        const char* v = std::getenv("JSTARS_CPU_MATH_DET");
+        const bool wanted = v != nullptr && v[0] != '\0' && v[0] != '0';
+        const bool force_table = wanted && std::strcmp(v, "table") == 0;
+        s.setting = wanted ? (force_table ? "table" : "1") : "0";
+        Cpu cpu;
+        if (!wanted) {
+            s.path = IsIntelHost() ? CpuMathDet::Path::XorFix : CpuMathDet::Path::Native;
+            return s;
+        }
+        if (!SelectiveReciprocalPatching()) {
+            LOG_WARNING(Core, "jstars maths: JSTARS_CPU_MATH_DET={} ignored: JSTARS_AMD_RECIPROCAL=0 leaves "
+                              "reciprocal estimates native",
+                        s.setting);
+            s.path = CpuMathDet::Path::Native;
+            return s;
+        }
+        if (!cpu.has(Cpu::tAVX2)) {
+            LOG_WARNING(Core, "jstars maths: no AVX2, reciprocal estimates stay native (online CPU check will "
+                              "refuse a PC that differs)");
+            s.path = CpuMathDet::Path::Native;
+            return s;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        s.canonical = true;
+        s.tables.Build();
+        s.probe = CpuMathDet::ProbeHost(&CpuMathDet::NativeSse, s.tables, !force_table);
+        s.path = s.probe.path;
+        if (s.path == CpuMathDet::Path::Native) {
+            s.tables = {}; // nothing to patch, nothing to look up
+        } else if (s.path == CpuMathDet::Path::XorFix) {
+            s.tables.rcp.clear();
+            s.tables.rcp.shrink_to_fit();
+            s.tables.rsqrt.clear();
+            s.tables.rsqrt.shrink_to_fit();
+        }
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        LOG_INFO(Core,
+                 "jstars maths: JSTARS_CPU_MATH_DET={} -> reciprocal estimates via {} (native differs from AMD on "
+                 "{} rcp / {} rsqrt keys, XOR fix fits {}, low bits ignored {}; checked in {:.1f} ms)",
+                 s.setting, CpuMathDet::PathName(s.path), s.probe.native_rcp_mismatch_keys,
+                 s.probe.native_rsqrt_mismatch_keys, s.probe.xor_fits, s.probe.low_bits_ignored, ms);
+        return s;
+    }();
+    return plan;
+}
+
+static bool FilterReciprocal(const ZydisDecodedOperand*) {
+    return ReciprocalPlan().path != CpuMathDet::Path::Native;
+}
+
 static void GenerateReciprocalInstruction(void* address, const ZydisDecodedInstruction& instruction,
                                           const ZydisDecodedOperand* operands,
                                           Xbyak::CodeGenerator& c, bool rsqrt, bool vex) {
-    bool table_loaded = InitializeIndexTables();
-    ASSERT_MSG(table_loaded, "Failed to load RCP index table");
+    const auto& plan = ReciprocalPlan();
+    CpuMathDet::RecipEmitTables tables{};
+    CpuMathDet::EmitPath emit_path = CpuMathDet::EmitPath::XorFix;
+    if (plan.canonical) {
+        if (plan.path == CpuMathDet::Path::Table) {
+            emit_path = CpuMathDet::EmitPath::Table;
+            tables.result_table = rsqrt ? plan.tables.rsqrt.data() : plan.tables.rcp.data();
+        } else {
+            tables.index_table = rsqrt ? plan.tables.rsqrt_index.data() : plan.tables.rcp_index.data();
+        }
+    } else {
+        bool table_loaded = InitializeIndexTables();
+        ASSERT_MSG(table_loaded, "Failed to load RCP index table");
+        tables.index_table = rsqrt ? rsqrt_index_table.data() : rcp_index_table.data();
+    }
+    tables.xor_values = rsqrt ? rsqrt_xor_values.data() : rcp_xor_values.data();
 
     ASSERT_MSG(operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER, "operand 0 must be a register");
 
@@ -291,51 +371,38 @@ static void GenerateReciprocalInstruction(void* address, const ZydisDecodedInstr
     bool is_src_mem = operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY;
 
     std::array<bool, 16> taken_vecs = {};
-    Xbyak::Xmm dst_reg;
-    Xbyak::Xmm src_reg;
+    CpuMathDet::RecipRegs regs;
+    regs.src_is_mem = is_src_mem;
 
     if (!is_src_mem) {
         const auto src = ZydisToXbyakRegisterOperand(operands[1]);
-        src_reg = Xbyak::Xmm(src.getKind(), src.getIdx());
-        taken_vecs[src_reg.getIdx()] = true;
+        regs.src = Xbyak::Xmm(src.getKind(), src.getIdx());
+        taken_vecs[regs.src.getIdx()] = true;
     }
 
-    dst_reg = Xbyak::Xmm(dst.getKind(), dst.getIdx());
-    taken_vecs[dst_reg.getIdx()] = true;
+    regs.dst = Xbyak::Xmm(dst.getKind(), dst.getIdx());
+    taken_vecs[regs.dst.getIdx()] = true;
 
-    const Xbyak::Reg64 scratch1 = rax;
-    const Xbyak::Reg64 scratch2 = rcx;
     auto it1 = std::find(taken_vecs.begin(), taken_vecs.end(), false);
     auto it2 = std::find(std::next(it1), taken_vecs.end(), false);
     auto it3 = std::find(std::next(it2), taken_vecs.end(), false);
     auto it4 = std::find(std::next(it3), taken_vecs.end(), false);
     auto it5 = std::find(std::next(it4), taken_vecs.end(), false);
-    const Xbyak::Xmm xmm_scratch1 = Xbyak::Xmm(dst.getKind(), it1 - taken_vecs.begin());
-    const Xbyak::Xmm xmm_scratch2 = Xbyak::Xmm(dst.getKind(), it2 - taken_vecs.begin());
-    const Xbyak::Xmm xmm_scratch3 = Xbyak::Xmm(dst.getKind(), it3 - taken_vecs.begin());
-    const Xbyak::Xmm src_storage = Xbyak::Xmm(dst.getKind(), it4 - taken_vecs.begin());
-    const Xbyak::Xmm nan_mask = Xbyak::Xmm(dst.getKind(), it5 - taken_vecs.begin());
-    const int ymm_storage = is_src_mem ? 32 * 5 : 32 * 4;
+    regs.s1 = Xbyak::Xmm(dst.getKind(), it1 - taken_vecs.begin());
+    regs.s2 = Xbyak::Xmm(dst.getKind(), it2 - taken_vecs.begin());
+    regs.s3 = Xbyak::Xmm(dst.getKind(), it3 - taken_vecs.begin());
+    regs.src_storage = Xbyak::Xmm(dst.getKind(), it4 - taken_vecs.begin());
+    regs.nan_mask = Xbyak::Xmm(dst.getKind(), it5 - taken_vecs.begin());
 
     // Set rsp to before red zone and save scratch registers
-    const int rsp_disp = 128 + ymm_storage;
-    c.lea(rsp, ptr[rsp - rsp_disp]);
-    c.vmovups(ptr[rsp], xmm_scratch1.cvt256());
-    c.vmovups(ptr[rsp + 32], xmm_scratch2.cvt256());
-    c.vmovups(ptr[rsp + 64], xmm_scratch3.cvt256());
-    c.vmovups(ptr[rsp + 96], nan_mask.cvt256());
-    if (is_src_mem) {
-        c.vmovups(ptr[rsp + 128], src_storage.cvt256());
-    }
-    c.pushfq();
-    c.push(scratch1);
-    c.push(scratch2);
+    const int rsp_disp = CpuMathDet::RecipRspDisp(is_src_mem);
+    CpuMathDet::EmitRecipSave(c, regs);
 
     if (is_src_mem) {
         if (operands[1].mem.base == ZYDIS_REGISTER_RIP) {
             const u64 target = (u64)address + instruction.length + operands[1].mem.disp.value;
             c.mov(rax, target);
-            c.vmovups(src_storage, ptr[rax]);
+            c.vmovups(regs.src_storage, ptr[rax]);
         } else {
             ZydisDecodedOperand operand = operands[1];
             if (operands[1].mem.base == ZYDIS_REGISTER_RSP) { // rsp can't be index
@@ -343,57 +410,12 @@ static void GenerateReciprocalInstruction(void* address, const ZydisDecodedInstr
                 operand.mem.disp.value += rsp_disp + 8 * 3; // Account for what we pushed
             }
             Xbyak::Address mem = ZydisToXbyakMemoryOperand(address, instruction, operand);
-            c.vmovups(src_storage, mem);
+            c.vmovups(regs.src_storage, mem);
         }
-        src_reg = src_storage;
+        regs.src = regs.src_storage;
     }
-    void* index_table = rsqrt ? rsqrt_index_table.data() : rcp_index_table.data();
-    const int* xor_table = rsqrt ? rsqrt_xor_values.data() : rcp_xor_values.data();
-    c.mov(scratch1, reinterpret_cast<u64>(index_table));
-    c.mov(scratch2, reinterpret_cast<u64>(xor_table));
-    // Find NaNs in source
-    // In non-VEX forms this will zero the top elements which will make the vblendvps
-    // pick from dst_reg, thus preserving the top bits
-    c.vcmpunordps(nan_mask, src_reg, src_reg);
-    // Set mask to all ones for the elements we'll load
-    c.vpcmpeqd(xmm_scratch2, xmm_scratch2, xmm_scratch2);
-    // Load indices for active elements from table
-    c.vpsrld(xmm_scratch3, src_reg, 11);
-    c.vgatherdps(xmm_scratch1, ptr[scratch1 + xmm_scratch3], xmm_scratch2);
-    c.vpslld(xmm_scratch1, xmm_scratch1, 24);
-    c.vpsrld(xmm_scratch1, xmm_scratch1, 24);
-    // Load XOR values using those indices
-    c.vpcmpeqd(xmm_scratch2, xmm_scratch2, xmm_scratch2); // vgather sets to zero
-    c.vgatherdps(xmm_scratch3, ptr[scratch2 + xmm_scratch1 * 4], xmm_scratch2);
-    if (dst_reg == src_reg) {
-        // The RCP would modify our source reg so we wouldn't be able to use it for NaN merging
-        c.vmovaps(xmm_scratch1, src_reg);
-        src_reg = xmm_scratch1;
-    }
-    if (vex) {
-        auto func = rsqrt ? &Xbyak::CodeGenerator::vrsqrtps : &Xbyak::CodeGenerator::vrcpps;
-        (c.*func)(dst_reg, src_reg);
-        c.vxorps(dst_reg, dst_reg, xmm_scratch3);
-    } else {
-        // Preserve top bits
-        auto func = rsqrt ? &Xbyak::CodeGenerator::rsqrtps : &Xbyak::CodeGenerator::rcpps;
-        (c.*func)(dst_reg, src_reg);
-        c.xorps(dst_reg, xmm_scratch3);
-    }
-    // Merge NaNs back into dst
-    c.vblendvps(dst_reg.cvt256(), dst_reg.cvt256(), src_reg.cvt256(), nan_mask);
-
-    c.pop(scratch2);
-    c.pop(scratch1);
-    c.popfq();
-    if (is_src_mem) {
-        c.vmovups(src_storage.cvt256(), ptr[rsp + 128]);
-    }
-    c.vmovups(nan_mask.cvt256(), ptr[rsp + 96]);
-    c.vmovups(xmm_scratch3.cvt256(), ptr[rsp + 64]);
-    c.vmovups(xmm_scratch2.cvt256(), ptr[rsp + 32]);
-    c.vmovups(xmm_scratch1.cvt256(), ptr[rsp]);
-    c.lea(rsp, ptr[rsp + rsp_disp]);
+    CpuMathDet::EmitRecipCore(c, regs, emit_path, rsqrt, vex, plan.canonical, tables);
+    CpuMathDet::EmitRecipRestore(c, regs);
 }
 
 static void GenerateRSQRTPS(void* address, const ZydisDecodedInstruction& instruction,
@@ -1050,10 +1072,10 @@ static const std::unordered_map<ZydisMnemonic, std::vector<PatchInfo>> Patches =
     {ZYDIS_MNEMONIC_INSERTQ, {{FilterNoSSE4a, GenerateINSERTQ, true}}},
     {ZYDIS_MNEMONIC_MOVNTSS, {{FilterNoSSE4a, ReplaceMOVNTSS, false}}},
     {ZYDIS_MNEMONIC_MOVNTSD, {{FilterNoSSE4a, ReplaceMOVNTSD, false}}},
-    {ZYDIS_MNEMONIC_RSQRTPS, {{FilterIntelCPU, GenerateRSQRTPS, true}}},
-    {ZYDIS_MNEMONIC_VRSQRTPS, {{FilterIntelCPU, GenerateVRSQRTPS, true}}},
-    {ZYDIS_MNEMONIC_RCPPS, {{FilterIntelCPU, GenerateRCPPS, true}}},
-    {ZYDIS_MNEMONIC_VRCPPS, {{FilterIntelCPU, GenerateVRCPPS, true}}},
+    {ZYDIS_MNEMONIC_RSQRTPS, {{FilterReciprocal, GenerateRSQRTPS, true}}},
+    {ZYDIS_MNEMONIC_VRSQRTPS, {{FilterReciprocal, GenerateVRSQRTPS, true}}},
+    {ZYDIS_MNEMONIC_RCPPS, {{FilterReciprocal, GenerateRCPPS, true}}},
+    {ZYDIS_MNEMONIC_VRCPPS, {{FilterReciprocal, GenerateVRCPPS, true}}},
 
 #if defined(__APPLE__)
     // Rosetta 2
@@ -1374,6 +1396,10 @@ static bool TryExecuteScaledRdtscTrap(void* ctx, void* code_address) {
 }
 
 static std::atomic<u64> s_reciprocal_trap_hits{0};
+// Reciprocal estimate sites that stay native although the plan patches them (unsupported), and sites the
+// control-flow decode missed that PatchMissedReciprocals patched (GetReciprocalStatus).
+static std::atomic<u64> s_reciprocal_sites_left_native{0};
+static std::atomic<u64> s_reciprocal_sites_missed_patched{0};
 
 static bool TryContinueInTrampolineTrap(void* ctx, void* code_address) {
     auto* module = GetContainingModule(code_address);
@@ -2307,6 +2333,107 @@ static void LogRdtscPatchSummary(u64 segment_addr, const RdtscPatchStats& stats)
 /// Applies the CPU patches to every function of the segment. If red_zone_protection is true,
 /// the red-zone accesses of those functions are protected as well. If covered_ranges is not
 /// null, it receives the sorted address ranges of the decoded instructions.
+// Reciprocal estimates the control-flow decode of a function did not reach (code behind a jump table it could not
+// bound). Under JSTARS_CPU_MATH_DET they are found by a linear sweep of the function's code bytes (from its start up
+// to the first rip-relative LEA target inside it, where this toolchain puts switch tables; any byte that does not
+// decode ends the sweep) and sent through a UD2 trap into the usual trampoline. The trap writes below rsp, so this is
+// done only in functions that never address their red zone. Returns the sites seen; those not patched stay native
+// and are counted as left native.
+static void PatchMissedReciprocals(PatchModule* module, const DecodedFunction& function,
+                                   uintptr_t function_start, uintptr_t function_end,
+                                   RedZonePatchResult& result) {
+    uintptr_t data_start = function_end;
+    std::vector<DecodedCodeInstruction> missed;
+    bool red_zone = function.uses_red_zone || function.requires_conservative_red_zone_tracking;
+    for (uintptr_t address = function_start; address < data_start;) {
+        const auto decoded = DecodeCodeInstruction(address, data_start);
+        if (decoded.instruction.length == 0) {
+            break;
+        }
+        red_zone |= decoded.has_red_zone_operand || decoded.has_unmodeled_red_zone_operand;
+        if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_LEA &&
+            decoded.operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            decoded.operands[1].mem.base == ZYDIS_REGISTER_RIP) {
+            const auto target = static_cast<uintptr_t>(
+                static_cast<s64>(address + decoded.instruction.length) + decoded.operands[1].mem.disp.value);
+            if (target > address && target < data_start) {
+                data_start = target;
+            }
+        }
+        if (IsReciprocalMnemonic(decoded.instruction.mnemonic) &&
+            !function.instructions.contains(address) &&
+            address + decoded.instruction.length <= data_start) {
+            // Not inside any instruction the control-flow decode did find.
+            auto next = function.instructions.lower_bound(address);
+            bool overlaps = next != function.instructions.end() &&
+                            next->first < address + decoded.instruction.length;
+            if (next != function.instructions.begin()) {
+                const auto prev = std::prev(next);
+                overlaps |= prev->first + prev->second.instruction.length > address;
+            }
+            if (!overlaps) {
+                missed.push_back(decoded);
+            }
+        }
+        address += decoded.instruction.length;
+    }
+    for (const auto& decoded : missed) {
+        if (decoded.address + decoded.instruction.length > data_start) {
+            continue; // past a switch table found later in the sweep
+        }
+        const PatchInfo* patch = FindMatchingPatch(decoded);
+        if (patch == nullptr) {
+            continue;
+        }
+        ++result.reciprocal_site_count;
+        ++result.reciprocal_missed_count;
+        auto* addr = reinterpret_cast<u8*>(decoded.address);
+        if (red_zone || decoded.instruction.length < 2 || module->patched.contains(addr)) {
+            ++result.reciprocal_unsupported_count;
+            ++result.unsupported_cpu_patch_instruction_count;
+            s_reciprocal_sites_left_native.fetch_add(1, std::memory_order_relaxed);
+            LOG_WARNING(Core, "jstars maths: reciprocal estimate at module +{:#x} left native (unreached by the "
+                              "decode{})",
+                        decoded.address - reinterpret_cast<uintptr_t>(module->start),
+                        red_zone ? ", function uses its red zone" : "");
+            continue;
+        }
+        auto& tg = module->trampoline_gen;
+        const size_t offset = tg.getSize();
+        if (module->trampoline_exhausted) {
+            ++result.reciprocal_unsupported_count;
+            s_reciprocal_sites_left_native.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        try {
+            patch->generator(reinterpret_cast<void*>(decoded.address), decoded.instruction,
+                             decoded.operands.data(), tg);
+            tg.jmp(reinterpret_cast<void*>(decoded.address + decoded.instruction.length));
+        } catch (const Xbyak::Error& error) {
+            tg.setSize(offset);
+            if (HandleTrampolineError(module, error)) {
+                ++result.reciprocal_unsupported_count;
+                s_reciprocal_sites_left_native.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            throw;
+        }
+        auto& patch_gen = module->patch_gen;
+        patch_gen.reset();
+        patch_gen.setSize(decoded.address - reinterpret_cast<uintptr_t>(patch_gen.getCode()));
+        patch_gen.db(0x0F);
+        patch_gen.db(0x0B);
+        patch_gen.nop(decoded.instruction.length - 2);
+        module->ud2_trampolines.emplace(
+            addr, PatchModule::TrapSite{tg.getCode() + offset, std::make_unique<std::atomic<u64>>(0)});
+        module->patched.insert(addr);
+        ++result.patched_cpu_patch_instruction_count;
+        ++result.reciprocal_patched_count;
+        ++result.reciprocal_trapped_count;
+        s_reciprocal_sites_missed_patched.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_size,
                                                  std::span<const uintptr_t> function_starts,
                                                  bool red_zone_protection,
@@ -2331,6 +2458,10 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     const auto unique_end = std::ranges::unique(starts).begin();
     starts.erase(unique_end, starts.end());
 
+    const bool sweep_missed_reciprocals =
+        ReciprocalPlan().canonical && ReciprocalPlan().path != CpuMathDet::Path::Native &&
+        (!rdtsc_only || SelectiveReciprocalPatching());
+
     std::unique_lock lock{module->mutex};
     for (size_t function_index = 0; function_index < starts.size(); ++function_index) {
         const uintptr_t function_start = starts[function_index];
@@ -2342,8 +2473,14 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
 
         ++result.function_count;
         auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
+        if (sweep_missed_reciprocals) {
+            PatchMissedReciprocals(module, function, function_start, function_end, result);
+        }
+        // The full red-zone pass too (jstars): a short reciprocal site it cannot relocate continues
+        // through a UD2 trap where the red zone is not live, as in the selective pass; otherwise it
+        // would keep the host CPU's estimate (21 sites in the CUSA01593 eboot, run 20261204-115906).
         const bool reciprocal_traps =
-            rdtsc_only && SelectiveReciprocalPatching() &&
+            (rdtsc_only || red_zone_protection) && SelectiveReciprocalPatching() &&
             std::ranges::any_of(function.instructions, [](const auto& entry) {
                 return IsReciprocalMnemonic(entry.second.instruction.mnemonic);
             });
@@ -2675,8 +2812,16 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             }
             if (rewrite.cpu_patch != nullptr) {
                 ++result.unsupported_cpu_patch_instruction_count;
+                LOG_INFO(Core_Linker,
+                         "CPU patch site left unpatched: module +{:#x} {} ({} bytes){}{}{}",
+                         site - reinterpret_cast<uintptr_t>(module->start),
+                         ZydisMnemonicGetString(decoded.instruction.mnemonic), decoded.instruction.length,
+                         decoded.red_zone_live.any() ? ", red zone live" : "",
+                         rewrite.protect_red_zone ? ", red-zone protected access" : "",
+                         function.has_indirect_branch ? ", function has an indirect branch" : "");
                 if (IsReciprocalMnemonic(decoded.instruction.mnemonic)) {
                     ++result.reciprocal_unsupported_count;
+                    s_reciprocal_sites_left_native.fetch_add(1, std::memory_order_relaxed);
                 }
                 if (rdtsc_stats != nullptr && IsRdtscMnemonic(decoded.instruction.mnemonic)) {
                     ++rdtsc_stats->skipped;
@@ -3328,10 +3473,20 @@ void PrePatchInstructions(u64 segment_addr, u64 segment_size) {
 }
 
 void AmdReciprocalEstimate(const float in[4], float rcp_out[4], float rsqrt_out[4]) {
-    // The same steps as the code GenerateReciprocalInstruction emits for the guest: native
-    // estimate, then on Intel XOR with the table entry picked by the input's top 21 bits; NaN
-    // inputs come back unchanged.
-    static const bool patch = FilterIntelCPU(nullptr) && SelectiveReciprocalPatching() &&
+    const auto& plan = ReciprocalPlan();
+    if (plan.canonical) {
+        // The same path the patched guest code takes on this PC (cpu_math_det.h).
+        u32 bits[4], r[4], q[4];
+        std::memcpy(bits, in, sizeof(bits));
+        CpuMathDet::Estimate(plan.path, &CpuMathDet::NativeSse, plan.tables, bits, r, q);
+        std::memcpy(rcp_out, r, sizeof(r));
+        std::memcpy(rsqrt_out, q, sizeof(q));
+        return;
+    }
+    // Stock rule: the same steps as the code GenerateReciprocalInstruction emits for the guest:
+    // native estimate, then on Intel XOR with the table entry picked by the input's top 21 bits;
+    // NaN inputs come back unchanged.
+    static const bool patch = plan.path == CpuMathDet::Path::XorFix && SelectiveReciprocalPatching() &&
                               InitializeIndexTables();
     const __m128 x = _mm_loadu_ps(in);
     __m128 r = _mm_rcp_ps(x);
@@ -3358,6 +3513,17 @@ void AmdReciprocalEstimate(const float in[4], float rcp_out[4], float rsqrt_out[
         std::memcpy(&rcp_out[i], &a, 4);
         std::memcpy(&rsqrt_out[i], &b, 4);
     }
+}
+
+ReciprocalStatus GetReciprocalStatus() {
+    const auto& plan = ReciprocalPlan();
+    ReciprocalStatus st;
+    st.canonical = plan.canonical;
+    st.path = static_cast<u8>(plan.path);
+    st.path_name = CpuMathDet::PathName(plan.path);
+    st.sites_left_native = s_reciprocal_sites_left_native.load(std::memory_order_relaxed);
+    st.sites_missed_patched = s_reciprocal_sites_missed_patched.load(std::memory_order_relaxed);
+    return st;
 }
 
 } // namespace Core

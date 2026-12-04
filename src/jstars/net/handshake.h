@@ -11,7 +11,9 @@
 // CPU math digest: the game uses approximate reciprocal instructions (rcpps / rsqrtps) whose results differ between CPU
 // vendors. The fork patches GUEST code to compute them with AMD tables; host code is not patched. So the digest must run
 // through the same AMD-table path the guest uses: the glue injects that function (RecipFn). The default
-// (IntrinsicRecip, plain SSE) is for host tests only.
+// (IntrinsicRecip, plain SSE) is for host tests only: its value (cpu_math_digest_intrinsics) is this CPU's raw result and
+// differs between AMD and Intel by design. With JSTARS_CPU_MATH_DET=1 (tester profile) every PC's guest path gives the
+// canonical AMD bits and the handshake value is the AMD one, f5b560fa9aeaea51 at MXCSR 0x1F80 (cpu_math_test.cpp).
 #pragma once
 
 #include <array>

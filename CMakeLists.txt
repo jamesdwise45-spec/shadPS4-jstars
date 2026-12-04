@@ -1329,6 +1329,9 @@ if (ARCHITECTURE STREQUAL "x86_64")
     set(CORE ${CORE}
              src/core/cpu_patches.cpp
              src/core/cpu_patches.h
+             src/core/cpu_math_det.h
+             src/core/cpu_math_det_emit.h
+             src/core/cpu_math_det_tables.inc
              ${FIBER_LIB})
 endif()
 
