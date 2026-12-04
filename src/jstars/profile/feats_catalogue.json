@@ -1,0 +1,69 @@
+{
+  "v": 1,
+  "rules": 1,
+  "min_fight_s": 20,
+  "same_opponent_full_weight": 10,
+  "feats": [
+    {"id": "F001", "family": "Starter", "name": "Debut", "text": "Play your first counted match.", "metric": "count", "tiers": [1]},
+    {"id": "F002", "family": "Starter", "name": "First Win", "text": "Win a counted match.", "metric": "count", "where": {"result": "win"}, "tiers": [1]},
+    {"id": "F003", "family": "Starter", "name": "First Online Win", "text": "Win an online match.", "metric": "count", "where": {"online": true, "result": "win"}, "tiers": [1]},
+    {"id": "F004", "family": "Starter", "name": "First 2v2 Win", "text": "Win an online 2v2 match.", "metric": "count", "where": {"mode": "friendly_2v2", "result": "win"}, "tiers": [1]},
+    {"id": "F005", "family": "Starter", "name": "First Ranked Match", "text": "Finish a Rank Match.", "metric": "count", "where": {"mode": "ranked_1v1"}, "tiers": [1]},
+    {"id": "F007", "family": "Starter", "name": "Rematch", "text": "Play the same opponent twice in a row.", "metric": "count", "where": {"rematch": true}, "tiers": [1]},
+
+    {"id": "F011", "family": "Volume", "name": "Veteran", "text": "Play counted matches.", "metric": "count", "tiers": [100, 500, 1000]},
+    {"id": "F012", "family": "Volume", "name": "Winner", "text": "Win counted matches.", "metric": "count", "where": {"result": "win"}, "tiers": [100, 500, 1000]},
+    {"id": "F013", "family": "Volume", "name": "Regular", "text": "Play on different days.", "metric": "distinct", "of": "date", "tiers": [7, 30, 100]},
+    {"id": "F016", "family": "Volume", "name": "World Tour", "text": "Meet different opponents.", "metric": "distinct", "of": "opponent", "tiers": [10, 50, 200]},
+    {"id": "F017", "family": "Volume", "name": "Playtime", "text": "Hours of fight time.", "metric": "sum_hours", "of": "fight", "tiers": [10, 50, 200]},
+    {"id": "F018", "family": "Volume", "name": "Tester", "text": "Play on three different builds.", "metric": "distinct", "of": "build", "tiers": [3]},
+    {"id": "F019", "family": "Volume", "name": "Four Weeks", "text": "Play in four weeks in a row.", "metric": "best_run_weeks", "tiers": [4]},
+    {"id": "F020", "family": "Volume", "name": "Welcome Back", "text": "Win after a break of 30 days.", "metric": "count", "where": {"result": "win", "after_idle_days": 30}, "tiers": [1]},
+
+    {"id": "F021", "family": "Result shapes", "name": "Clean Sheet", "text": "Win 3-0 on K.O. points.", "metric": "count", "where": {"result": "win", "my_points": 3, "their_points": 0}, "tiers": [1, 10, 50]},
+    {"id": "F024", "family": "Result shapes", "name": "Last One Standing", "text": "Win on health when time runs out.", "metric": "count", "where": {"result": "win", "end": "time_up_health"}, "tiers": [1, 10]},
+    {"id": "F026", "family": "Result shapes", "name": "Points Win", "text": "Win on points when time runs out.", "metric": "count", "where": {"result": "win", "end": "time_up_points"}, "tiers": [1, 10]},
+    {"id": "F029", "family": "Result shapes", "name": "Quick Draw", "text": "Win 3-0 in under 90 seconds.", "metric": "count", "where": {"result": "win", "my_points": 3, "their_points": 0, "max_fight_s": 90}, "tiers": [1, 10]},
+    {"id": "F030", "family": "Result shapes", "name": "Full Clock", "text": "Win after 290 seconds of fight time or more.", "metric": "count", "where": {"result": "win", "min_fight_s": 290}, "tiers": [1]},
+    {"id": "F031", "family": "Result shapes", "name": "Deciding Point", "text": "Win 3-2.", "metric": "count", "where": {"result": "win", "my_points": 3, "their_points": 2}, "tiers": [1, 10, 50]},
+    {"id": "F032", "family": "Result shapes", "name": "Win Streak", "text": "Win matches in a row.", "metric": "best_streak", "where": {"result": "win"}, "tiers": [5, 10, 25]},
+    {"id": "F033", "family": "Result shapes", "name": "Revenge", "text": "Beat the opponent who beat you last time.", "metric": "count", "where": {"revenge": true}, "tiers": [1]},
+
+    {"id": "F059", "family": "Cast", "name": "Wide Cast", "text": "Play different fighters.", "metric": "distinct", "of": "fighter", "tiers": [10, 25]},
+    {"id": "F061", "family": "Cast", "name": "Master of One", "text": "Fighters at 10 mastery stars.", "metric": "mastery_count", "stars": 10, "tiers": [1, 5, 10]},
+    {"id": "F064", "family": "Cast", "name": "Dream Team", "text": "Win with different pairs.", "metric": "distinct", "of": "pair", "where": {"result": "win"}, "tiers": [20]},
+    {"id": "F066", "family": "Cast", "name": "Support Specialist", "text": "Win 50 matches with one support set.", "metric": "max_per", "of": "support", "where": {"result": "win"}, "tiers": [50]},
+    {"id": "F068", "family": "Cast", "name": "Fresh Face", "text": "Play ten different fighters.", "metric": "distinct", "of": "fighter", "tiers": [10]},
+
+    {"id": "F071", "family": "Partner", "name": "Partners", "text": "Win with one human partner.", "metric": "max_per", "of": "partner_human", "where": {"result": "win"}, "tiers": [10, 50, 100]},
+    {"id": "F072", "family": "Partner", "name": "Four Humans", "text": "Win a 2v2 with four humans.", "metric": "count", "where": {"result": "win", "four_humans": true}, "tiers": [1]},
+    {"id": "F073", "family": "Partner", "name": "Perfect Pair", "text": "Win ten in a row with one partner.", "metric": "max_streak_per", "of": "partner_human", "where": {"result": "win"}, "tiers": [10]},
+    {"id": "F075", "family": "Partner", "name": "Duo Regular", "text": "Play with one partner on ten different days.", "metric": "max_distinct_per", "of": "partner_human", "count_of": "date", "tiers": [10]},
+    {"id": "F076", "family": "Partner", "name": "New Partner", "text": "Team up with ten different partners.", "metric": "distinct", "of": "partner_human", "tiers": [10]},
+
+    {"id": "F090", "family": "Ranked", "name": "Ranked Streak", "text": "Win Rank Matches in a row.", "metric": "best_streak", "among": {"mode": "ranked_1v1"}, "where": {"result": "win"}, "tiers": [3, 5, 10]},
+    {"id": "F091", "family": "Ranked", "name": "Ranked Wins", "text": "Win Rank Matches.", "metric": "count", "where": {"mode": "ranked_1v1", "result": "win"}, "tiers": [10, 50, 250]},
+
+    {"id": "F099", "family": "Social", "name": "Good Sport", "text": "Finish 50 online matches in a row without leaving.", "metric": "best_streak", "among": {"online": true}, "where": {"not_leaver": true}, "tiers": [50]},
+    {"id": "F100", "family": "Social", "name": "Held On", "text": "Finish a match after reconnecting.", "metric": "count", "where": {"reconnected": true}, "tiers": [1]},
+
+    {"id": "F105", "family": "Offline", "name": "Arcade Course", "text": "Clear Arcade courses.", "metric": "distinct", "of": "progress", "where": {"mode": "arcade", "progress_cleared": true}, "tiers": [1]},
+    {"id": "F107", "family": "Offline", "name": "Victory Road", "text": "Clear Victory Road missions.", "metric": "distinct", "of": "progress", "where": {"mode": "victory_road", "progress_cleared": true}, "tiers": [10]},
+    {"id": "F108", "family": "Offline", "name": "Chapter Reader", "text": "Clear J-Adventure chapters.", "metric": "distinct", "of": "progress", "where": {"mode": "j_adventure", "progress_cleared": true}, "tiers": [5]},
+    {"id": "F111", "family": "Offline", "name": "Training Hour", "text": "Hours of active training.", "metric": "sum_hours", "of": "training", "where": {"mode": "training"}, "tiers": [1, 10]},
+    {"id": "F112", "family": "Offline", "name": "Local Rival", "text": "Win 25 local matches against one profile.", "metric": "max_per", "of": "opponent", "where": {"local_versus": true, "result": "win"}, "tiers": [25]},
+    {"id": "F113", "family": "Offline", "name": "Couch Co-op", "text": "Win a local match with two players on your side.", "metric": "count", "where": {"local_two_humans": true, "result": "win"}, "tiers": [1]},
+
+    {"id": "F115", "family": "Meta", "name": "Collector", "text": "Reach feats.", "metric": "feats_reached", "tiers": [10, 25, 50]}
+  ],
+  "sets": [
+    {"id": "spirit", "title": "Never Gives Up", "needs": [{"feat": "F022", "tier": 2}, {"feat": "F023", "tier": 1}, {"feat": "F095", "tier": 1}]},
+    {"id": "power", "title": "Burst Champion", "needs": [{"feat": "F037", "tier": 2}, {"feat": "F038", "tier": 1}, {"feat": "F021", "tier": 1}]},
+    {"id": "bonds", "title": "Trusted Partner", "needs": [{"feat": "F074", "tier": 2}, {"feat": "F071", "tier": 1}, {"feat": "F042", "tier": 1}]},
+    {"id": "cast", "title": "All-Star", "needs": [{"feat": "F057", "tier": 1}, {"feat": "F058", "tier": 2}, {"feat": "F059", "tier": 2}]},
+    {"id": "arena", "title": "Main Event", "needs": [{"feat": "F032", "tier": 2}, {"feat": "F088", "tier": 1}, {"feat": "F079", "tier": 1}]},
+    {"id": "season", "title": "Season Regular", "needs": [{"feat": "F092", "tier": 1}, {"feat": "F093", "tier": 1}]},
+    {"id": "social", "title": "Good Sport", "needs": [{"feat": "F097", "tier": 1}, {"feat": "F099", "tier": 1}, {"feat": "F100", "tier": 1}]},
+    {"id": "offline", "title": "Story Reader", "needs": [{"feat": "F106", "tier": 1}, {"feat": "F109", "tier": 1}, {"feat": "F111", "tier": 1}]}
+  ]
+}
