@@ -14,8 +14,14 @@ int Quiescence::Register(std::string name) {
     for (u32 i = 0; i < kMaxWorkers; ++i) {
         bool expected = false;
         if (!slots[i].used.load() && slots[i].used.compare_exchange_strong(expected, true)) {
-            slots[i].name = std::move(name);
-            slots[i].seq.store(0, std::memory_order_release);
+            Slot& s = slots[i];
+            s.ready.store(false, std::memory_order_relaxed);
+            s.name = std::move(name);
+            s.leaving.store(false, std::memory_order_relaxed);
+            s.held.store(false, std::memory_order_relaxed);
+            s.depth = 0;
+            s.seq.store(0, std::memory_order_release);
+            s.ready.store(true, std::memory_order_release);
             u32 hw = high_water.load();
             while (hw < i + 1 && !high_water.compare_exchange_weak(hw, i + 1)) {
             }
@@ -27,6 +33,7 @@ int Quiescence::Register(std::string name) {
 
 void Quiescence::Unregister(int id) {
     if (id >= 0 && static_cast<u32>(id) < kMaxWorkers) {
+        slots[id].ready.store(false, std::memory_order_relaxed);
         slots[id].used.store(false, std::memory_order_release);
     }
 }
@@ -39,25 +46,128 @@ u32 Quiescence::WorkerCount() const {
     return n;
 }
 
-void Quiescence::Park(int id, u64 call_site, u64 rsp) {
+std::string Quiescence::Name(int id) const {
+    if (id < 0 || static_cast<u32>(id) >= kMaxWorkers ||
+        !slots[id].ready.load(std::memory_order_acquire)) {
+        return {};
+    }
+    return slots[id].name;
+}
+
+Quiescence::SlotState Quiescence::State(int id) const {
+    if (id < 0 || static_cast<u32>(id) >= kMaxWorkers || !slots[id].used.load()) {
+        return SlotState::Free;
+    }
+    const Slot& s = slots[id];
+    if (s.held.load()) {
+        return SlotState::Held;
+    }
+    if (s.leaving.load()) {
+        return SlotState::Leaving;
+    }
+    return (s.seq.load() & 1) ? SlotState::Parked : SlotState::Running;
+}
+
+ParkSite Quiescence::Site(int id) const {
+    if (id < 0 || static_cast<u32>(id) >= kMaxWorkers) {
+        return {};
+    }
+    return {slots[id].call_site.load(std::memory_order_relaxed),
+            slots[id].rsp.load(std::memory_order_relaxed)};
+}
+
+bool Quiescence::Park(int id, u64 call_site, u64 rsp, const OutRange* outs, u32 out_count) {
     Slot& s = slots[id];
+    if (s.depth++ > 0) {
+        return false; // nested wait: already parked at the outer one
+    }
     s.call_site.store(call_site, std::memory_order_relaxed);
     s.rsp.store(rsp, std::memory_order_relaxed);
+    for (u32 k = 0; k < kMaxOut; ++k) {
+        const bool have = outs != nullptr && k < out_count;
+        s.outs[k * 2].store(have ? outs[k].addr : 0, std::memory_order_relaxed);
+        s.outs[k * 2 + 1].store(have ? outs[k].size : 0, std::memory_order_relaxed);
+    }
     const u64 q = s.seq.load(std::memory_order_relaxed);
-    s.seq.store((q | 1) == q ? q + 2 : q + 1, std::memory_order_release); // -> odd
+    // -> odd. seq_cst: a boundary that reads "parked" also reads the site written above.
+    s.seq.store((q | 1) == q ? q + 2 : q + 1, std::memory_order_seq_cst);
+    return true;
 }
 
 void Quiescence::Unpark(int id) {
     Slot& s = slots[id];
-    const u64 q = s.seq.load(std::memory_order_relaxed);
-    if (q & 1) {
-        s.seq.store(q + 1, std::memory_order_release); // -> even
+    if (s.depth == 0 || --s.depth > 0) {
+        return; // not parked, or leaving a nested wait (still inside the outer one)
     }
+    u64 q = s.seq.load(std::memory_order_relaxed);
+    if ((q & 1) == 0) {
+        return;
+    }
+    if (!gate_on.load(std::memory_order_relaxed)) {
+        s.seq.store(q + 1, std::memory_order_release); // -> even
+        return;
+    }
+    // Dekker pair with Close(): this thread publishes "leaving" then reads the gate; the boundary
+    // publishes "closed" then reads "leaving". At least one of them sees the other's store, so a
+    // boundary that saw this slot parked and not leaving is sure the thread will be held here.
+    for (;;) {
+        s.leaving.store(true, std::memory_order_seq_cst);
+        if (!closed.load(std::memory_order_seq_cst) ||
+            closer.load(std::memory_order_relaxed) == id) {
+            break;
+        }
+        // Held: still parked for the boundary (odd), but the counter moved: it woke.
+        q += 2;
+        s.seq.store(q, std::memory_order_seq_cst);
+        s.held.store(true, std::memory_order_relaxed);
+        s.leaving.store(false, std::memory_order_seq_cst);
+        holds.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::unique_lock lk{gate_mutex};
+            gate_cv.wait(lk, [&] { return !closed.load(std::memory_order_seq_cst); });
+        }
+        s.held.store(false, std::memory_order_relaxed);
+        // Loop: publish "leaving" again before the check, the gate may close again at once.
+    }
+    s.seq.store(q + 1, std::memory_order_seq_cst); // -> even: runs guest code from here
+    s.leaving.store(false, std::memory_order_seq_cst);
+}
+
+void Quiescence::EnableGate(bool on) {
+    gate_on.store(on, std::memory_order_seq_cst);
+    if (!on) {
+        Release();
+    }
+}
+
+void Quiescence::Close(int self) {
+    if (!gate_on.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::scoped_lock lk{gate_mutex};
+    closer.store(self, std::memory_order_relaxed);
+    closed.store(true, std::memory_order_seq_cst);
+}
+
+void Quiescence::Release() {
+    {
+        std::scoped_lock lk{gate_mutex};
+        if (!closed.load(std::memory_order_seq_cst)) {
+            return;
+        }
+        closed.store(false, std::memory_order_seq_cst);
+        closer.store(-1, std::memory_order_relaxed);
+    }
+    gate_cv.notify_all();
 }
 
 bool Quiescence::ReadSlot(u32 i, u64* seq, ParkSite* site) const {
     const Slot& s = slots[i];
-    const u64 a = s.seq.load(std::memory_order_acquire);
+    if (s.leaving.load(std::memory_order_seq_cst)) {
+        *seq = s.seq.load(std::memory_order_seq_cst);
+        return false; // on its way out of the wait (held next, or back in guest code)
+    }
+    const u64 a = s.seq.load(std::memory_order_seq_cst);
     if ((a & 1) == 0) {
         *seq = a;
         return false;
@@ -87,15 +197,17 @@ void Quiescence::Pause() const {
     }
 }
 
-Status Quiescence::Begin(u64 timeout_us, Token* token, int* offender) const {
+Status Quiescence::Begin(u64 timeout_us, Token* token, int* offender, int self) {
+    Close(self);
     const u64 start = Now();
     for (;;) {
         bool all = true;
         token->workers = high_water.load(std::memory_order_acquire);
+        token->self = self;
         for (u32 i = 0; i < token->workers; ++i) {
             token->seq[i] = 0;
             token->site[i] = {};
-            if (!slots[i].used.load(std::memory_order_acquire)) {
+            if (!slots[i].used.load(std::memory_order_acquire) || static_cast<int>(i) == self) {
                 continue;
             }
             if (!ReadSlot(i, &token->seq[i], &token->site[i])) {
@@ -110,57 +222,170 @@ Status Quiescence::Begin(u64 timeout_us, Token* token, int* offender) const {
             return Status::Ok;
         }
         if (Now() - start >= timeout_us) {
+            Release();
             return Status::WorkerNotParked;
         }
         Pause();
     }
 }
 
-Status Quiescence::End(const Token& token, int* offender) const {
-    for (u32 i = 0; i < token.workers; ++i) {
-        if (!slots[i].used.load(std::memory_order_acquire)) {
+void Quiescence::PauseFor(u64 us) const {
+    const u64 t0 = Now();
+    while (Now() - t0 < us) {
+        Pause();
+    }
+}
+
+bool Quiescence::SameSites(const Token& a, const Token& b, int self, bool same_seq) {
+    const u32 n = std::max(a.workers, b.workers);
+    for (u32 i = 0; i < n; ++i) {
+        if (static_cast<int>(i) == self) {
             continue;
         }
-        if (slots[i].seq.load(std::memory_order_acquire) != token.seq[i]) {
+        const ParkSite x = i < a.workers ? a.site[i] : ParkSite{};
+        const ParkSite y = i < b.workers ? b.site[i] : ParkSite{};
+        if (!(x == y)) {
+            return false;
+        }
+        const u64 sx = i < a.workers ? a.seq[i] : 0;
+        const u64 sy = i < b.workers ? b.seq[i] : 0;
+        if (same_seq && sx != sy) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Status Quiescence::BeginSettled(u64 timeout_us, u64 settle_us, Token* token, int* offender,
+                                int self, bool* settled) {
+    if (settled) {
+        *settled = false;
+    }
+    const u64 start = Now();
+    if (const Status st = Begin(timeout_us, token, offender, self); st != Status::Ok) {
+        return st;
+    }
+    if (!gate_on.load(std::memory_order_relaxed) || settle_us == 0) {
+        return Status::Ok;
+    }
+    Token prev = *token;
+    for (;;) {
+        const u64 spent = Now() - start;
+        if (spent + settle_us >= timeout_us) {
+            return Status::Ok; // parked (gate closed), not proven settled
+        }
+        Release();
+        PauseFor(settle_us);
+        const u64 left = timeout_us - std::min(timeout_us, Now() - start);
+        if (const Status st = Begin(left, token, offender, self); st != Status::Ok) {
+            return st;
+        }
+        if (SameSites(prev, *token, self, true)) {
+            if (settled) {
+                *settled = true;
+            }
+            return Status::Ok;
+        }
+        prev = *token;
+    }
+}
+
+Status Quiescence::End(const Token& token, int* offender, OverlapFn overlap, void* overlap_ctx,
+                       u32* woke) const {
+    const bool gated = gate_on.load(std::memory_order_relaxed) && Closed();
+    u32 held_wakes = 0;
+    Status result = Status::Ok;
+    for (u32 i = 0; i < token.workers; ++i) {
+        const Slot& s = slots[i];
+        if (!s.used.load(std::memory_order_acquire) || static_cast<int>(i) == token.self) {
+            continue;
+        }
+        const u64 now = s.seq.load(std::memory_order_seq_cst);
+        if (now == token.seq[i]) {
+            continue;
+        }
+        bool raced = true;
+        if (gated && (now & 1) == 1 && (token.seq[i] & 1) == 1) {
+            // Woke during the copy and is held: it ran no guest code. Its wait function may have
+            // written its outputs before reaching the gate.
+            ++held_wakes;
+            raced = false;
+            for (u32 k = 0; k < kMaxOut; ++k) {
+                const u64 addr = s.outs[k * 2].load(std::memory_order_relaxed);
+                const u64 size = s.outs[k * 2 + 1].load(std::memory_order_relaxed);
+                if (addr != 0 && size != 0 &&
+                    (overlap == nullptr || overlap(overlap_ctx, addr, size))) {
+                    raced = true;
+                }
+            }
+        }
+        if (raced && result == Status::Ok) {
+            result = Status::WorkerRaced;
             if (offender) {
                 *offender = static_cast<int>(i);
             }
-            return Status::WorkerRaced;
         }
     }
-    return Status::Ok;
+    if (woke) {
+        *woke = held_wakes;
+    }
+    return result;
 }
 
 void Quiescence::RecordFrame(Frame frame, const Token& token) {
+    while (!history.empty() && history.back().frame >= frame) {
+        history.pop_back();
+    }
     history.push_back(FrameSites{frame, token});
 }
 
-Status Quiescence::CheckRestore(Frame frame, u64 timeout_us, Token* token, int* offender) const {
-    const FrameSites* at = nullptr;
+const Quiescence::Token* Quiescence::Recorded(Frame frame) const {
     for (const FrameSites& f : history) {
         if (f.frame == frame) {
-            at = &f;
+            return &f.token;
         }
     }
+    return nullptr;
+}
+
+Status Quiescence::CheckRestore(Frame frame, u64 timeout_us, Token* token, int* offender,
+                                int self, u64 retry_us) {
+    const Token* at = Recorded(frame);
     if (!at) {
         return Status::FrameNotSaved;
     }
-    if (const Status st = Begin(timeout_us, token, offender); st != Status::Ok) {
-        return st;
-    }
-    const u32 n = std::max(token->workers, at->token.workers);
-    for (u32 i = 0; i < n; ++i) {
-        const bool used_now = i < token->workers && slots[i].used.load();
-        const ParkSite now = i < token->workers ? token->site[i] : ParkSite{};
-        const ParkSite then = i < at->token.workers ? at->token.site[i] : ParkSite{};
-        if (used_now && !(now == then)) {
-            if (offender) {
-                *offender = static_cast<int>(i);
+    const u64 start = Now();
+    for (;;) {
+        const u64 left = timeout_us - std::min(timeout_us, Now() - start);
+        if (const Status st = Begin(left, token, offender, self); st != Status::Ok) {
+            return st;
+        }
+        int mismatch = -1;
+        const u32 n = std::max(token->workers, at->workers);
+        for (u32 i = 0; i < n && mismatch < 0; ++i) {
+            if (static_cast<int>(i) == self) {
+                continue;
             }
+            const bool used_now = i < token->workers && slots[i].used.load();
+            const ParkSite now = i < token->workers ? token->site[i] : ParkSite{};
+            const ParkSite then = i < at->workers ? at->site[i] : ParkSite{};
+            if (used_now && !(now == then)) {
+                mismatch = static_cast<int>(i);
+            }
+        }
+        if (mismatch < 0) {
+            return Status::Ok;
+        }
+        Release();
+        if (offender) {
+            *offender = mismatch;
+        }
+        if (!gate_on.load(std::memory_order_relaxed) || retry_us == 0 ||
+            Now() - start + retry_us >= timeout_us) {
             return Status::WorkerSiteMismatch;
         }
+        PauseFor(retry_us); // let the threads finish their work and reach their waits again
     }
-    return Status::Ok;
 }
 
 void Quiescence::DiscardBefore(Frame frame) {

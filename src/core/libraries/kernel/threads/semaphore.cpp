@@ -333,7 +333,9 @@ s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTim
     if (!orbis_sems.IsAllocated(sem)) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Sema, nullptr);
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Sema, nullptr,
+                                   reinterpret_cast<u64>(pTimeout),
+                                   pTimeout ? sizeof(*pTimeout) : 0);
     return orbis_sems[sem].Wait(true, needCount, pTimeout);
 }
 

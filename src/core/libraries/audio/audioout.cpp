@@ -26,6 +26,7 @@
 #include "core/libraries/pad/pad_errors.h"
 #include "core/libraries/system/userservice.h"
 #include "core/user_settings.h"
+#include "jstars/resim/park.h"
 
 namespace Libraries::AudioOut {
 
@@ -754,6 +755,8 @@ s32 PS4_SYSV_ABI sceAudioOutGetPortState(s32 handle, OrbisAudioOutPortState* sta
 }
 
 s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
+    // Synctest parking: CRI audio threads block here between buffers.
+    JStars::Park::ScopedPark park(JStars::Park::kParkAudio);
     LOG_TRACE(Lib_AudioOut, "called, handle={:#x}, ptr={}", handle, fmt::ptr(ptr));
 
     if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
@@ -814,6 +817,8 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
 }
 
 s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
+    // Synctest parking: CRI audio threads block here between buffers.
+    JStars::Park::ScopedPark park(JStars::Park::kParkAudio);
     if (param) {
         LOG_TRACE(Lib_AudioOut, "called, param={}, num={}", fmt::ptr(param), num);
         for (u32 i = 0; i < num; i++) {

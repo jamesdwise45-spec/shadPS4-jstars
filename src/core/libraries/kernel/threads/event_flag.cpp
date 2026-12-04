@@ -399,7 +399,10 @@ int PS4_SYSV_ABI sceKernelWaitEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
                                         u64* pResultPat, OrbisKernelUseconds* pTimeout) {
     LOG_DEBUG(Kernel_Event, "called bitPattern = {:#x} waitMode = {:#x}", bitPattern, waitMode);
     JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::EventFlag,
-                                   ef != nullptr ? ef->Name().c_str() : nullptr);
+                                   ef != nullptr ? ef->Name().c_str() : nullptr,
+                                   reinterpret_cast<u64>(pResultPat), pResultPat ? 8 : 0,
+                                   reinterpret_cast<u64>(pTimeout),
+                                   pTimeout ? sizeof(*pTimeout) : 0);
     if (ef == nullptr) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }

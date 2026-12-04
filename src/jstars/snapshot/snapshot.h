@@ -4,6 +4,8 @@
 #pragma once
 
 #include <deque>
+#include <utility>
+#include <vector>
 #include "jstars/snapshot/boundary.h"
 #include "jstars/snapshot/kobject_journal.h"
 #include "jstars/snapshot/quiescence.h"
@@ -20,12 +22,20 @@
 // Every call returns Status::Ok or a refusal reason. A refused Save leaves no frame behind; a
 // refused Load before any write (workers not parked / wrong site / no context / not saved)
 // leaves memory untouched. WorkerRaced from Load means memory was written while a worker ran:
-// the session must end (desync report), never continue.
+// the session must end (desync report), never continue. A Load that wrote memory always hands out
+// the resume context (also with WorkerRaced / SyncStateMismatch): memory then holds frame F, so the
+// caller resumes there before it ends the session (never continue with the current registers).
+//
+// Parking (Workers().EnableGate(true), see quiescence.h): Save and Load close the gate, wait for
+// every other registered guest thread to park, copy, and open the gate again before they return;
+// the threads never run guest code during the copy. The optional parked hook runs while they are
+// held (before the copy) and can refuse (e.g. a thread whose stack differs from frame F).
 namespace JStars::Snapshot {
 
 struct SessionConfig {
     EngineConfig engine;
-    u64 park_timeout_us = 2000; // bounded wait for workers to reach their idle wait
+    u64 park_timeout_us = 2000; // bounded wait for workers to reach their idle wait (or park)
+    u64 settle_us = 1000;       // gate on: SettleNextSave / Load retry interval (see quiescence.h)
     bool check_fp = true;       // assert MXCSR / x87 CW at every boundary capture
 };
 
@@ -36,6 +46,41 @@ public:
     Status Save(Frame frame, SaveResult* out = nullptr, const BoundaryContext* ctx = nullptr);
     Status Load(Frame frame, const BoundaryContext** resume = nullptr);
     void DiscardBefore(Frame frame);
+
+    /// Called while every other thread is parked, before the copy (load = false: Save(frame),
+    /// true: Load(frame)). A non-Ok result refuses the call (nothing copied, gate released).
+    using ParkedHook = Status (*)(void* user, bool load, Frame frame,
+                                  const Quiescence::Token& token);
+    void SetParkedHook(ParkedHook hook, void* user) {
+        parked_hook = hook;
+        parked_user = user;
+    }
+    /// The next Save waits (within park_timeout_us) until the parked threads sit still at the same
+    /// sites twice in a row: use it for a frame that may be rewound to. True if the last settled
+    /// save did settle.
+    void SettleNextSave(bool on) {
+        settle_next = on;
+    }
+    bool LastSettled() const {
+        return last_settled;
+    }
+    /// Keep the other threads parked after a successful Save (the caller reads memory in the
+    /// same state, e.g. a verification digest, then calls Workers().Release()).
+    void HoldAfterSave(bool on) {
+        hold_after_save = on;
+    }
+    /// Quiescence id of the thread that calls Save/Load (-1: not a registered thread).
+    void SetBoundaryWorker(int id) {
+        self = id;
+    }
+    /// The thread named by the last WorkerNotParked / WorkerSiteMismatch / WorkerRaced (-1: none).
+    int LastOffender() const {
+        return last_offender;
+    }
+    /// Threads that woke during the last copy and were held (harmless unless WorkerRaced).
+    u32 LastHeldWakes() const {
+        return last_woke;
+    }
 
     /// Call at the start of the frame boundary, before the quiescence wait and the input
     /// exchange: wakes the compare helpers so the save does not pay the OS wake-up latency.
@@ -73,6 +118,9 @@ private:
         return s;
     }
 
+    Status Parked(bool load, Frame frame, const Quiescence::Token& token);
+    static bool Overlaps(void* ctx, u64 addr, u64 size);
+
     SessionConfig cfg;
     Engine engine;
     Quiescence workers;
@@ -81,6 +129,15 @@ private:
     std::deque<std::pair<Frame, BoundaryContext>> contexts; // stable addresses for the thunk
     Counters counters;
     bool configured = false;
+    std::vector<std::pair<u64, u64>> spans; // region [start, end), sorted (race check)
+    ParkedHook parked_hook = nullptr;
+    void* parked_user = nullptr;
+    int self = -1;
+    bool hold_after_save = false;
+    bool settle_next = false;
+    bool last_settled = false;
+    int last_offender = -1;
+    u32 last_woke = 0;
 };
 
 } // namespace JStars::Snapshot

@@ -62,7 +62,9 @@ struct Game {
     std::unique_ptr<uint8_t[]> mem;
 
     Game() {
-        mem.reset(new uint8_t[sizeof(World) + kBulk + 128]);
+        // Zero all of it: bulk starts 64 bytes past World, so its last 64 bytes lie beyond
+        // sizeof(World) + kBulk (left uninitialized, they made both sides hash heap garbage).
+        mem.reset(new uint8_t[sizeof(World) + kBulk + 128]());
         uint8_t* p = mem.get();
         p += (64 - (reinterpret_cast<uintptr_t>(p) & 63)) & 63;
         w = reinterpret_cast<World*>(p);

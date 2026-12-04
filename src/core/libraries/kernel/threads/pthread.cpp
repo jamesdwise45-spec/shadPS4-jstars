@@ -25,6 +25,7 @@
 #include "core/memory/kernel.h"
 #include "core/signals.h"
 #include "jstars/m0/m0.h"
+#include "jstars/net/load_hooks.h"
 
 #if defined(ARCH_X86_64) || defined(__arm64__) || defined(__aarch64__)
 extern "C" void* PS4_SYSV_ABI _runOnAnotherStack(void* arg, void* func,
@@ -57,6 +58,8 @@ static void ExitThread() {
         /* Run the thread-specific data destructors: */
         _thread_cleanupspecific();
     }
+    // Synctest parking: no guest code runs on this thread from here on.
+    JStars::Park::ThreadExit();
 
     auto* thread_state = ThrState::Instance();
     ASSERT(thread_state->active_threads.fetch_sub(1) != 1);
@@ -275,6 +278,15 @@ static void* RunThread(void* arg) {
     JStars::M0::OnThreadStart(curthread->GetName().c_str(),
                               reinterpret_cast<u64>(curthread->attr.stackaddr_attr),
                               curthread->attr.stacksize_attr);
+    if (JStars::Net::LoadSync::HooksOn()) {
+        JStars::Net::LoadSync::HookThreadStart(curthread->GetName().c_str());
+    }
+    // Synctest parking: register guest threads (may wait here, before the first guest
+    // instruction, while the frame boundary holds the gate closed).
+    JStars::Park::ThreadStart(curthread->GetName().c_str(),
+                              reinterpret_cast<u64>(curthread->start_routine),
+                              reinterpret_cast<u64>(curthread->attr.stackaddr_attr),
+                              curthread->attr.stacksize_attr);
     DebugState.AddCurrentThreadToGuestList();
     Core::InitializeTLS();
 
@@ -426,10 +438,12 @@ PthreadT PS4_SYSV_ABI posix_pthread_self() {
 }
 
 void PS4_SYSV_ABI posix_pthread_yield() {
+    JStars::Park::ScopedPark park(JStars::Park::kParkYield); // a park point for spinners
     std::this_thread::yield();
 }
 
 void PS4_SYSV_ABI sched_yield() {
+    JStars::Park::ScopedPark park(JStars::Park::kParkYield); // a park point for spinners
     std::this_thread::yield();
 }
 

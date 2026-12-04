@@ -35,6 +35,7 @@
 #include "core/tls.h"
 #include "jstars/frame_clock.h"
 #include "jstars/m0/m0_internal.h"
+#include "jstars/resim/park.h"
 #include "jstars/resim/synctest_glue.h"
 #include "jstars/resim/synctest_regions.h"
 #include "jstars/snapshot/boundary.h"
@@ -58,6 +59,9 @@ struct Options {
     u64 chunk = 0;       // engine chunk size (0 = engine default)
     bool detail = true;  // per-4 KiB digests on the first pass: mismatch offsets and words
     u64 probe_us = 2000; // other-thread write probe: dwell after each first-pass save (0 = off)
+    bool quiesce = true; // park the other guest threads at every save and at the rewind
+    u64 park_ms = 50;    // bounded wait for them to park (and settle at a window start)
+    u32 stackcheck = 1;  // parked threads' stacks at the rewind vs the window start: 0/1 log/2 refuse
     std::string regions_path;
 };
 
@@ -139,6 +143,16 @@ struct State {
     u64 unsafe = 0;                        // windows not rewound because of other-thread writes
     bool first_save_logged = false;
 
+    // Parking and the kernel-object check.
+    Park::EventCounts ev_config{};               // kernel events at the last configuration
+    Park::EventCounts ev_window{};               // ... at the window start
+    std::vector<std::pair<int, u64>> stack_at_start; // (thread id, stack hash) at the window start
+    bool want_stack = false;                     // the next save is a window start
+    std::string stack_note;                      // threads whose stack differs at the rewind
+    u64 park_refused = 0, site_refused = 0, kobj_refused = 0, raced = 0, stack_diffs = 0;
+    u64 refusal_logs = 0;
+    bool threads_logged = false;
+
     Detail detail;
 };
 thread_local bool State::boundary_pending = false;
@@ -178,6 +192,12 @@ Options ParseOptions() {
             o.detail = n != 0;
         } else if (k == "probe") {
             o.probe_us = std::min<u64>(n, 50000);
+        } else if (k == "quiesce") {
+            o.quiesce = n != 0;
+        } else if (k == "parkms") {
+            o.park_ms = std::clamp<u64>(n, 1, 2000);
+        } else if (k == "stackcheck") {
+            o.stackcheck = static_cast<u32>(std::min<u64>(n, 2));
         }
     }
     if (o.every <= o.depth) {
@@ -425,6 +445,153 @@ bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64*
     return false;
 }
 
+// ---- parking ----------------------------------------------------------------------------------
+
+// Runs inside Session::Save/Load while every other registered thread is parked (gate closed): only
+// reads memory. At a window start it records each parked thread's stack hash (from its wait up to
+// the stack top); at the rewind it compares them. Those stacks are not rewound: a thread whose
+// stack differs from the window start carries state from the later frames.
+Status ParkedHook(void* user, bool load, Snapshot::Frame frame,
+                  const Snapshot::Quiescence::Token& token) {
+    auto& s = *static_cast<State*>(user);
+    (void)frame;
+    if (s.opt.stackcheck == 0) {
+        return Status::Ok;
+    }
+    if (!load) {
+        if (s.want_stack) {
+            s.stack_at_start.clear();
+            for (u32 i = 0; i < token.workers; ++i) {
+                if (static_cast<int>(i) != token.self && (token.seq[i] & 1) != 0) {
+                    s.stack_at_start.emplace_back(static_cast<int>(i), Park::StackHash(int(i)));
+                }
+            }
+        }
+        return Status::Ok;
+    }
+    s.stack_note.clear();
+    u32 diffs = 0;
+    for (const auto& [id, hash] : s.stack_at_start) {
+        if (hash == 0 || Park::StackHash(id) == hash) {
+            continue;
+        }
+        if (++diffs <= 6) {
+            s.stack_note += (s.stack_note.empty() ? "" : ", ") + s.session.Workers().Name(id);
+        }
+    }
+    if (diffs == 0) {
+        return Status::Ok;
+    }
+    if (diffs > 6) {
+        s.stack_note += fmt::format(" and {} more", diffs - 6);
+    }
+    ++s.stack_diffs;
+    return s.opt.stackcheck >= 2 ? Status::WorkerSiteMismatch : Status::Ok;
+}
+
+// Keeps the other threads parked after a successful save until the end of the scope (or
+// Release()), so the verification digests read the same memory the save copied.
+class ParkedScope {
+public:
+    explicit ParkedScope(State& s) : q(s.session.Workers()) {}
+    ~ParkedScope() {
+        Release();
+    }
+    void Release() {
+        q.Release();
+    }
+    ParkedScope(const ParkedScope&) = delete;
+    ParkedScope& operator=(const ParkedScope&) = delete;
+
+private:
+    Snapshot::Quiescence& q;
+};
+
+// One log line per refusal (the first 20, then every 50th): the reason and, for a thread that
+// did not park / raced / sat elsewhere, that thread and where it runs now (gate already open).
+void LogRefusal(State& s, const std::string& what, Status st) {
+    switch (st) {
+    case Status::WorkerNotParked:
+        ++s.park_refused;
+        break;
+    case Status::WorkerSiteMismatch:
+        ++s.site_refused;
+        break;
+    case Status::WorkerRaced:
+        ++s.raced;
+        break;
+    default:
+        break;
+    }
+    const u64 n = ++s.refusal_logs;
+    if (n > 20 && n % 50 != 0) {
+        return;
+    }
+    std::string who;
+    const int off = s.session.LastOffender();
+    if (off >= 0 && s.opt.quiesce) {
+        who = ": " + Park::Describe(off);
+        if (st == Status::WorkerSiteMismatch) {
+            if (const auto* rec = s.session.Workers().Recorded(static_cast<Snapshot::Frame>(
+                    s.window_start));
+                rec != nullptr && static_cast<u32>(off) < rec->workers) {
+                const auto now = s.session.Workers().Site(off);
+                who += fmt::format(" (window start: call site {:#x}, stack {:#x}; now {:#x}, {:#x})",
+                                   rec->site[off].call_site, rec->site[off].rsp, now.call_site,
+                                   now.rsp);
+            }
+        }
+    } else if (st == Status::WorkerSiteMismatch && !s.stack_note.empty()) {
+        who = ": stack differs from the window start in " + s.stack_note;
+    }
+    LOG_WARNING(Lib_Pad, "jstars synctest: {} refused: {}{}{}", what, Snapshot::StatusName(st),
+                who, n == 20 ? " (from now on every 50th refusal is logged)" : "");
+}
+
+void LogThreadsOnce(State& s) {
+    if (s.threads_logged || !s.opt.quiesce) {
+        return;
+    }
+    s.threads_logged = true;
+    std::vector<std::pair<std::string, u32>> names;
+    for (const auto& [id, name] : Park::Registered()) {
+        auto it = std::find_if(names.begin(), names.end(),
+                               [&](const auto& e) { return e.first == name; });
+        if (it == names.end()) {
+            names.emplace_back(name, 1);
+        } else {
+            ++it->second;
+        }
+    }
+    std::string list;
+    u32 total = 0;
+    for (const auto& [name, count] : names) {
+        list += fmt::format("{}{}{}", list.empty() ? "" : ", ", name,
+                            count > 1 ? fmt::format(" x{}", count) : std::string());
+        total += count;
+    }
+    std::string other;
+    for (const auto& name : Park::Unregistered()) {
+        other += (other.empty() ? "" : ", ") + name;
+    }
+    LOG_INFO(Lib_Pad, "jstars synctest: parking {} guest threads at every save and rewind: {}",
+             total, list);
+    LOG_INFO(Lib_Pad,
+             "jstars synctest: guest threads not parked (HLE service threads, their start routine "
+             "is emulator code): {}",
+             other.empty() ? std::string("none") : other);
+}
+
+bool MappingsChanged(const Park::EventCounts& a, const Park::EventCounts& b) {
+    using K = Park::KEvent;
+    for (K k : {K::Map, K::Unmap, K::Protect}) {
+        if (a.n[static_cast<size_t>(k)] != b.n[static_cast<size_t>(k)]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---- configuration ----------------------------------------------------------------------------
 
 void ResetRegions(State& s) {
@@ -516,6 +683,10 @@ ConfigResult Configure(State& s, u64 boundary_rsp) {
                  excluded ? fmt::format(" ({} bytes excluded)", excluded) : std::string());
     }
     Snapshot::SessionConfig cfg;
+    if (s.opt.quiesce) {
+        cfg.park_timeout_us = s.opt.park_ms * 1000;
+        s.session.SetBoundaryWorker(Park::SelfId());
+    }
     cfg.engine.max_frames = static_cast<u32>(s.opt.depth + 4);
     if (s.opt.chunk != 0) {
         cfg.engine.chunk_size = static_cast<u32>(s.opt.chunk);
@@ -528,6 +699,8 @@ ConfigResult Configure(State& s, u64 boundary_rsp) {
     if (s.opt.detail && !s.detail.pool) {
         s.detail.pool = std::make_unique<Snapshot::WorkerPool>(4);
     }
+    s.ev_config = Park::Events();
+    LogThreadsOnce(s);
     LOG_INFO(Lib_Pad,
              "jstars synctest: {} regions, {} MiB ({} MiB included), main stack {:#x}-{:#x}, "
              "every {} frames, depth {}, configured at frame {} (start {}){}",
@@ -780,6 +953,15 @@ void EndWindow(State& s) {
                  "jstars synctest: {} windows, {} passed, {} failed, {} refused, {} not rewound "
                  "(other threads write the regions)",
                  s.windows, s.passed, s.failed, s.refused, s.unsafe);
+        if (s.opt.quiesce) {
+            LOG_INFO(Lib_Pad,
+                     "jstars synctest: parking: {} refusals for a thread not parked in time, {} "
+                     "for a thread parked elsewhere than at the window start, {} for kernel "
+                     "objects/mappings, {} raced; {} rewinds with a differing parked stack; {} "
+                     "wake-ups held at the gate",
+                     s.park_refused, s.site_refused, s.kobj_refused, s.raced, s.stack_diffs,
+                     s.session.Workers().Holds());
+        }
     }
 }
 
@@ -797,6 +979,13 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         if (s.frame < s.opt.start || (s.frame - s.opt.start) % s.opt.every != 0) {
             return;
         }
+        if (s.configured && s.opt.quiesce && MappingsChanged(s.ev_config, Park::Events())) {
+            LOG_INFO(Lib_Pad,
+                     "jstars synctest: frame {}: guest mappings changed since the region list "
+                     "was resolved ({}); resolving it again",
+                     s.frame, Park::EventDiff(s.ev_config, Park::Events(), false));
+            s.configured = false;
+        }
         if (!s.configured) {
             const ConfigResult cr = Configure(s, f->ctx.rsp);
             if (cr == ConfigResult::Retry) {
@@ -810,21 +999,33 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         }
         Snapshot::SaveResult res;
         const auto t0 = std::chrono::steady_clock::now();
+        s.want_stack = true;
+        // The frame a rewind returns to: wait until the parked threads sit still (idle waits).
+        s.session.SettleNextSave(s.opt.quiesce);
         const Status st = s.session.Save(s.frame, &res, &f->ctx);
+        s.want_stack = false;
+        ParkedScope parked(s); // other threads stay parked for the first-pass digest
         const double ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                 .count();
         if (st != Status::Ok) {
             ++s.refused;
-            LOG_WARNING(Lib_Pad, "jstars synctest: save at frame {} refused: {}", s.frame,
-                        Snapshot::StatusName(st));
+            LogRefusal(s, fmt::format("save at frame {}", s.frame), st);
             return;
         }
+        s.ev_window = Park::Events();
         ++s.windows;
-        LOG_INFO(Lib_Pad, "jstars synctest: {} at frame {}: {} pages tracked, {} dirty, {:.2f} ms",
+        LOG_INFO(Lib_Pad,
+                 "jstars synctest: {} at frame {}: {} pages tracked, {} dirty, {:.2f} ms{}",
                  s.first_save_logged ? fmt::format("window {} save", s.windows)
                                      : std::string("first save"),
-                 s.frame, res.tracked_pages, res.changed_pages, ms);
+                 s.frame, res.tracked_pages, res.changed_pages, ms,
+                 !s.opt.quiesce ? std::string()
+                 : s.session.LastSettled()
+                     ? fmt::format(", {} threads parked and settled",
+                                   s.session.Workers().WorkerCount())
+                     : fmt::format(", {} threads parked (not settled within {} ms)",
+                                   s.session.Workers().WorkerCount(), s.opt.park_ms));
         s.first_save_logged = true;
         s.window_start = s.frame;
         s.window_foreign.clear();
@@ -834,17 +1035,30 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
                                       {}});
         s.detail.Clear();
         DetailRecord(s, 0);
+        parked.Release(); // the probe watches the other threads run
         Probe(s);
         s.phase = Phase::Record;
         return;
     }
     case Phase::Record: {
+        if (s.opt.quiesce && MappingsChanged(s.ev_window, Park::Events())) {
+            ++s.refused;
+            ++s.kobj_refused;
+            LOG_WARNING(Lib_Pad,
+                        "jstars synctest: window at frame {} stopped at frame {}: guest mappings "
+                        "changed ({}); the region list is resolved again at the next window",
+                        s.window_start, s.frame,
+                        Park::EventDiff(s.ev_window, Park::Events(), false));
+            s.configured = false;
+            EndWindow(s);
+            return;
+        }
         Snapshot::SaveResult res;
         const Status st = s.session.Save(s.frame, &res, &f->ctx);
+        ParkedScope parked(s);
         if (st != Status::Ok) {
             ++s.refused;
-            LOG_WARNING(Lib_Pad, "jstars synctest: save at frame {} refused: {}", s.frame,
-                        Snapshot::StatusName(st));
+            LogRefusal(s, fmt::format("save at frame {}", s.frame), st);
             EndWindow(s);
             return;
         }
@@ -852,6 +1066,7 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
                                       {res.region_hashes, res.region_hashes + res.region_count},
                                       {}});
         DetailRecord(s, static_cast<u32>(s.frame - s.window_start));
+        parked.Release();
         Probe(s);
         if (s.frame - s.window_start < s.opt.depth) {
             return;
@@ -859,6 +1074,25 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         if (RefuseSharedWrites(s)) {
             EndWindow(s);
             return;
+        }
+        if (s.opt.quiesce) {
+            // Kernel-object journal, synctest form: the rewind restores guest memory only, so a
+            // kernel object created or destroyed (its host object lives on / is gone), a mapping
+            // changed or a thread started during the window makes it unsafe. M0: none in fights.
+            const std::string kev = Park::EventDiff(s.ev_window, Park::Events(), false);
+            if (!kev.empty()) {
+                ++s.refused;
+                ++s.kobj_refused;
+                LOG_WARNING(Lib_Pad,
+                            "jstars synctest: window at frame {} NOT rewound: during the window: "
+                            "{} (host-side state a memory rewind does not undo)",
+                            s.window_start, kev);
+                if (MappingsChanged(s.ev_window, Park::Events())) {
+                    s.configured = false;
+                }
+                EndWindow(s);
+                return;
+            }
         }
         if (s.windows <= 3 && s.opt.probe_us != 0) {
             LOG_INFO(Lib_Pad,
@@ -869,12 +1103,34 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         // Rewind to the window start and play it again with the recorded pad data.
         const Snapshot::BoundaryContext* ctx = nullptr;
         const Status ls = s.session.Load(s.window_start, &ctx);
-        if (ls != Status::Ok || ctx == nullptr) {
-            ++s.refused;
-            LOG_WARNING(Lib_Pad, "jstars synctest: load of frame {} refused: {}", s.window_start,
-                        Snapshot::StatusName(ls));
+        if (ls != Status::Ok && ctx != nullptr) {
+            // Memory already holds the window start: resume there (never continue with this
+            // frame's registers on that memory), then stop checking this window.
+            LogRefusal(s, fmt::format("load of frame {} (memory restored)", s.window_start), ls);
+            const Status rs = Snapshot::RequestResume(f, ctx);
+            Fail(s, fmt::format("the rewind raced another thread ({}); resumed at the window "
+                                "start without a replay check{}",
+                                Snapshot::StatusName(ls),
+                                rs == Status::Ok ? "" : " - RESUME REFUSED, stopping the test"));
+            s.frame = s.window_start;
+            if (rs != Status::Ok) {
+                s.phase = Phase::Off;
+                return;
+            }
             EndWindow(s);
             return;
+        }
+        if (ls != Status::Ok || ctx == nullptr) {
+            ++s.refused;
+            LogRefusal(s, fmt::format("rewind to frame {}", s.window_start), ls);
+            EndWindow(s);
+            return;
+        }
+        if (!s.stack_note.empty()) {
+            LOG_INFO(Lib_Pad,
+                     "jstars synctest: window at frame {}: parked threads whose stack differs from "
+                     "the window start (not rewound; stackcheck=2 refuses): {}",
+                     s.window_start, s.stack_note);
         }
         DetailAtRewind(s);
         const Status rs = Snapshot::RequestResume(f, ctx);
@@ -901,10 +1157,10 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         const u64 k = s.frame - s.window_start;
         Snapshot::SaveResult res;
         const Status st = s.session.Save(s.frame, &res, &f->ctx);
+        ParkedScope parked(s); // the mismatch detail reads the memory the save hashed
         if (st != Status::Ok) {
             ++s.refused;
-            LOG_WARNING(Lib_Pad, "jstars synctest: replay save at frame {} refused: {}", s.frame,
-                        Snapshot::StatusName(st));
+            LogRefusal(s, fmt::format("replay save at frame {}", s.frame), st);
             EndWindow(s);
             return;
         }
@@ -1013,6 +1269,20 @@ int RegisterPadImports(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns
 
 void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) {
     auto& s = Get();
+    if (s.opt.quiesce) {
+        // Before any guest thread starts: every one registers itself for parking.
+        s.session.Workers().EnableGate(true);
+        s.session.SetParkedHook(&ParkedHook, &s);
+        s.session.HoldAfterSave(true);
+        Park::Bind(&s.session.Workers());
+        LOG_INFO(Lib_Pad,
+                 "jstars synctest: parking on (other guest threads park at every save and rewind, "
+                 "bound {} ms, stackcheck {})",
+                 s.opt.park_ms, s.opt.stackcheck);
+    } else {
+        LOG_WARNING(Lib_Pad, "jstars synctest: parking off (quiesce=0): other guest threads keep "
+                             "running while memory is saved and rewound");
+    }
     const int n = RegisterPadImports(sym, fns, &Hook, &s);
     LOG_INFO(Lib_Pad, "jstars synctest: pad read goes through the boundary thunk ({} imports)", n);
 }

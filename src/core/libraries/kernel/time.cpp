@@ -29,6 +29,7 @@
 #endif
 #include "jstars/m0/m0.h"
 #include "jstars/net/det_time.h"
+#include "jstars/net/load_hooks.h"
 
 namespace Libraries::Kernel {
 
@@ -97,9 +98,34 @@ static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTime
         return -1;
     }
     const auto duration = std::chrono::nanoseconds(rqtp->tv_sec * 1'000'000'000 + rqtp->tv_nsec);
-    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Sleep, nullptr);
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Sleep, nullptr,
+                                   reinterpret_cast<u64>(rmtp), rmtp ? sizeof(*rmtp) : 0);
     std::chrono::nanoseconds remain;
-    const auto uninterrupted = Common::AccurateSleep(duration, &remain, interruptible);
+    bool uninterrupted = true;
+    if (const u64 token = JStars::Net::LoadSync::HooksOn() && duration.count() > 0
+                              ? JStars::Net::LoadSync::HookTickerSleepBegin()
+                              : 0;
+        token != 0) {
+        // Netplay load sync: a ticker thread (CRI Server Manager) sleeps in 500 us slices so the frame barrier can
+        // wake it for one pass (it paces itself with the TSC, so an early pass only shortens one sleep).
+        const auto start = std::chrono::steady_clock::now();
+        remain = duration;
+        while (remain.count() > 0 && !JStars::Net::LoadSync::HookTickerKicked(token)) {
+            std::chrono::nanoseconds slice_left;
+            const auto slice = std::min<std::chrono::nanoseconds>(remain, std::chrono::microseconds(500));
+            if (!Common::AccurateSleep(slice, &slice_left, interruptible)) {
+                uninterrupted = false;
+                break;
+            }
+            remain = duration - std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - start);
+        }
+        if (uninterrupted || remain.count() < 0) {
+            remain = std::chrono::nanoseconds(0);
+        }
+    } else {
+        uninterrupted = Common::AccurateSleep(duration, &remain, interruptible);
+    }
     if (rmtp) {
         rmtp->tv_sec = remain.count() / 1'000'000'000;
         rmtp->tv_nsec = remain.count() % 1'000'000'000;

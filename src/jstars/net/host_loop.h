@@ -73,6 +73,9 @@ struct HostLoopHooks {
     // frame is handed out as Run its AtBoundary(frame) gate runs, and while it answers Hold, Tick returns Wait and
     // hands out that same frame once the gate opens (the session does not move on meanwhile).
     StateSync* sync = nullptr;
+    // Optional: any other netplay-layer datagram from the other PC (the load sync's 'J','L' reports). Returns true if
+    // it took the packet; anything it leaves goes to the session as before.
+    std::function<bool(const uint8_t*, size_t, int64_t)> extra_packet;
 };
 
 enum class TickKind : uint8_t { Handshaking, Run, Wait, Ended };

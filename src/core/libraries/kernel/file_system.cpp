@@ -56,6 +56,7 @@
 #include <sys/stat.h>
 #endif
 #include "jstars/m0/m0.h"
+#include "jstars/net/load_hooks.h"
 
 namespace D = Core::Devices;
 namespace fs = std::filesystem;
@@ -709,6 +710,7 @@ s64 ReadFile(Core::FileSys::File* file, void* buf, u64 nbytes) {
         return 0;
     }
     JStars::M0::Count(JStars::M0::Ev::FileRead, nbytes, -1);
+    JStars::Net::LoadSync::ReadGuard load_sync_read; // netplay load sync: a read in flight
 
     const auto* memory = Core::Memory::Instance();
     // Invalidate up to the actual number of bytes that could be read.
@@ -722,6 +724,7 @@ s64 ReadFile(Core::FileSys::File* file, void* buf, u64 nbytes) {
         return bytes;
     }
     std::memcpy(buf, file_buf.data(), bytes);
+    load_sync_read.bytes = static_cast<u64>(bytes);
     return bytes;
 }
 

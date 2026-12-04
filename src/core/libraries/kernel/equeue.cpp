@@ -672,7 +672,10 @@ int PS4_SYSV_ABI sceKernelWaitEqueue(OrbisKernelEqueue eq, OrbisKernelEvent* ev,
         return ORBIS_KERNEL_ERROR_EFAULT;
     }
 
-    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Equeue, equeue->GetName().data());
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Equeue, equeue->GetName().data(),
+                                   reinterpret_cast<u64>(ev),
+                                   num > 0 ? u64(num) * sizeof(OrbisKernelEvent) : 0,
+                                   reinterpret_cast<u64>(out), sizeof(*out));
     const int count = equeue->WaitForEvents(ev, num, timo);
     if (count < 0) {
         *out = 0;

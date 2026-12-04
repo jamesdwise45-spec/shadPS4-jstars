@@ -62,6 +62,8 @@ public:
             }
             if (from != o_.cfg_.peer_address)
                 continue;
+            if (o_.hooks_.extra_packet && o_.hooks_.extra_packet(buf, size_t(n), o_.now_))
+                continue;
             return n;
         }
         return -1;

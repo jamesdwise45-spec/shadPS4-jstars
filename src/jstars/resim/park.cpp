@@ -1,0 +1,335 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <fmt/format.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include "common/singleton.h"
+#include "core/libraries/kernel/threads/pthread.h"
+#include "core/libraries/kernel/threads/thread_state.h"
+#include "core/linker.h"
+#include "core/tls.h"
+#include "jstars/resim/park.h"
+#include "jstars/snapshot/hash64.h"
+#include "jstars/snapshot/quiescence.h"
+
+namespace JStars::Park {
+
+std::atomic<bool> g_on{false};
+
+namespace {
+
+using Snapshot::Quiescence;
+
+constexpr u32 kSlots = Quiescence::kMaxWorkers;
+
+struct Info {
+    std::atomic<bool> used{false};
+    std::string name;
+    const void* pthread = nullptr; // Libraries::Kernel::Pthread*
+    u32 os_tid = 0;
+    void* handle = nullptr;
+    u64 stack_lo = 0, stack_hi = 0;
+    std::atomic<u64> frame{0};
+    std::atomic<u64> call_site{0};
+    std::atomic<u8> kind{0};
+    char what[32]{};
+};
+
+std::atomic<Quiescence*> g_q{nullptr};
+std::array<Info, kSlots> g_info;
+std::array<std::atomic<u64>, static_cast<size_t>(KEvent::Count)> g_events{};
+
+thread_local int t_id = -1;
+
+constexpr const char* kKindNames[] = {"run",    "mutex", "cond",  "evf",  "sema",
+                                      "equeue", "sleep", "yield", "audio"};
+constexpr const char* kEventNames[] = {"kernel object create", "kernel object destroy", "map",
+                                       "unmap",                "protect",
+                                       "thread create",        "file read"};
+static_assert(std::size(kEventNames) == static_cast<size_t>(KEvent::Count));
+
+bool GuestCode(u64 addr) {
+    if (addr == 0) {
+        return false;
+    }
+    return Common::Singleton<Core::Linker>::Instance()->FindByAddress(addr) != nullptr;
+}
+
+// "eboot.bin+0x4f6f80", "emulator+0x1234" or the plain address.
+std::string Where(u64 addr) {
+    if (addr == 0) {
+        return "?";
+    }
+    if (Core::Module* m = Common::Singleton<Core::Linker>::Instance()->FindByAddress(addr)) {
+        return fmt::format("{}+{:#x}", m->name, addr - m->GetBaseAddress());
+    }
+#ifdef _WIN32
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(addr), &mod) &&
+        mod != nullptr) {
+        const bool exe = mod == GetModuleHandleW(nullptr);
+        wchar_t path[MAX_PATH]{};
+        std::string name = "module";
+        if (!exe && GetModuleFileNameW(mod, path, MAX_PATH) != 0) {
+            std::wstring w(path);
+            const auto slash = w.find_last_of(L"\\/");
+            w = slash == std::wstring::npos ? w : w.substr(slash + 1);
+            name.assign(w.begin(), w.end()); // ASCII DLL names
+        }
+        return fmt::format("{}+{:#x} (emulator code)", exe ? std::string("shadPS4") : name,
+                           addr - reinterpret_cast<u64>(mod));
+    }
+#endif
+    return fmt::format("{:#x}", addr);
+}
+
+// Instruction pointer of a thread that is not parked: suspended for the read only.
+u64 SampleRip(const Info& info) {
+#ifdef _WIN32
+    if (info.handle == nullptr || info.os_tid == GetCurrentThreadId()) {
+        return 0;
+    }
+    HANDLE h = static_cast<HANDLE>(info.handle);
+    if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+        return 0;
+    }
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_CONTROL;
+    const bool ok = GetThreadContext(h, &ctx) != 0;
+    ResumeThread(h);
+    return ok ? ctx.Rip : 0;
+#else
+    (void)info;
+    return 0;
+#endif
+}
+
+const char* StateName(Quiescence::SlotState s) {
+    switch (s) {
+    case Quiescence::SlotState::Free:
+        return "gone";
+    case Quiescence::SlotState::Running:
+        return "running";
+    case Quiescence::SlotState::Parked:
+        return "parked in a wait";
+    case Quiescence::SlotState::Leaving:
+        return "leaving a wait";
+    case Quiescence::SlotState::Held:
+        return "held at the gate";
+    }
+    return "?";
+}
+
+} // namespace
+
+void Bind(Snapshot::Quiescence* q) {
+    g_q.store(q, std::memory_order_release);
+    g_on.store(q != nullptr, std::memory_order_release);
+}
+
+Snapshot::Quiescence* Bound() {
+    return g_q.load(std::memory_order_acquire);
+}
+
+void ThreadStartSlow(const char* name, u64 start_routine, u64 stack_addr, u64 stack_size) {
+    Quiescence* q = Bound();
+    if (q == nullptr || t_id >= 0) {
+        return;
+    }
+    // HLE service threads (start routine in the emulator) run host code; they are not parked.
+    if (!GuestCode(start_routine)) {
+        return;
+    }
+    const int id = q->Register(name != nullptr ? name : "");
+    if (id < 0) {
+        return; // full: Unregistered() names it, every save then refuses on the unknown thread
+    }
+    Info& info = g_info[static_cast<u32>(id)];
+    info.name = name != nullptr ? name : "";
+    info.pthread = Libraries::Kernel::g_curthread;
+    info.stack_lo = stack_addr;
+    info.stack_hi = stack_addr + stack_size;
+    info.frame.store(0, std::memory_order_relaxed);
+    info.call_site.store(0, std::memory_order_relaxed);
+    info.kind.store(0, std::memory_order_relaxed);
+    info.what[0] = '\0';
+#ifdef _WIN32
+    if (info.handle != nullptr) {
+        CloseHandle(static_cast<HANDLE>(info.handle));
+    }
+    info.os_tid = GetCurrentThreadId();
+    info.handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                 THREAD_QUERY_LIMITED_INFORMATION,
+                             FALSE, info.os_tid);
+#endif
+    info.used.store(true, std::memory_order_release);
+    t_id = id;
+    // A thread that starts while the boundary holds the gate closed waits here, before its first
+    // guest instruction (the boundary may have looked at the thread list before it registered).
+    q->Park(id, 0, 0);
+    q->Unpark(id);
+}
+
+void ThreadExitSlow() {
+    Quiescence* q = Bound();
+    if (q == nullptr || t_id < 0) {
+        return;
+    }
+    g_info[static_cast<u32>(t_id)].used.store(false, std::memory_order_release);
+    q->Unregister(t_id);
+    t_id = -1;
+}
+
+bool EnterSlow(u8 kind, const char* what, u64 frame, u64 out0, u64 len0, u64 out1, u64 len1) {
+    if (t_id < 0) {
+        return false;
+    }
+    Quiescence* q = Bound();
+    if (q == nullptr) {
+        return false;
+    }
+    if (q->Depth(t_id) > 0) {
+        q->Park(t_id, 0, 0); // nested wait inside a wait: parked once, at the outermost one
+        return true;
+    }
+    Info& info = g_info[static_cast<u32>(t_id)];
+    const u64 site = Core::g_guest_caller_address;
+    info.frame.store(frame, std::memory_order_relaxed);
+    info.call_site.store(site, std::memory_order_relaxed);
+    info.kind.store(kind, std::memory_order_relaxed);
+    if (what != nullptr) {
+        std::strncpy(info.what, what, sizeof(info.what) - 1);
+        info.what[sizeof(info.what) - 1] = '\0';
+    } else {
+        info.what[0] = '\0';
+    }
+    Snapshot::OutRange outs[2] = {{out0, len0}, {out1, len1}};
+    q->Park(t_id, site, frame, outs, 2);
+    return true;
+}
+
+void LeaveSlow() {
+    if (t_id < 0) {
+        return;
+    }
+    if (Quiescence* q = Bound()) {
+        q->Unpark(t_id); // outermost wait: blocks here while the boundary holds the gate closed
+    }
+}
+
+void NoteSlow(KEvent ev) {
+    g_events[static_cast<size_t>(ev)].fetch_add(1, std::memory_order_relaxed);
+}
+
+EventCounts Events() {
+    EventCounts c;
+    for (size_t i = 0; i < g_events.size(); ++i) {
+        c.n[i] = g_events[i].load(std::memory_order_relaxed);
+    }
+    return c;
+}
+
+std::string EventDiff(const EventCounts& a, const EventCounts& b, bool include_file_reads) {
+    std::string out;
+    for (size_t i = 0; i < static_cast<size_t>(KEvent::Count); ++i) {
+        if (!include_file_reads && i == static_cast<size_t>(KEvent::FileRead)) {
+            continue;
+        }
+        if (a.n[i] != b.n[i]) {
+            out += fmt::format("{}{} {}", out.empty() ? "" : ", ", kEventNames[i],
+                               b.n[i] - a.n[i]);
+        }
+    }
+    return out;
+}
+
+int SelfId() {
+    return t_id;
+}
+
+std::string Describe(int id) {
+    Quiescence* q = Bound();
+    if (q == nullptr || id < 0 || static_cast<u32>(id) >= kSlots) {
+        return fmt::format("thread #{}", id);
+    }
+    const Info& info = g_info[static_cast<u32>(id)];
+    const auto state = q->State(id);
+    const u8 kind = info.kind.load(std::memory_order_relaxed);
+    std::string s = fmt::format("'{}' (tid {}): {}", info.name, info.os_tid, StateName(state));
+    const char* kn = kind < std::size(kKindNames) ? kKindNames[kind] : "?";
+    const bool parked = state == Quiescence::SlotState::Parked ||
+                        state == Quiescence::SlotState::Held;
+    s += fmt::format("; {} wait {}{}{} called from {}", parked ? "in" : "last", kn,
+                     info.what[0] ? " on " : "", info.what,
+                     Where(info.call_site.load(std::memory_order_relaxed)));
+    if (!parked) {
+        const u64 rip = SampleRip(info);
+        if (rip != 0) {
+            s += fmt::format("; now at {}", Where(rip));
+        }
+    }
+    return s;
+}
+
+u64 StackHash(int id) {
+    if (id < 0 || static_cast<u32>(id) >= kSlots) {
+        return 0;
+    }
+    const Info& info = g_info[static_cast<u32>(id)];
+    const u64 frame = info.frame.load(std::memory_order_relaxed);
+    if (frame == 0 || frame < info.stack_lo || frame >= info.stack_hi ||
+        info.stack_hi - frame > (4ull << 20)) {
+        return 0;
+    }
+    return Snapshot::Hash64(reinterpret_cast<const void*>(frame), info.stack_hi - frame,
+                            info.call_site.load(std::memory_order_relaxed));
+}
+
+std::vector<std::pair<int, std::string>> Registered() {
+    std::vector<std::pair<int, std::string>> out;
+    for (u32 i = 0; i < kSlots; ++i) {
+        if (g_info[i].used.load(std::memory_order_acquire)) {
+            out.emplace_back(static_cast<int>(i), g_info[i].name);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> Unregistered() {
+    std::vector<const void*> known;
+    for (u32 i = 0; i < kSlots; ++i) {
+        if (g_info[i].used.load(std::memory_order_acquire)) {
+            known.push_back(g_info[i].pthread);
+        }
+    }
+    std::vector<std::string> out;
+    auto* ts = Libraries::Kernel::ThrState::Instance();
+    std::scoped_lock lk{ts->thread_list_lock};
+    for (const Libraries::Kernel::Pthread* t : ts->threads) {
+        if (t == nullptr || t == Libraries::Kernel::g_curthread) {
+            continue;
+        }
+        if (std::find(known.begin(), known.end(), static_cast<const void*>(t)) == known.end()) {
+            out.push_back(t->GetName());
+        }
+    }
+    return out;
+}
+
+} // namespace JStars::Park

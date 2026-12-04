@@ -676,6 +676,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/snapshot/worker_pool.h
             src/jstars/resim/synctest_glue.cpp
             src/jstars/resim/synctest_glue.h
+            src/jstars/resim/park.cpp
+            src/jstars/resim/park.h
             src/jstars/resim/resim_driver.cpp
             src/jstars/resim/resim_driver.h
             src/jstars/resim/resim_link.cpp
@@ -693,6 +695,9 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/host_loop.h
             src/jstars/net/join_code.cpp
             src/jstars/net/join_code.h
+            src/jstars/net/load_hooks.h
+            src/jstars/net/load_sync.cpp
+            src/jstars/net/load_sync.h
             src/jstars/net/state_sync.cpp
             src/jstars/net/state_sync.h
             src/jstars/net/udp_transport.cpp

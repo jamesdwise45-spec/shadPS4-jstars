@@ -20,6 +20,7 @@
 #include "common/logging/log.h"
 #include "common/scm_rev.h"
 #include "common/singleton.h"
+#include "common/thread.h"
 #include "core/cpu_patches.h"
 #include "core/libraries/pad/pad.h"
 #include "core/linker.h"
@@ -31,6 +32,7 @@
 #include "jstars/net/handshake.h"
 #include "jstars/net/host_loop.h"
 #include "jstars/net/join_code.h"
+#include "jstars/net/load_sync.h"
 #include "jstars/net/state_sync.h"
 #include "jstars/net/udp_transport.h"
 #include "jstars/mode/mode.h"
@@ -84,6 +86,18 @@ struct State {
     bool resim_attached = false;
     std::unique_ptr<StateSync> sync;
     bool det_time_logged = false;
+    // Load sync (load_sync.h): the frame barrier and the per-frame load-progress exchange. Null when off.
+    std::unique_ptr<LoadSync::Barrier> load_barrier;
+    std::unique_ptr<LoadSync::Exchange> load_x;
+    int load_mode = 0;
+    LoadSync::BarrierStats load_logged{}; // stats at the last summary line
+    s32 load_window_start = 0;
+    u64 load_timeout_logs = 0;
+    u64 load_blocked_logs = 0;
+    bool load_first_logged = false;
+    bool load_degraded = false;
+    u64 agree_waits = 0, agree_catchups = 0, agree_timeouts = 0;
+    s64 agree_wait_us = 0;
 };
 
 thread_local bool tl_boundary = false;
@@ -400,6 +414,42 @@ bool Setup(State& s) {
     } else if (s.opt.state_sync) {
         LOG_WARNING(Lib_Pad, "jstars netplay: state sync is delay-based only; off with JSTARS_NETPLAY_WINDOW");
     }
+    // Load sync: hold each frame until the loader threads are quiet, compare load progress with the other PC.
+    const LoadSync::Config& lcfg = LoadSync::GlobalConfig();
+    if (LoadSync::Tracker* tracker = LoadSync::GlobalTracker(); tracker != nullptr && lcfg.mode > 0) {
+        s.load_mode = lcfg.mode;
+        s.load_barrier = std::make_unique<LoadSync::Barrier>(lcfg.barrier, *tracker);
+        LoadSync::ExchangeConfig xc;
+        xc.nonce = info.session_nonce;
+        xc.peer_address = lc.peer_address;
+        s.load_x = std::make_unique<LoadSync::Exchange>(xc, s.udp, [](bool warning, const std::string& m) {
+            if (warning) {
+                LOG_WARNING(Lib_Pad, "jstars netplay: [clock frame {}] {}", JStars::FrameClock::Frame(), m);
+            } else {
+                LOG_INFO(Lib_Pad, "jstars netplay: [clock frame {}] {}", JStars::FrameClock::Frame(), m);
+            }
+        });
+        hooks.extra_packet = [&s](const uint8_t* p, size_t n, int64_t now) {
+            if (!LoadSync::IsLoadPacket(p, n)) {
+                return false;
+            }
+            if (s.load_x) {
+                s.load_x->OnPacket(p, n, now); // under loop_mutex (the host loop's Tick / Poll)
+            }
+            return true;
+        };
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: load sync on (JSTARS_NETPLAY_LOAD_SYNC={}, {}): settle {} us, cap {} ms, ticker "
+                 "passes {}; tracking {}",
+                 lcfg.mode, lcfg.mode == 2 ? "agreed release" : "barrier + compare", lcfg.barrier.settle_us,
+                 lcfg.barrier.max_wait_us / 1000,
+                 lcfg.barrier.ticker_pass ? (lcfg.barrier.pass_every_frame ? "every frame" : "after file I/O") : "off",
+                 tracker->Describe());
+    } else if (s.opt.window > 0) {
+        LOG_INFO(Lib_Pad, "jstars netplay: load sync is delay-based only; off with JSTARS_NETPLAY_WINDOW");
+    } else {
+        LOG_INFO(Lib_Pad, "jstars netplay: load sync off (JSTARS_NETPLAY_LOAD_SYNC=0)");
+    }
     // Sync check: needs the fight-state region list; until then only the inputs are compared.
     lc.disconnect_ms = 8000; // the other copy may be busy loading for a few seconds
     s.loop = std::make_unique<HostLoop>(lc, s.udp, std::move(hooks));
@@ -476,12 +526,161 @@ void Finish(State& s) {
                  st.checks_compared, st.checks_ok, st.check_mismatches, st.first_desync_frame,
                  st.first_desync_parts);
     }
+    if (s.load_barrier) {
+        const auto& b = s.load_barrier->Stats();
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: load sync totals: {} boundaries, {} held, {} ms waited (max {} ms at frame {}), "
+                 "{} ticker passes, {} kicks, {} ticker-blocked, {} timeouts, {} degraded entries",
+                 b.boundaries, b.gated, b.total_wait_us / 1000, b.max_wait_us / 1000, b.max_wait_frame, b.passes,
+                 b.kicks, b.ticker_blocked, b.timeouts, b.degraded_entries);
+        std::lock_guard lk(s.loop_mutex);
+        const auto& x = s.load_x->Stats();
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: load sync compare: {} frames compared, {} same, {} different (first {}, last {}), "
+                 "{} same reads in another order (first {}), {} missing; agreed release: {} waits ({} ms), {} "
+                 "catch-ups, {} timeouts",
+                 x.compared, x.matched, x.mismatched, x.first_mismatch_frame, x.last_mismatch_frame, x.order_only,
+                 x.first_order_frame, x.missing, s.agree_waits, s.agree_wait_us / 1000, s.agree_catchups,
+                 s.agree_timeouts);
+    }
     if (DetTime::On()) {
         LOG_INFO(Lib_Pad, "jstars netplay: frame-derived time reads {}, base moves {}",
                  DetTime::DeterministicReads(), DetTime::BaseMoves());
     }
     SetStatus(s, e.message);
     s.phase = Phase::Ended;
+}
+
+// While the load gate holds the main thread: keep answering the other PC (the keep-alive thread stays out of the way
+// because last_game_call_us keeps moving).
+void KeepLinkAlive(State& s, s64 now, s64& last_poll) {
+    if (now - last_poll < 2000) {
+        return;
+    }
+    last_poll = now;
+    std::lock_guard lk(s.loop_mutex);
+    s.loop->Poll();
+    s.last_game_call_us.store(now, std::memory_order_relaxed);
+}
+
+// Runs the barrier for `frame` until it opens (bounded inside the barrier).
+void HoldForLoaders(State& s, s32 frame) {
+    s64 last_poll = NowUs();
+    while (s.load_barrier->Step(frame, NowUs()) == LoadSync::Verdict::Hold) {
+        KeepLinkAlive(s, NowUs(), last_poll);
+        Common::AccurateSleep(std::chrono::microseconds(100), nullptr, false);
+    }
+    s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
+}
+
+void LogLoadGate(State& s, const LoadSync::Release& rel) {
+    auto* tracker = LoadSync::GlobalTracker();
+    const auto& st = s.load_barrier->Stats();
+    if (rel.gated && !s.load_first_logged) {
+        s.load_first_logged = true;
+        LOG_INFO(Lib_Pad, "jstars netplay: load sync: first held frame {} ({} reads, {} us, {} ticker passes)",
+                 rel.frame, rel.fp.reads, rel.waited_us, rel.passes);
+    }
+    if (rel.timed_out && (++s.load_timeout_logs <= 10 || s.load_timeout_logs % 100 == 0)) {
+        LOG_WARNING(Lib_Pad,
+                    "jstars netplay: load sync: frame {} went after {} ms without the loader threads going quiet "
+                    "(busy: {}{}); timeout {} of this run",
+                    rel.frame, rel.waited_us / 1000,
+                    rel.busy_slot >= 0 && tracker != nullptr ? tracker->SlotName(rel.busy_slot) : std::string("none"),
+                    rel.in_flight ? ", a file read in flight" : "", st.timeouts);
+    }
+    if (rel.ticker_blocked && ++s.load_blocked_logs <= 5) {
+        LOG_INFO(Lib_Pad, "jstars netplay: load sync: frame {}: the ticker was blocked mid-pass, frame let go after {} us",
+                 rel.frame, rel.waited_us);
+    }
+    if (s.load_barrier->Degraded() != s.load_degraded) {
+        s.load_degraded = s.load_barrier->Degraded();
+        LOG_WARNING(Lib_Pad, "jstars netplay: load sync: {} at frame {}",
+                    s.load_degraded ? "timeouts in a row, cap lowered to the degraded wait" : "back to the normal cap",
+                    rel.frame);
+    }
+    // One summary line per 300 frames with held frames in them.
+    if (rel.frame - s.load_window_start >= 300) {
+        const auto& l = s.load_logged;
+        if (st.gated != l.gated) {
+            LOG_INFO(Lib_Pad,
+                     "jstars netplay: load sync: frames {}-{}: {} held, {} ms waited (max so far {} ms at frame {}), "
+                     "{} ticker passes, {} timeouts",
+                     s.load_window_start, rel.frame, st.gated - l.gated, (st.total_wait_us - l.total_wait_us) / 1000,
+                     st.max_wait_us / 1000, st.max_wait_frame, st.passes - l.passes, st.timeouts - l.timeouts);
+        }
+        s.load_logged = st;
+        s.load_window_start = rel.frame;
+    }
+}
+
+// Agreed release (JSTARS_NETPLAY_LOAD_SYNC=2): the frame goes once the other PC's fingerprint for it is here and this
+// PC has finished at least as many reads; late local reads are counted into the frame by running the barrier again.
+void AgreeRelease(State& s, s32 frame, LoadSync::FrameReport rep) {
+    const s64 t0 = NowUs();
+    const s64 deadline = t0 + s64(LoadSync::GlobalConfig().strict_wait_ms) * 1000;
+    auto* tracker = LoadSync::GlobalTracker();
+    bool waited = false;
+    for (;;) {
+        const s64 now = NowUs();
+        LoadSync::Agree a;
+        {
+            std::lock_guard lk(s.loop_mutex);
+            s.loop->Poll();
+            s.load_x->Poll(now);
+            a = LoadSync::Decide(rep, s.load_x->Remote(frame));
+        }
+        s.last_game_call_us.store(now, std::memory_order_relaxed);
+        if (a == LoadSync::Agree::Go) {
+            break;
+        }
+        waited = true;
+        if (now >= deadline) {
+            if (++s.agree_timeouts <= 10) {
+                LOG_WARNING(Lib_Pad, "jstars netplay: load sync: frame {}: no agreement after {} ms ({}); frame goes",
+                            frame, (now - t0) / 1000,
+                            a == LoadSync::Agree::Wait ? "no report from the other PC"
+                                                       : "the other PC finished more reads");
+            }
+            break;
+        }
+        if (a == LoadSync::Agree::CatchUp && tracker != nullptr) {
+            const LoadSync::Sample cur = tracker->Read();
+            if (cur.reads_done > s.load_barrier->Last().total_reads || cur.reads_in_flight > 0) {
+                ++s.agree_catchups;
+                s.load_barrier->Reopen();
+                HoldForLoaders(s, frame);
+                rep.fp = s.load_barrier->Last().fp;
+                rep.flags = s.load_barrier->Last().timed_out ? 1 : 0;
+                std::lock_guard lk(s.loop_mutex);
+                s.load_x->Report(rep, NowUs());
+                continue;
+            }
+        }
+        Common::AccurateSleep(std::chrono::microseconds(200), nullptr, false);
+    }
+    if (waited) {
+        ++s.agree_waits;
+        s.agree_wait_us += NowUs() - t0;
+    }
+}
+
+// The load gate for `frame` (about to run): barrier, report, agreed release in mode 2.
+void LoadGate(State& s, s32 frame) {
+    HoldForLoaders(s, frame);
+    const LoadSync::Release& rel = s.load_barrier->Last();
+    LoadSync::FrameReport rep;
+    rep.frame = frame;
+    rep.fp = rel.fp;
+    rep.flags = rel.timed_out ? 1 : 0;
+    {
+        std::lock_guard lk(s.loop_mutex);
+        s.load_x->Report(rep, NowUs());
+    }
+    if (s.load_mode == 2) {
+        AgreeRelease(s, frame, rep);
+    }
+    LogLoadGate(s, s.load_barrier->Last());
 }
 
 // One gameplay frame: waits until both players' inputs for it are known.
@@ -510,6 +709,10 @@ void Step(State& s) {
             s.current = r.inputs;
             s.have_frame = true;
             SetStatus(s, s.loop->StatusLine());
+            if (s.load_barrier) {
+                // Last thing before the game runs the frame: everything loaded so far is finished on both PCs.
+                LoadGate(s, static_cast<s32>(r.frame));
+            }
             if (!s.det_time_logged && DetTime::DeterministicReads() != 0) {
                 s.det_time_logged = true;
                 LOG_INFO(Lib_Pad, "jstars netplay: first frame-derived time read answered (frame {})",

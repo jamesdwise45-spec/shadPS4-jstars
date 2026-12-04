@@ -269,6 +269,12 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
         const Snapshot::BoundaryContext* ctx = nullptr;
         const Status st = snap_.Load(q.frame, &ctx);
         if (st != Status::Ok) {
+            if (ctx != nullptr) {
+                // Memory already holds q.frame (a thread raced the copy, or a host sync object
+                // differs): resume there so the game stops on a consistent state, not on q.frame's
+                // memory with this frame's registers.
+                Snapshot::RequestResume(f, ctx);
+            }
             Stop(RefusalText(st));
             return false;
         }

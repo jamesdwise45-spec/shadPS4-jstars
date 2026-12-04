@@ -24,6 +24,17 @@ class SymbolsResolver;
 // thread (run-time kinds: see synctest_regions.h - eboot_data, chain:<expr>, all_cpu_writable,
 // require_nonzero:<expr>...). If a required chain does not resolve yet (the fight has not
 // started) the window is skipped and the next one tries again.
+// Parking (quiesce=1, the default): at every save and at the rewind the other guest threads are
+// parked first (park.h, quiescence.h): the boundary closes the gate, every registered thread must
+// be blocked in an HLE wait within parkms=<ms> (default 50), and a thread that wakes is held inside
+// its wait function until the copy is done. A thread that does not park in time refuses that
+// window and is named with where it runs. At a window start the save waits until the parked threads
+// sit still (same sites twice, 1 ms apart). The rewind needs every thread parked at the same call
+// site and stack depth as at the window start (their stacks and registers are not rewound; it
+// retries every 1 ms within parkms while threads finish their work),
+// and no kernel object created or destroyed and no mapping changed during the window.
+// stackcheck=0|1|2: compare each parked thread's stack above its wait at the rewind with the
+// window start (0 off, 1 log differences, the default, 2 refuse the rewind on a difference).
 // More options: chunk=<bytes> (engine chunk size), detail=0 (no per-4 KiB first-pass digests;
 // with them on, a mismatch also logs the region offset, guest address and both values of the
 // first differing 8-byte word of up to four differing blocks).
