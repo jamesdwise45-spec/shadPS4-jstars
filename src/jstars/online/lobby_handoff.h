@@ -15,6 +15,7 @@
 #ifndef JSTARS_ONLINE_LOBBY_HANDOFF_H
 #define JSTARS_ONLINE_LOBBY_HANDOFF_H
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -179,6 +180,21 @@ inline std::vector<std::pair<std::string, std::string>> handoff_env(const Handof
     e.emplace_back("JSTARS_MODE", mode_key(h.mode));
     e.emplace_back("JSTARS_HUB", "1");
     return e;
+}
+
+// A session's rematch is offered once per launcher run: a return hand-off naming a session whose rematch was offered
+// before offers none (that rematch was used or declined; a played rematch is a new session with its own sid, which may
+// be offered once in turn). `offered` is the launcher's memory (the last 16 sids). True when it dropped the offer.
+inline bool rematch_once(Handoff& h, std::vector<std::string>& offered)
+{
+    if (!h.rematch) return false;
+    if (std::find(offered.begin(), offered.end(), h.sid) != offered.end()) {
+        h.rematch = false;
+        return true;
+    }
+    offered.push_back(h.sid);
+    if (offered.size() > 16) offered.erase(offered.begin());
+    return false;
 }
 
 // The handoff for a room whose session started (the lobby side). False when the room has no usable session.
