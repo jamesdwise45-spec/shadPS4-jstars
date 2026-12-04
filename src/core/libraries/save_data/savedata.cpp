@@ -470,8 +470,7 @@ static Error saveDataMount(const OrbisSaveDataMount2* mount_info,
             LOG_INFO(Lib_SaveData, "called with invalid block size");
         }
 
-        const auto root_save =
-            EmulatorSettings.GetHomeDir() / std::to_string(mount_info->userId) / "savedata";
+        const auto root_save = SaveInstance::MakeUserSaveRoot(mount_info->userId);
         fs::create_directories(root_save);
         const auto available = fs::space(root_save).available;
 

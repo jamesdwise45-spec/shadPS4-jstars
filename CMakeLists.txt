@@ -683,6 +683,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/overlay/hub_controller.cpp
             src/jstars/overlay/hub_controller.h
             src/jstars/online/hub_model.h
+            src/jstars/online/session_save.cpp
+            src/jstars/online/session_save.h
             src/jstars/profile/profile_store.cpp
             src/jstars/profile/profile_store.h
             src/jstars/overlay/hub_bridge.cpp

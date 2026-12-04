@@ -52,6 +52,10 @@ class SaveInstance {
     bool read_only{};
 
 public:
+    // Location of all save data of a user (<home>/<user>/savedata). J-Stars: JSTARS_NETPLAY_SAVE_ROOT (a linked lobby
+    // session's temporary copy, jstars/online/session_save.h) stands in for it, for every user.
+    static std::filesystem::path MakeUserSaveRoot(Libraries::UserService::OrbisUserServiceUserId user_id);
+
     // Location of all save data for a title
     static std::filesystem::path MakeTitleSavePath(
         Libraries::UserService::OrbisUserServiceUserId user_id, std::string_view game_serial);
