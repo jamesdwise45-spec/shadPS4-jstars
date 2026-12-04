@@ -228,8 +228,10 @@ int main(int argc, char** argv) {
             // the digest covers the whole text, so the link is still refused)
             CHECK(as_text == base + " auto=charsel", "autostart word appended: %s", as_text.c_str());
             CHECK(Profile::Fnv64(as_text) != Profile::Fnv64(base), "autostart changes the digest");
-            CHECK(ConfigDifferenceText(base, as_text).find("menu autostart") != std::string::npos,
-                  "autostart on one side only is named: %s", ConfigDifferenceText(base, as_text).c_str());
+            CHECK(ConfigDifferenceText(base, as_text) == "a different build. Both players need the same build.",
+                  "autostart on one side only: a different build: %s", ConfigDifferenceText(base, as_text).c_str());
+            CHECK(ConfigDifferenceDetail(base, as_text).find("menu autostart") != std::string::npos,
+                  "the log names it: %s", ConfigDifferenceDetail(base, as_text).c_str());
             ae.v["JSTARS_NETPLAY_AUTOSTART_PROBE"] = "0";
             const std::string tl = Profile::ConfigText(ae.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
             CHECK(tl == base + " auto=charsel.timeline", "timeline route: %s", tl.c_str());
@@ -270,7 +272,7 @@ int main(int argc, char** argv) {
             const Verdict v1 = Compare(info(host_save, Role::Host), info(none_save, Role::Join));
             const Verdict v2 = Compare(info(none_save, Role::Join), info(host_save, Role::Host));
             CHECK(v1.reason == Refusal::Config && v2.reason == Refusal::Config, "different saves refuse");
-            const std::string want = "Match settings differ between the two PCs: the session save (save) differs. The "
+            const std::string want = "Match settings differ between the two PCs: the session save differs. The "
                                      "two games started from different saves. Start the match again from the lobby.";
             CHECK(v1.message == want && v2.message == want, "plain words, both PCs: %s", v1.message.c_str());
             // matching digests link; none / none links
@@ -287,19 +289,26 @@ int main(int argc, char** argv) {
         FakeEnv w = e;
         w.v["JSTARS_NETPLAY_WINDOW"] = "4";
         const std::string w4 = Profile::ConfigText(w.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
-        CHECK(ConfigDifferenceText(base, w4).find("prediction window (window) setting differs (theirs 4, yours 8)") !=
-                  std::string::npos,
-              "window text: %s", ConfigDifferenceText(base, w4).c_str());
+        CHECK(ConfigDifferenceText(base, w4) == "a different build. Both players need the same build.",
+              "window: player words: %s", ConfigDifferenceText(base, w4).c_str());
+        CHECK(ConfigDifferenceText(base, w4).find("window") == std::string::npos &&
+                  ConfigDifferenceText(base, w4).find("prediction") == std::string::npos,
+              "no internal key in the player text");
+        CHECK(ConfigDifferenceDetail(base, w4) == "prediction window (window) differs (theirs 4, yours 8)",
+              "window log text: %s", ConfigDifferenceDetail(base, w4).c_str());
         FakeEnv d = e;
         d.v["JSTARS_NETPLAY_LOAD_SYNC"] = "2";
-        CHECK(ConfigDifferenceText(base, Profile::ConfigText(d.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000"))
+        CHECK(ConfigDifferenceDetail(base, Profile::ConfigText(d.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000"))
                       .find("load sync") != std::string::npos,
-              "load sync named");
-        CHECK(ConfigDifferenceText(base, Profile::ConfigText(e.Fn(), "base", "tb1-1a2b3c4", "file-12345678"))
-                      .find("fight-state list differs") != std::string::npos,
-              "list named");
+              "load sync named in the log");
+        CHECK(ConfigDifferenceText(base, Profile::ConfigText(d.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000"))
+                      .find("load sync") == std::string::npos,
+              "load sync not named to the player");
+        CHECK(ConfigDifferenceText(base, Profile::ConfigText(e.Fn(), "base", "tb1-1a2b3c4", "file-12345678")) ==
+                  "a different build. Both players need the same build.",
+              "list: a different build");
         CHECK(ConfigDifferenceText(base, Profile::ConfigText(e.Fn(), "base", "tb1-9999999", "builtin-v102-00000000"))
-                      .find("build differs") != std::string::npos,
+                      == "the build differs (theirs tb1-9999999, yours tb1-1a2b3c4). Both players need the same build.",
               "build named");
         for (const auto& [k, v, label] : {std::tuple{"JSTARS_NETPLAY_DET_AUDIO", "1", "frame-paced audio"},
                                           std::tuple{"JSTARS_NETPLAY_DET_CRI", "1", "CRI frame clock"},
@@ -307,8 +316,11 @@ int main(int argc, char** argv) {
             FakeEnv a = e;
             a.v[k] = v;
             const std::string why_a =
-                ConfigDifferenceText(base, Profile::ConfigText(a.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000"));
+                ConfigDifferenceDetail(base, Profile::ConfigText(a.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000"));
             CHECK(why_a.find(label) != std::string::npos, "%s refuses the link: %s", k, why_a.c_str());
+            CHECK(ConfigDifferenceText(base, Profile::ConfigText(a.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000"))
+                      .find(label) == std::string::npos,
+                  "%s: the player text names no switch", k);
         }
         CHECK(base.find("audio=0") != std::string::npos && base.find("cri=0") != std::string::npos &&
                   base.find("free_ms=2000") != std::string::npos,

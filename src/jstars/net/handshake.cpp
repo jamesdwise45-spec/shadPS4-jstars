@@ -75,8 +75,15 @@ static std::string ConfigLabel(const std::string& key) {
     return key;
 }
 
-std::string ConfigDifferenceText(const std::string& local_text, const std::string& remote_text, bool local_partial,
-                                 bool remote_partial) {
+namespace {
+struct ConfigDiff {
+    std::string key, mine, theirs; // key "" = nothing to name
+};
+} // namespace
+
+// The first setting that differs between two config texts (a cut text's keys past its end are not judged).
+static ConfigDiff FirstConfigDifference(const std::string& local_text, const std::string& remote_text,
+                                        bool local_partial, bool remote_partial) {
     if (local_text.empty() || remote_text.empty())
         return {};
     auto mine = ConfigWords(local_text), theirs = ConfigWords(remote_text);
@@ -106,20 +113,36 @@ std::string ConfigDifferenceText(const std::string& local_text, const std::strin
         const std::string a = find(mine, k), b = find(theirs, k);
         if (a == b)
             continue;
-        const std::string both = " (theirs " + b + ", yours " + a + ").";
-        if (k == "save") // the session save ids (online/session_save.h SaveId): hashes mean nothing to a player
-            return std::string("the session save (save) differs. ") + Online::SessionSave::kSavesDifferText;
-        if (k == "mode") // the lobby catches this first; this is the backstop, in the lobby's own words
-            return Online::ModeMismatchText("The other player", b, a);
-        if (k == "build")
-            return "the build differs" + both + " Both players need the same release.";
-        if (k == "fightstate")
-            return "the fight-state list differs" + both + " Both players need the same release, unzipped whole.";
-        const std::string label = ConfigLabel(k);
-        return "the " + label + (label == k ? std::string() : " (" + k + ")") + " setting differs" + both +
-               " Start the match from the launcher on both PCs (no custom netplay switches).";
+        return ConfigDiff{k, a, b};
     }
     return {};
+}
+
+// Player words: only the mode, the session save and the build are named; every internal switch reads as a different
+// build (ZIP_REVIEW: a player can't act on "prediction window", and the shipped launcher sets them all alike).
+std::string ConfigDifferenceText(const std::string& local_text, const std::string& remote_text, bool local_partial,
+                                 bool remote_partial) {
+    const ConfigDiff d = FirstConfigDifference(local_text, remote_text, local_partial, remote_partial);
+    if (d.key.empty())
+        return {};
+    if (d.key == "save") // the session save ids (online/session_save.h SaveId): hashes mean nothing to a player
+        return std::string("the session save differs. ") + Online::SessionSave::kSavesDifferText;
+    if (d.key == "mode") // the lobby catches this first; this is the backstop, in the lobby's own words
+        return Online::ModeMismatchText("The other player", d.theirs, d.mine);
+    if (d.key == "build")
+        return "the build differs (theirs " + d.theirs + ", yours " + d.mine + "). Both players need the same build.";
+    return "a different build. Both players need the same build.";
+}
+
+// Log words (the session trace, support bundles): the key, its label and both values.
+std::string ConfigDifferenceDetail(const std::string& local_text, const std::string& remote_text, bool local_partial,
+                                   bool remote_partial) {
+    const ConfigDiff d = FirstConfigDifference(local_text, remote_text, local_partial, remote_partial);
+    if (d.key.empty())
+        return {};
+    const std::string label = ConfigLabel(d.key);
+    return label + (label == d.key ? std::string() : " (" + d.key + ")") + " differs (theirs " + d.theirs +
+           ", yours " + d.mine + ")";
 }
 
 std::string RefusalText(Refusal r, uint8_t their_net_version) {
@@ -168,7 +191,7 @@ std::string RefusalText(Refusal r, const HandshakeInfo& local, const HandshakeIn
             return "Match settings differ between the two PCs: " + why;
         return "Match settings differ between the two PCs. Both players need the same netplay settings.";
     }
-    case Refusal::CpuMath: return "CPU math check differs: this pairing can't play yet.";
+    case Refusal::CpuMath: return "These two PCs can't play each other yet. Please send a support bundle from both PCs.";
     case Refusal::Delay:
         return "Input delay setting differs (theirs " + std::to_string(remote.input_delay) + ", yours " +
                std::to_string(local.input_delay) + "). Set the same input delay on both PCs.";

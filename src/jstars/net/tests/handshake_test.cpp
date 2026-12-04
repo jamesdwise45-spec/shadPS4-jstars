@@ -77,8 +77,8 @@ int main(int argc, char** argv) {
         {"eboot", [](HandshakeInfo& i) { i.eboot_sha256[31] = 0; }, Refusal::Eboot, "Game version differs"},
         {"config", [](HandshakeInfo& i) { i.config_digest = 8; }, Refusal::Config, "Match settings differ"},
         {"digest", [](HandshakeInfo& i) { i.determinism_digest = 10; }, Refusal::CpuMath,
-         "CPU math check differs: this pairing can't play yet"},
-        {"mxcsr", [](HandshakeInfo& i) { i.mxcsr = 0x9FC0; }, Refusal::CpuMath, "CPU math check differs"},
+         "These two PCs can't play each other yet. Please send a support bundle from both PCs."},
+        {"mxcsr", [](HandshakeInfo& i) { i.mxcsr = 0x9FC0; }, Refusal::CpuMath, "can't play each other yet"},
         {"delay", [](HandshakeInfo& i) { i.input_delay = 4; }, Refusal::Delay, "Input delay setting differs"},
     };
     for (const Case& c : cases) {
@@ -314,9 +314,15 @@ int main(int argc, char** argv) {
         HandshakeInfo jr;
         CHECK(DecodeHello({hb, hn}, jr, hy), "join hello decodes");
         const Verdict v = Compare(h1, jr);
-        CHECK(v.reason == Refusal::Config && v.message.find("key20 setting differs (theirs soon, yours late)") !=
-                                                 std::string::npos,
-              "key named: %s", v.message.c_str());
+        CHECK(v.reason == Refusal::Config &&
+                  v.message == "Match settings differ between the two PCs: a different build. Both players need the same build.",
+              "an internal key reads as a different build: %s", v.message.c_str());
+        CHECK(v.message.find("key20") == std::string::npos, "the key itself is never shown");
+        // the log words still name it, even past the first 255 bytes
+        CHECK(ConfigDifferenceDetail(h1.config_text, jr.config_text, h1.config_text_partial, jr.config_text_partial) ==
+                  "key20 differs (theirs soon, yours late)",
+              "log names the key: %s",
+              ConfigDifferenceDetail(h1.config_text, jr.config_text, h1.config_text_partial, jr.config_text_partial).c_str());
         CHECK(Compare(jr, h1).reason == Refusal::Config, "symmetric");
         // against a partial text, a key it never saw is not called "not set"
         HandshakeInfo cut = jr;

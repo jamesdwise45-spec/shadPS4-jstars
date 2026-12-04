@@ -129,8 +129,7 @@ inline const char* err_text(Err e)
     case Err::Busy: return "The lobby server is full right now. Try again later.";
     case Err::SaveDiffers: return "Your game data differs from the other player's (unlocks, button settings or battle rules), "
                                   "so the online match can't start.";
-    case Err::Unavailable: return "The online lobby is closed for today. It opens again at 00:00 UTC. Players on the same network "
-                                  "can still play together.";
+    case Err::Unavailable: return "The online lobby is closed for today. It opens again at 00:00 UTC.";
     case Err::Network: return "Can't reach the lobby server. Check your internet connection.";
     case Err::BadToken: return "You are no longer in that room.";
     case Err::WrongState: return "The room changed before your choice arrived. Try again.";
