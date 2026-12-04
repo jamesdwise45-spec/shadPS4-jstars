@@ -28,6 +28,8 @@ public:
 
     void Open();
     void Close();
+    /// Deletes the cache for this game and opens an empty one, so it can be rebuilt.
+    void Reset();
     [[nodiscard]] bool IsOpened() const {
         return opened;
     }

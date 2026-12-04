@@ -311,6 +311,28 @@ void PipelineCache::WarmUp() {
     // Check if cache is compatible
     std::vector<u8> profile_data{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
+    // A cache written by another emulator build (different profile layout or host) used to be
+    // ignored and never written again, so every session recompiled every shader. Start a fresh
+    // cache instead so it fills up during play and is used from the next launch.
+    bool rebuild = false;
+    if (!profile_data.empty() && profile_data.size() != sizeof(Shader::Profile)) {
+        LOG_WARNING(Render,
+                    "Pipeline cache profile has unexpected size ({} != {}). Rebuilding the cache",
+                    profile_data.size(), sizeof(Shader::Profile));
+        rebuild = true;
+    } else if (!profile_data.empty()) {
+        Shader::Profile cached_profile{};
+        std::memcpy(&cached_profile, profile_data.data(), sizeof(cached_profile));
+        if (cached_profile != profile) {
+            LOG_WARNING(Render,
+                        "Pipeline cache isn't compatible with current system. Rebuilding the cache");
+            rebuild = true;
+        }
+    }
+    if (rebuild) {
+        Storage::DataBase::Instance().Reset();
+        profile_data.clear();
+    }
     if (profile_data.empty()) {
         Storage::DataBase::Instance().FinishPreload();
 
@@ -320,23 +342,6 @@ void PipelineCache::WarmUp() {
                                            std::move(profile_data));
         return;
     }
-    if (profile_data.size() != sizeof(Shader::Profile)) {
-        LOG_WARNING(Render,
-                    "Pipeline cache profile has unexpected size ({} != {}). Ignoring the cache",
-                    profile_data.size(), sizeof(Shader::Profile));
-        Storage::DataBase::Instance().Close();
-        return;
-    }
-
-    Shader::Profile cached_profile{};
-    std::memcpy(&cached_profile, profile_data.data(), sizeof(cached_profile));
-    if (cached_profile != profile) {
-        LOG_WARNING(Render,
-                    "Pipeline cache isn't compatible with current system. Ignoring the cache");
-        Storage::DataBase::Instance().Close();
-        return;
-    }
-
     u32 num_pipelines{};
     u32 num_total_pipelines{};
 
