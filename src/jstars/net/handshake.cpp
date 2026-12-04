@@ -13,6 +13,7 @@
 
 #include "jstars/netcore/hash.h"
 #include "jstars/netcore/wire.h"
+#include "jstars/online/mode_words.h"
 #include "jstars/online/session_save.h"
 
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
@@ -108,8 +109,8 @@ std::string ConfigDifferenceText(const std::string& local_text, const std::strin
         const std::string both = " (theirs " + b + ", yours " + a + ").";
         if (k == "save") // the session save ids (online/session_save.h SaveId): hashes mean nothing to a player
             return std::string("the session save (save) differs. ") + Online::SessionSave::kSavesDifferText;
-        if (k == "mode")
-            return "the game mode differs" + both + " Both players need the same mode (Base or Enhanced) in the launcher.";
+        if (k == "mode") // the lobby catches this first; this is the backstop, in the lobby's own words
+            return Online::ModeMismatchText("The other player", b, a);
         if (k == "build")
             return "the build differs" + both + " Both players need the same release.";
         if (k == "fightstate")
@@ -161,6 +162,8 @@ std::string RefusalText(Refusal r, const HandshakeInfo& local, const HandshakeIn
     case Refusal::Config: {
         const std::string why = ConfigDifferenceText(local.config_text, remote.config_text, local.config_text_partial,
                                                      remote.config_text_partial);
+        if (why.rfind("The other player is set to ", 0) == 0)
+            return why; // a mode mismatch: one whole plain sentence (Online::ModeMismatchText)
         if (!why.empty())
             return "Match settings differ between the two PCs: " + why;
         return "Match settings differ between the two PCs. Both players need the same netplay settings.";

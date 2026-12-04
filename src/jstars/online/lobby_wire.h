@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "mini_json.h"
+#include "mode_words.h"
 
 namespace JStars::Online::Lobby {
 
@@ -289,6 +290,8 @@ struct Reply {
     bool quick_waiting = false;   // quick: state "waiting"
     std::string ticket;
     bool closed_today = false;    // the Worker's own "closed_today" (v1.3: from any endpoint, Room ones too), not a guess
+    bool has_room_mode = false;   // an "incompatible" answer that names the room's mode ("room_mode"; a Worker that sends it)
+    Mode room_mode = Mode::Base;
     bool ok() const { return err == Err::None; }
 };
 
@@ -356,6 +359,7 @@ inline Reply parse(int status, const std::string& body)
         r.closed_today = j.get_str("error") == "closed_today";
         r.retry_after_s = clamp_int(j.get_num("retry_after_s"), 0, 86400);
         if (r.err == Err::Unknown && status == 429) r.err = Err::RateLimited;
+        if (r.err == Err::Incompatible) r.has_room_mode = mode_from(j.get_str("room_mode"), &r.room_mode);
         return r;
     }
     if (!json) { r.err = Err::BadAnswer; return r; }
@@ -374,6 +378,23 @@ inline Reply parse(int status, const std::string& body)
         }
     }
     return r;
+}
+
+// Base and Enhanced never play each other (owner 2026-12-04): the sentence that names both modes.
+inline std::string mode_mismatch_text(Mode room, Mode yours)
+{
+    return ModeMismatchText("This room", mode_name(room), mode_name(yours));
+}
+// A join refused as "incompatible": both modes named when the answer (or the room we picked) tells the room's mode; a
+// same-mode refusal is the release; otherwise (an answer without the room's mode) both causes, with the player's mode.
+inline std::string incompatible_text(const Reply& r, Mode yours, bool known = false, Mode known_room = Mode::Base)
+{
+    const bool has = r.has_room_mode || known;
+    const Mode room = r.has_room_mode ? r.room_mode : known_room;
+    if (has && room != yours) return mode_mismatch_text(room, yours);
+    if (has) return "That room is on a different release of the game. Both players need the same release.";
+    return std::string("That room is on a different mode or release of the game. You are on ") + mode_name(yours) +
+           ": both players need the same mode (change Mode in the launcher) and the same release.";
 }
 
 // The player-facing text for an answer: err_text, with the wait the server asked for when it gave one.

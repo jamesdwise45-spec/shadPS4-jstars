@@ -203,7 +203,19 @@ int main()
         pump(en);
         type_code(en, code);
         press(en, In::Cross);
-        CHECK(en.flow.view().dialog && en.flow.view().dialog_text[0] == err_text(Err::Incompatible));
+        // (today's Worker does not say which: both causes, with the player's own mode)
+        CHECK(en.flow.view().dialog && en.flow.view().dialog_text[0] ==
+                                           "That room is on a different mode or release of the game. You are on Enhanced: both "
+                                           "players need the same mode (change Mode in the launcher) and the same release.");
+        CHECK(en.flow.screen() == Screen::JoinCode && !en.flow.in_room() && en.handoffs.empty());
+        press(en, In::Cross);
+        // a Worker that names the room's mode: both modes in one sentence
+        g_srv.room_mode_in_errors = true;
+        press(en, In::Options);
+        CHECK(en.flow.view().dialog && en.flow.view().dialog_text[0] ==
+                                           "This room is set to Base mode and you are on Enhanced. Both players need the same "
+                                           "mode: change Mode in the launcher.");
+        g_srv.room_mode_in_errors = false;
 
         // B leaves (confirm), A stays alone, its ready resets
         press(a, In::Cross);   // A ready
@@ -798,6 +810,48 @@ int main()
     // ---- 9. no text names the netcode technique (the "resim" word stays out of the UI too) ----
     for (Entry e : {Entry::QuickMatch, Entry::CreateRoom, Entry::RoomList, Entry::JoinCode, Entry::Recent}) {
         CHECK(std::string(entry_desc(e)).find("ollback") == std::string::npos);
+    }
+
+    // ---- mode mismatch (owner 2026-12-04: Base and Enhanced never play each other): caught in the lobby, before any relaunch
+    {
+        Client h(cfg("abab0000abab0000abab0000abab0000", "Robin")), j(cfg("cdcd0000cdcd0000cdcd0000cdcd0000", "Usopp", Mode::Base));
+        h.flow.open(Entry::CreateRoom);
+        pump(h);
+        press(h, In::Cross);   // Enhanced host: anyone can join
+        CHECK(h.flow.in_room() && h.flow.room().mode == Mode::Enhanced);
+        const std::string code = h.flow.room().code;
+        // Base joiner + Enhanced host, by code: refused right there, both modes named
+        g_srv.room_mode_in_errors = true;
+        j.flow.open(Entry::JoinCode);
+        pump(j);
+        type_code(j, code);
+        press(j, In::Cross);
+        CHECK(j.flow.view().dialog && j.flow.view().dialog_title == "Can't join" &&
+              j.flow.view().dialog_text[0] == "This room is set to Enhanced mode and you are on Base. Both players need the same "
+                                              "mode: change Mode in the launcher.");
+        CHECK(!j.flow.in_room() && j.handoffs.empty() && j.flow.screen() == Screen::JoinCode);
+        bool logged = false;
+        for (const auto& l : j.logs) logged = logged || (l.find("incompatible") != std::string::npos && l.find("Usopp") == std::string::npos);
+        CHECK(logged);
+        g_srv.room_mode_in_errors = false;
+        press(j, In::Cross);
+        // a Worker that lets it through anyway: the joiner leaves at once, no hand-off, the host stays alone
+        g_srv.lax_mode = true;
+        press(j, In::Options);
+        CHECK(j.flow.view().dialog && j.flow.view().dialog_text[0].find("set to Enhanced mode and you are on Base") != std::string::npos);
+        CHECK(!j.flow.in_room() && j.handoffs.empty() && j.flow.screen() == Screen::JoinCode);
+        advance({&h, &j}, 10000);
+        CHECK(h.flow.room().players() == 1 && h.handoffs.empty());
+        // Quick Match / the room list: Base cannot open them; an Enhanced list never shows another mode's room
+        Client k(cfg("efef0000efef0000efef0000efef0000", "Brook", Mode::Base));
+        k.flow.open(Entry::RoomList);
+        pump(k);
+        CHECK(k.flow.screen() == Screen::Closed);
+        Client l(cfg("3434000034340000343400003434bbbb", "Jinbe"));
+        l.flow.open(Entry::RoomList);
+        pump(l);
+        for (const auto& row : l.flow.view().rows) CHECK(row.value.find("Base") == std::string::npos);
+        g_srv.lax_mode = false;
     }
 
     std::printf("lobby_flow_test: %d checks, %d failed\n", checks, fails);

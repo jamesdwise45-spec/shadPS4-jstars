@@ -53,6 +53,8 @@ public:
     int64_t now_ms = 0;           // the tests' clock (ready-change limit)
     int calls = 0;
     bool down = false;          // every call: no answer (status 0)
+    bool lax_mode = false;      // a Worker that let other-mode rooms through (list, join, quick): the client's own guard
+    bool room_mode_in_errors = false;   // "incompatible" answers name the room's mode ("room_mode"), as proposed
     std::vector<std::pair<int, std::string>> inject;   // the next calls get these answers (oldest first)
     struct Stub { std::string pid[2]; std::string room; };
     std::map<std::string, Stub> stubs;   // rematch stubs by sid (requested API, LOBBY_REVIEW F11)
@@ -277,7 +279,7 @@ public:
         bool first = true;
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             Room& r = rooms[*it];
-            if (r.closed || r.privacy != "open" || r.state != "open" || r.mode != mode || r.build != build) continue;
+            if (r.closed || r.privacy != "open" || r.state != "open" || (!lax_mode && r.mode != mode) || r.build != build) continue;
             if (!first) out += ",";
             first = false;
             out += room_json(r, -1, true);
@@ -287,7 +289,11 @@ public:
 
     std::pair<int, std::string> join(Room& r, const Value& j, const std::string& token = {})
     {
-        if (r.mode != j.get_str("mode") || r.build != j.get_str("build")) return err(409, "incompatible");
+        if ((!lax_mode && r.mode != j.get_str("mode")) || r.build != j.get_str("build")) {
+            auto e = err(409, "incompatible");
+            if (room_mode_in_errors) e.second.insert(e.second.size() - 1, ",\"room_mode\":\"" + r.mode + "\"");
+            return e;
+        }
         if (r.slot[0] && r.slot[1]) return err(409, "room_full");
         const int s = r.slot[0] ? 1 : 0;
         if (r.slot[s ^ 1]) r.slot[s ^ 1]->ready = false;   // the other slot changed: its ready resets

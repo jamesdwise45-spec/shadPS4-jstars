@@ -372,6 +372,8 @@ private:
     Dlg dlg_ = Dlg::None;
     int dlg_btn_ = 0;
     AfterOk after_ok_ = AfterOk::Stay;
+    bool join_mode_known_ = false;   // the listed room being joined: its mode (for an "incompatible" answer)
+    Mode join_mode_ = Mode::Base;
     std::string dlg_title_, dlg_text_;
     int focus_ = 0;
     // room
@@ -547,6 +549,8 @@ inline void Flow::reply(int id, const Reply& r)
         if (screen_ != Screen::RoomList) return;
         if (!r.ok()) { if (!list_loaded_) error(r, AfterOk::Stay); return; }
         list_ = r.rooms;
+        // only same-mode, same-release rooms are ever shown (the Worker filters too; a lax answer never reaches the player)
+        list_.erase(std::remove_if(list_.begin(), list_.end(), [this](const Room& x) { return x.mode != cfg_.who.mode || x.build != cfg_.who.build; }), list_.end());
         list_loaded_ = true;
         focus_ = std::min(focus_, std::max(0, static_cast<int>(list_.size()) - 1));
         return;
@@ -565,12 +569,23 @@ inline void Flow::reply(int id, const Reply& r)
                 return;
             }
             if (p == Purpose::Create) { error(e, AfterOk::Close, "Can't make a room"); return; }
-            error(e, AfterOk::Stay, "Can't join");
+            if (e.err == Err::Incompatible) {   // caught here, before any relaunch
+                log("lobby_error", {{"err", err_key(e.err)}, {"mode", mode_key(cfg_.who.mode)}});
+                error_text(incompatible_text(e, cfg_.who.mode, p == Purpose::Join && join_mode_known_, join_mode_),
+                           AfterOk::Stay, "Can't join");
+            } else error(e, AfterOk::Stay, "Can't join");
             if (p == Purpose::Join && screen_ == Screen::RoomList) send(Purpose::List, req_list(cfg_.who.mode, cfg_.who.build));
             return;
         }
         if (screen_ == Screen::Closed) {   // backed out meanwhile: leave at once
             send(Purpose::Leave, req_leave(r.room.id, r.token));
+            return;
+        }
+        if (r.room.mode != cfg_.who.mode) {   // a Worker that let it through: leave before any relaunch
+            send(Purpose::Leave, req_leave(r.room.id, r.token));
+            log("lobby_error", {{"err", "mode"}, {"mode", mode_key(cfg_.who.mode)}});
+            error_text(mode_mismatch_text(r.room.mode, cfg_.who.mode), p == Purpose::Rematch ? AfterOk::Close : AfterOk::Stay,
+                       p == Purpose::Rematch ? "Play again" : "Can't join");
             return;
         }
         enter_room(r.room, r.token);
@@ -654,6 +669,11 @@ inline void Flow::reply(int id, const Reply& r)
         if (r.has_room) {
             log("quick_matched", {{"room", r.room.id}});
             ticket_.clear();
+            if (r.room.mode != cfg_.who.mode) {   // Quick Match only ever pairs one mode: a lax answer is left at once
+                send(Purpose::Leave, req_leave(r.room.id, r.token.empty() ? token_ : r.token));
+                error_text(mode_mismatch_text(r.room.mode, cfg_.who.mode), AfterOk::Close, "Quick Match");
+                return;
+            }
             enter_room(r.room, r.token.empty() ? token_ : r.token);
             return;
         }
@@ -728,6 +748,7 @@ inline void Flow::list_input(In in)
     case In::Cross:
         if (focus_ < 0 || focus_ >= n || list_[focus_].state != RoomState::Open) return;
         busy_ = "Joining the room...";
+        join_mode_known_ = true, join_mode_ = list_[focus_].mode;
         send(Purpose::Join, req_join(list_[focus_].id, cfg_.who));
         log("room_join", {{"room", list_[focus_].id}});
         return;

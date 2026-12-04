@@ -325,6 +325,18 @@ int main(int argc, char** argv) {
         const Verdict vp = Compare(h1, cut);
         CHECK(vp.reason == Refusal::Config && vp.message.find("not set") == std::string::npos, "partial: %s",
               vp.message.c_str());
+        // Base against Enhanced (the lobby refuses it first; this is the backstop): one plain sentence naming both modes
+        HandshakeInfo hm = Base(Role::Host), jm = Base(Role::Join);
+        hm.config_text = "mode=base build=tb1-aaaa window=8";
+        jm.config_text = "mode=enhanced build=tb1-aaaa window=8";
+        jm.config_digest = 8;
+        const Verdict vm = Compare(hm, jm);
+        CHECK(vm.reason == Refusal::Config && vm.message == "The other player is set to Enhanced mode and you are on Base. "
+                                                            "Both players need the same mode: change Mode in the launcher.",
+              "mode mismatch: %s", vm.message.c_str());
+        const Verdict vm2 = Compare(jm, hm);
+        CHECK(vm2.message.find("set to Base mode and you are on Enhanced") != std::string::npos, "mode mismatch, other side: %s",
+              vm2.message.c_str());
     }
 
     // ---- CPU math digest

@@ -74,6 +74,15 @@ int main()
         CHECK(bad_nonce.ok() && !bad_nonce.room.session.present);
         CHECK(parse(409, R"({"error":"room_full","message":"x","retry_after_s":0})").err == Err::RoomFull);
         CHECK(parse(409, R"({"error":"incompatible"})").err == Err::Incompatible);
+        CHECK(!parse(409, R"({"error":"incompatible"})").has_room_mode);
+        {
+            const Reply im = parse(409, R"({"error":"incompatible","room_mode":"enhanced"})");
+            CHECK(im.has_room_mode && im.room_mode == Mode::Enhanced);
+            CHECK(incompatible_text(im, Mode::Base) == "This room is set to Enhanced mode and you are on Base. Both players need the "
+                                                       "same mode: change Mode in the launcher.");
+            CHECK(incompatible_text(im, Mode::Enhanced).find("same release") != std::string::npos);   // same mode: the release
+            CHECK(!parse(409, R"({"error":"incompatible","room_mode":"turbo"})").has_room_mode);
+        }
         Reply rl = parse(429, R"({"error":"rate_limited","retry_after_s":7})");
         CHECK(rl.err == Err::RateLimited && rl.retry_after_s == 7);
         CHECK(parse(429, "<html>").err == Err::Unavailable);

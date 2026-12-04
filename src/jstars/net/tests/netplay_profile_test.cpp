@@ -214,8 +214,9 @@ int main(int argc, char** argv) {
         const std::string enh = Profile::ConfigText(e.Fn(), "enhanced", "tb1-1a2b3c4", "builtin-v102-00000000");
         CHECK(Profile::Fnv64(base) != Profile::Fnv64(enh), "mode changes the digest");
         const std::string why = ConfigDifferenceText(base, enh);
-        CHECK(why.find("game mode differs (theirs enhanced, yours base)") != std::string::npos, "mode text: %s",
-              why.c_str());
+        CHECK(why == "The other player is set to Enhanced mode and you are on Base. Both players need the same mode: change "
+                     "Mode in the launcher.",
+              "mode text: %s", why.c_str());
         CHECK(base.find(" auto=") == std::string::npos, "no autostart field unless set (old digests unchanged)");
         {
             FakeEnv ae = e;
@@ -334,8 +335,9 @@ int main(int argc, char** argv) {
         b.config_text = enh;
         b.config_digest = Profile::Fnv64(enh);
         const Verdict v = Compare(a, b);
-        CHECK(v.reason == Refusal::Config && v.message.find("Match settings differ") != std::string::npos &&
-                  v.message.find("Base or Enhanced") != std::string::npos,
+        CHECK(v.reason == Refusal::Config &&
+                  v.message.find("set to Enhanced mode and you are on Base. Both players need the same mode") !=
+                      std::string::npos,
               "refusal names the mode: %s", v.message.c_str());
         CHECK(Compare(b, a).reason == Refusal::Config, "symmetric");
         uint8_t buf[1500];
