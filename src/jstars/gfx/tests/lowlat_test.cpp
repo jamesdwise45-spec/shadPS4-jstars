@@ -270,6 +270,32 @@ void TestTimelineModel() {
     }
 }
 
+// Menus / loading (run 20261204-115439, all sections before the fight): the game submits right after a slot
+// (submit -> slot 32.8 ms p50) and the frame is ready 31.4 ms before its slot, so the 20 ms lead holds it
+// 31.4 - 20 = 11.4 ms (measured hold_ms p50 11.7, replay of run 110258: 11.0). In the fight the frame is ready
+// 18.8 ms before its slot and nothing is held (measured hold p50 0.0 in the probe section). The menu hold is the
+// price of the smooth menu cadence: replayed on 110258's pre-fight frames, >36.7 ms frames 197 unpaced -> 8 at 2/20.
+void TestMenuSteadyState() {
+    const double P = 1000.0 / 30.0;
+    const Config c; // 2 / 20
+    const double ready_before_slot[2] = {31.4, 18.8}; // menu, fight
+    const double expect_hold[2] = {31.4 - 20.0, 0.0};
+    const char* names[2] = {"menu_hold_ms", "fight_hold_ms"};
+    for (int k = 0; k < 2; ++k) {
+        std::vector<double> ready, slot;
+        for (int i = 0; i < 10; ++i) {
+            slot.push_back(100.0 + i * P);
+            ready.push_back(slot.back() - ready_before_slot[k]);
+        }
+        const auto t = Replay(c, ready, slot, P);
+        const double hold = t.back() - ready.back();
+        RESULT(names[k], "%.1f", hold);
+        CHECK(std::fabs(hold - expect_hold[k]) < 1e-6, "%s: hold %.2f, expected %.2f", names[k], hold,
+              expect_hold[k]);
+        CHECK(t.back() <= slot.back(), "never past the slot");
+    }
+}
+
 // A jittery submit pattern like the 2P pair (HITCH_REGRESSION_803c86d.md): mostly 6.8 ms after the previous slot, every
 // 7th frame 15 ms late (still before its slot), every 13th 40 ms late (misses its slot). Unpaced early present shows
 // 50+ ms then <25 ms frame pairs; paced never shows a frame sooner than period - margin after the previous one, never
@@ -336,5 +362,6 @@ int main() {
     TestPacedPresentTime();
     TestTimelineModel();
     TestJitterReplay();
+    TestMenuSteadyState();
     return Check::Finish("lowlat_test");
 }
