@@ -313,6 +313,20 @@ bool LobbySession() {
     return Get().lobby;
 }
 
+bool SkipMovie(std::string_view path) {
+    if (!Enabled() || path.find("opening_movie") == std::string_view::npos) {
+        return false;
+    }
+    static const bool keep = [] {
+        const char* v = std::getenv("JSTARS_NETPLAY_AUTOSTART_MOVIE");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!keep) {
+        LOG_INFO(Lib_Pad, "jstars autostart: opening movie skipped under the cover ({})", path);
+    }
+    return !keep;
+}
+
 bool MaskingLocalPad() {
     return Enabled() && Get().masking.load(std::memory_order_relaxed);
 }

@@ -195,6 +195,10 @@ int main(int argc, char** argv) {
             ae.v["JSTARS_NETPLAY_AUTOSTART_PROBE"] = "0";
             const std::string tl = Profile::ConfigText(ae.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
             CHECK(tl == base + " auto=charsel.timeline", "timeline route: %s", tl.c_str());
+            ae.v["JSTARS_NETPLAY_AUTOSTART_MOVIE"] = "1";
+            const std::string mv = Profile::ConfigText(ae.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
+            CHECK(mv == base + " auto=charsel.timeline.movie", "movie kept: %s", mv.c_str());
+            ae.v.erase("JSTARS_NETPLAY_AUTOSTART_MOVIE");
             ae.v.erase("JSTARS_NETPLAY_AUTOSTART_PROBE");
             ae.v["JSTARS_MENU_PROBE"] = "menu=X:u32:==:1";
             const std::string mp = Profile::ConfigText(ae.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");

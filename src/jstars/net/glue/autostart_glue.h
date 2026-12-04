@@ -23,6 +23,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "common/types.h"
 
@@ -36,6 +37,10 @@ namespace JStars::Net::AutostartGlue {
 bool Enabled();
 /// JSTARS_LOBBY_SESSION=1 (the linked game was started by the lobby hand-off).
 bool LobbySession();
+/// AvPlayer: the opening movie ends as soon as it starts (its normal end-of-file path, no frames) while the
+/// autostart runs, on both PCs alike (the handshake's "auto" word carries ".movie" when one keeps it).
+/// JSTARS_NETPLAY_AUTOSTART_MOVIE=1 keeps the movie.
+bool SkipMovie(std::string_view path);
 
 /// scePadRead, after the pad script and before the hub bridge and the netplay link. `pad_index`: the controller
 /// index (0 = the local player), `raw_buttons`: the real pad's buttons of this read (for the Circle hold).

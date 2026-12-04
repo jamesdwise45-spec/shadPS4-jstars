@@ -232,11 +232,16 @@ std::string ConfigText(const GetEnvFn& get, const std::string& mode, const std::
         // navigates by hand against one that autostarts would split the menus). Only when set (digests of every
         // other session stay as they were), one short word, last: the base text is already close to the Hello's
         // 255-byte field and the digest covers the whole text, so a cut tail still refuses the link.
-        // auto=<target>[.timeline][.probe-<hash of JSTARS_MENU_PROBE>]
+        // auto=<target>[.timeline][.movie][.probe-<hash of JSTARS_MENU_PROBE>] (.movie: the opening movie is kept,
+        // JSTARS_NETPLAY_AUTOSTART_MOVIE=1; skipped by default)
         std::string w = Word(g("JSTARS_NETPLAY_AUTOSTART"));
         const char* ap = g("JSTARS_NETPLAY_AUTOSTART_PROBE");
         if (Set(ap) && ap[0] == '0') {
             w += ".timeline";
+        }
+        const char* am = g("JSTARS_NETPLAY_AUTOSTART_MOVIE");
+        if (Set(am) && am[0] == '1') {
+            w += ".movie";
         }
         if (Set(g("JSTARS_MENU_PROBE"))) {
             w += ".probe-" + Hex32(Fnv64(g("JSTARS_MENU_PROBE")));
