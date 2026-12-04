@@ -11,6 +11,7 @@
 #include "core/libraries/videoout/videoout_error.h"
 #include "imgui/renderer/imgui_core.h"
 #include "jstars/frame_clock.h"
+#include "jstars/resim/present_gate.h"
 #include "jstars/telemetry.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
@@ -279,6 +280,64 @@ void VideoOutDriver::Flip(const Request& req) {
     port->prev_index = req.index;
 }
 
+void VideoOutDriver::CompleteFlipNow(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
+    {
+        std::unique_lock lock{port->port_mutex};
+        auto& flip_status = port->flip_status;
+        flip_status.count++;
+        flip_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+        flip_status.tsc = Libraries::Kernel::sceKernelReadTsc();
+        flip_status.flip_arg = flip_arg;
+        flip_status.current_buffer = index;
+        if (is_eop) {
+            --flip_status.gc_queue_num;
+        }
+        --flip_status.flip_pending_num;
+    }
+
+    for (auto event : port->flip_events) {
+        auto equeue = Kernel::GetEqueue(event);
+        if (equeue != nullptr) {
+            equeue->TriggerEvent(
+                static_cast<u64>(OrbisVideoOutInternalEventId::Flip),
+                Kernel::OrbisKernelEvent::Filter::VideoOut,
+                reinterpret_cast<void*>(static_cast<u64>(OrbisVideoOutInternalEventId::Flip) |
+                                        (flip_arg << 16)));
+        }
+    }
+
+    if (port->prev_index != -1) {
+        port->buffer_labels[port->prev_index] = 0;
+        port->SignalVoLabel();
+    }
+    port->prev_index = index;
+
+    // The vblanks this frame stands for (whole flip periods, so the present thread keeps its phase).
+    const u64 vblanks = JStars::Resim::PresentGate::VblanksPerFlip(port->flip_rate);
+    {
+        std::scoped_lock lock{port->vo_mutex};
+        auto& vblank_status = port->vblank_status;
+        for (u64 i = 0; i < vblanks; ++i) {
+            for (auto event : port->vblank_events) {
+                auto equeue = Kernel::GetEqueue(event);
+                if (equeue != nullptr) {
+                    equeue->TriggerEvent(
+                        static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
+                        Kernel::OrbisKernelEvent::Filter::VideoOut,
+                        reinterpret_cast<void*>(
+                            static_cast<u64>(OrbisVideoOutInternalEventId::Vblank) |
+                            (vblank_status.count << 16)));
+                }
+            }
+            vblank_status.count++;
+        }
+        vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+        vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
+        port->vblank_cv.notify_all();
+    }
+    JStars::Resim::PresentGate::Count(JStars::Resim::PresentGate::Event::Flip, vblanks);
+}
+
 void VideoOutDriver::DrawBlankFrame() {
     const auto empty_frame = presenter->PrepareBlankFrame(true);
     presenter->Present(empty_frame, false, false);
@@ -306,8 +365,17 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
         ++port->flip_status.flip_pending_num; // integral GPU and CPU pending flips counter
         port->flip_status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
     }
-    JStars::Telemetry::OnFlipSubmitted();
+    const bool resim = JStars::Resim::PresentGate::Active();
+    if (!resim) {
+        JStars::Telemetry::OnFlipSubmitted();
+    }
+    // Also for a re-run frame: the frame boundary is "first main-thread pad read after a flip".
     JStars::FrameClock::OnFlipSubmit();
+
+    if (resim) {
+        CompleteFlipNow(port, index, flip_arg, is_eop);
+        return true;
+    }
 
     if (!is_eop) {
         // Non EOP flips can arrive from any thread so ask GPU thread to perform them

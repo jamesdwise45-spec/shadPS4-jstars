@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -85,5 +86,45 @@ bool NetplayActive();
 void PaintNetplay(double now);
 /// Paints the in-match status line (top right), if set to show.
 void PaintStatus(double now);
+
+// ---- plain pages (the launcher, drawn in the same art) -------------------------------------------
+// Every string is plain, player-facing English chosen by the caller.
+
+struct PageRow {
+    std::string label;
+    std::string value; // "" = no value column
+    bool focused = false;
+    bool enabled = true;
+};
+
+struct PageGuide {
+    std::vector<std::string> icons; // sprite names, e.g. "pad_cross"
+    std::string label;
+};
+
+struct PageView {
+    std::string key;    // a new key slides the content in (page change)
+    std::string title;
+    std::string status; // right side of the title bar ("" = none)
+    std::string body;   // an info panel above the rows ("" = none)
+    std::vector<PageRow> rows;
+    std::string help;   // the help band line ("" = none)
+    bool notice = false; // draw `help` in the notice colour
+    bool dialog = false;
+    std::string dialog_title;
+    std::vector<std::string> dialog_text; // paragraphs
+    std::vector<NetplayButton> dialog_buttons;
+    std::string busy;   // non-empty: the busy box with the spinner and this text
+    std::vector<PageGuide> guide;
+};
+
+/// Screen rectangles (x0, y0, x1, y1) of the rows and dialog buttons PaintPage drew, for the mouse.
+struct PageHits {
+    std::vector<std::array<float, 4>> rows;
+    std::vector<std::array<float, 4>> buttons;
+};
+
+/// Paints a plain page over the whole screen. `hits` (optional) receives what can be clicked.
+void PaintPage(const PageView& view, double now, PageHits* hits = nullptr);
 
 } // namespace JStars::Overlay::HubPainter

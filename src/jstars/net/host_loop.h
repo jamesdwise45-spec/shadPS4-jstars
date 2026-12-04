@@ -20,6 +20,12 @@
 //
 // Checksums: after frame f has run, the next Tick asks the checksum hook for the state "after frame f" and the two PCs
 // compare them. A mismatch ends the match on both PCs with the first differing frame.
+//
+// Resim mode (config.max_prediction > 0): frames run ahead of the other PC's input by up to max_prediction frames and
+// are re-run when a prediction was wrong. Use TickRequests() instead of Tick(): it hands out the session's raw requests
+// (Save / Load / Advance with the resim flag / Checksum), which the resim driver (jstars/resim/resim_driver.h) runs at
+// the frame boundaries; checksums come back through SetChecksum(), and an executor that cannot run a request calls
+// Fail(). Tick() keeps the delay-based contract and must not be used in this mode.
 #pragma once
 
 #include <array>
@@ -55,6 +61,7 @@ struct HostLoopConfig {
     int handshake_timeout_ms = 15000; // <= 0: wait forever (host waiting for a joiner)
     int interrupt_ms = 500;
     int disconnect_ms = 3000;
+    int max_prediction = 0;           // 0 = delay-based (Tick); 1..24 = resim mode (TickRequests); both PCs must agree
 };
 
 struct HostLoopHooks {
@@ -112,6 +119,13 @@ public:
     HostLoop& operator=(const HostLoop&) = delete;
 
     TickResult Tick(const Netcore::Input8& local);
+    // Resim mode: Run = `out` holds requests to execute in order (a correction may come without a new frame); Wait =
+    // nothing to run yet; Handshaking / Ended as for Tick().
+    TickKind TickRequests(const Netcore::Input8& local, std::vector<Netcore::Request>& out);
+    // Resim mode: the answer to a Checksum request (state right after `frame`).
+    void SetChecksum(Netcore::Frame frame, const ChecksumResult& c);
+    // The local executor could not run a request: ends the match here (Internal, `message` shown) and tells the other PC.
+    void Fail(std::string message);
     void Poll();
     void Quit(); // the local player leaves: tells the other PC, ends here
 
@@ -119,9 +133,10 @@ public:
     const EndInfo& End() const { return end_; }
     double RateMultiplier() const;
     HostLoopStatus Status() const;
-    // Overlay line: "Delay-based - delay 2 - 34 ms - sync OK".
+    // Overlay line: "Delay-based - delay 2 - 34 ms - sync OK" (resim mode: "Resim window 8 - delay 1 - ...").
     std::string StatusLine() const;
     int LocalPlayer() const { return cfg_.info.role == Role::Host ? 0 : 1; }
+    int MaxPrediction() const { return cfg_.max_prediction; }
     const Netcore::Session* GetSession() const { return session_.get(); }
     const Handshake& GetHandshake() const { return hs_; }
 

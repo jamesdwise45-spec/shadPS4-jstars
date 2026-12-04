@@ -70,6 +70,7 @@ HostLoop::HostLoop(const HostLoopConfig& cfg, Transport& transport, HostLoopHook
     mux_ = std::make_unique<Mux>(*this);
     cfg_.min_delay = std::clamp(cfg_.min_delay, 0, kMaxDelayLimit);
     cfg_.max_delay = std::clamp(cfg_.max_delay, cfg_.min_delay, kMaxDelayLimit);
+    cfg_.max_prediction = std::clamp(cfg_.max_prediction, 0, kMaxPredictionLimit);
     // The joiner knows the host's address from the code; the host learns the joiner's from a valid Hello (unless the
     // transport has fixed addresses, as in tests).
     peer_bound_ = cfg_.info.role == Role::Join || hooks_.adopter == nullptr;
@@ -211,7 +212,7 @@ void HostLoop::StartSession(int64_t now) {
     sc.initial_delay = std::clamp(int(cfg_.info.input_delay), cfg_.min_delay, cfg_.max_delay);
     sc.min_delay = cfg_.min_delay;
     sc.max_delay = cfg_.max_delay;
-    sc.max_prediction = 0; // delay-based: never run a frame without both inputs
+    sc.max_prediction = cfg_.max_prediction; // 0 = delay-based: never run a frame without both inputs
     sc.checksum_interval = 1;
     sc.adaptive_delay = cfg_.adaptive_delay;
     sc.time_sync = cfg_.time_sync;
@@ -432,6 +433,63 @@ TickResult HostLoop::Tick(const Input8& local) {
     return r;
 }
 
+TickKind HostLoop::TickRequests(const Input8& local, std::vector<Request>& out) {
+    out.clear();
+    const int64_t now = hooks_.now_us();
+    now_ = now;
+    if (start_us_ < 0) {
+        start_us_ = now;
+        hs_.Start(now);
+    }
+    if (phase_ == Phase::Handshake) {
+        Pump(now);
+        HandshakeStep(now);
+        ProcessPeerEnd(now);
+        if (phase_ == Phase::Handshake)
+            return TickKind::Handshaking;
+    }
+    if (phase_ == Phase::Ended) {
+        Pump(now);
+        ProcessPeerEnd(now);
+        Resend(now);
+        return TickKind::Ended;
+    }
+    session_->AddLocalInput(LocalPlayer(), local);
+    const Session::Status st = session_->AdvanceFrame(now, out);
+    DrainEvents(now);
+    ProcessPeerEnd(now);
+    if (!Ended() && st == Session::Status::Ended)
+        EndMatch(EndKind::ConnectionLost, kNoFrame, true, "The connection to the other player was lost.", now);
+    if (Ended()) {
+        out.clear(); // never run requests of a match that is over
+        return TickKind::Ended;
+    }
+    if (st == Session::Status::Handshaking)
+        return TickKind::Handshaking;
+    // Waiting may still carry a correction (Load + re-runs of frames already run): run it.
+    return out.empty() ? TickKind::Wait : TickKind::Run;
+}
+
+void HostLoop::SetChecksum(Frame frame, const ChecksumResult& c) {
+    if (phase_ != Phase::Session || !session_)
+        return;
+    const int nreg = std::clamp(c.region_count, 0, kMaxRegions);
+    session_->SetChecksum(frame, c.value, std::span<const uint64_t>(c.regions.data(), size_t(nreg)));
+}
+
+void HostLoop::Fail(std::string message) {
+    const int64_t now = hooks_.now_us();
+    now_ = now;
+    if (Ended())
+        return;
+    EndMatch(EndKind::Internal, kNoFrame, false, std::move(message), now);
+    send_end_ = true;
+    end_code_ = EndCode::Internal;
+    for (int k = 0; k < 3; ++k)
+        SendEnd(EndCode::Internal, kNoFrame);
+    last_end_send_us_ = now;
+}
+
 void HostLoop::Poll() {
     const int64_t now = hooks_.now_us();
     now_ = now;
@@ -490,15 +548,20 @@ HostLoopStatus HostLoop::Status() const {
 }
 
 std::string HostLoop::StatusLine() const {
+    char mode[32];
+    if (cfg_.max_prediction > 0)
+        std::snprintf(mode, sizeof mode, "Resim window %d", cfg_.max_prediction);
+    else
+        std::snprintf(mode, sizeof mode, "Delay-based");
     if (phase_ == Phase::Handshake)
-        return "Delay-based - connecting";
+        return std::string(mode) + " - connecting";
     if (phase_ == Phase::Ended)
-        return "Delay-based - match ended";
+        return std::string(mode) + " - match ended";
     const HostLoopStatus s = Status();
     if (!s.running)
-        return "Delay-based - connecting";
-    char b[96];
-    std::snprintf(b, sizeof b, "Delay-based - delay %d - %d ms - %s", s.delay, int(std::lround(s.ping_ms)),
+        return std::string(mode) + " - connecting";
+    char b[128];
+    std::snprintf(b, sizeof b, "%s - delay %d - %d ms - %s", mode, s.delay, int(std::lround(s.ping_ms)),
                   s.interrupted ? "connection interrupted" : "sync OK");
     return b;
 }

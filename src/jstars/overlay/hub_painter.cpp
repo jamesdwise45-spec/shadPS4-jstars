@@ -189,7 +189,9 @@ private:
     void Tabs(const std::vector<H::TabView>& tabs, const json& Lt, bool bumpers);
     void Content(const H::View& v);
     float Body(H::Text body, float y, bool centred);
+    float BodyText(const std::string& text, float y, bool centred);
     void Rows(const std::vector<H::ItemView>& items, float y);
+    void RowsCore(const std::vector<PageRow>& rows, float y, std::vector<Rect>* hits);
     void Tiles(const std::vector<H::ItemView>& items);
     using GuideItems = std::vector<std::pair<std::vector<const char*>, std::string>>;
     using Buttons = std::vector<std::pair<std::string, bool>>;
@@ -201,7 +203,7 @@ private:
     void Guide(const GuideItems& items);
     void Window(Rect r);
     void DialogCore(const std::string& title, const std::vector<std::string>& paragraphs,
-                    const Buttons& buttons);
+                    const Buttons& buttons, std::vector<Rect>* hits = nullptr);
     void DialogBox(const H::DialogView& d);
     void HelpCard(const H::View& v);
     void BusyBox(const std::string& text);
@@ -210,6 +212,7 @@ private:
 public:
     void PaintNetplay(const NetplayView& nv);
     void PaintStatus(const StatusLine& st);
+    void PaintPage(const PageView& pv, PageHits* hits);
 
 private:
     void Begin(const std::string& page_key, bool dialog_up);
@@ -311,11 +314,15 @@ void Painter::Content(const H::View& v) {
 }
 
 float Painter::Body(H::Text body, float y, bool centred) {
+    return BodyText(H::text(body), y, centred);
+}
+
+float Painter::BodyText(const std::string& text, float y, bool centred) {
     const json& Bd = L("body");
     const Rect p = R(Bd, "panel");
     const float pad = F(Bd, "pad", 60.0f);
     const auto& st = St("body");
-    const auto lines = Art::Wrap(H::text(body), st, p.w - 2 * pad);
+    const auto lines = Art::Wrap(text, st, p.w - 2 * pad);
     const float lh = st.size * F(Bd, "line", 1.25f);
     const float h = std::max(p.h, lines.size() * lh + 2 * pad + 30.0f);
     const Rect r{p.x + ox_, y, p.w, h};
@@ -332,6 +339,15 @@ float Painter::Body(H::Text body, float y, bool centred) {
 }
 
 void Painter::Rows(const std::vector<H::ItemView>& items, float y) {
+    std::vector<PageRow> rows;
+    rows.reserve(items.size());
+    for (const auto& it : items) {
+        rows.push_back(PageRow{H::text(it.label), it.value, it.focused, it.enabled});
+    }
+    RowsCore(rows, y, nullptr);
+}
+
+void Painter::RowsCore(const std::vector<PageRow>& items, float y, std::vector<Rect>* hits) {
     const json& Ls = L("list");
     const float x = F(Ls, "x") + ox_, w = F(Ls, "w"), rh = F(Ls, "row_h"), gap = F(Ls, "gap");
     const float label_x = F(Ls, "label_x"), value_x = F(Ls, "value_x");
@@ -348,6 +364,9 @@ void Painter::Rows(const std::vector<H::ItemView>& items, float y) {
     const Rect aw = R(Ls, "arrow");
     for (const auto& it : items) {
         const Rect r{x, y, w, rh};
+        if (hits != nullptr) {
+            hits->push_back(r);
+        }
         const bool on = it.focused, off = !it.enabled;
         for (int k = 0; k < layers; ++k) {
             HNine("row", r, off ? off_tint : IM_COL32_WHITE);
@@ -363,7 +382,7 @@ void Painter::Rows(const std::vector<H::ItemView>& items, float y) {
         }
         const char* ls = on ? "row_on" : off ? "row_off" : "row";
         const bool has_val = !it.value.empty();
-        Text(H::text(it.label), r.x + label_x, r.y + r.h / 2, St(ls), 0.0f,
+        Text(it.label, r.x + label_x, r.y + r.h / 2, St(ls), 0.0f,
              has_val ? value_x - label_x - 30.0f : r.w - label_x - 40.0f);
         if (has_val) {
             Text(it.value, r.x + value_x, r.y + r.h / 2, St(off ? "value_off" : "value"), 0.0f,
@@ -510,7 +529,7 @@ void Painter::DialogBox(const H::DialogView& d) {
 }
 
 void Painter::DialogCore(const std::string& title, const std::vector<std::string>& paragraphs,
-                         const Buttons& buttons) {
+                         const Buttons& buttons, std::vector<Rect>* hits) {
     const json& D = L("dialog");
     Sprite("dim", Rect{0, 0, kW, kH}, WithAlpha(C(D, "dim"), dim_k_));
     Rect r = R(D, "rect");
@@ -544,6 +563,9 @@ void Painter::DialogCore(const std::string& title, const std::vector<std::string
     const float cy = r.y + F(D, "buttons_y");
     for (const auto& [label, focused] : buttons) {
         const Rect br{x, cy - bs.y / 2, bs.x, bs.y};
+        if (hits != nullptr) {
+            hits->push_back(br);
+        }
         if (focused) {
             Sprite("btn_focus", br, WithAlpha(IM_COL32_WHITE, Pulse()));
         } else {
@@ -836,6 +858,53 @@ void Painter::PaintStatus(const StatusLine& st) {
     put(st.sync, st.warn ? St("status_warn") : ts);
 }
 
+void Painter::PaintPage(const PageView& pv, PageHits* hits) {
+    Begin("page:" + pv.key, pv.dialog);
+    Background();
+    TitleText(pv.title, pv.status);
+    float y = F(L("content"), "top_body");
+    if (!pv.body.empty()) {
+        y = BodyText(pv.body, y, pv.rows.empty());
+    }
+    std::vector<Rect> row_rects, button_rects;
+    if (!pv.rows.empty()) {
+        RowsCore(pv.rows, y, &row_rects);
+    }
+    HelpLine(pv.help, pv.notice ? "notice" : "help");
+    if (pv.dialog) {
+        Buttons buttons;
+        for (const auto& b : pv.dialog_buttons) {
+            buttons.emplace_back(b.label, b.focused);
+        }
+        DialogCore(pv.dialog_title, pv.dialog_text, buttons, &button_rects);
+    }
+    if (!pv.busy.empty()) {
+        BusyBox(pv.busy);
+    }
+    GuideItems guide;
+    for (const auto& g : pv.guide) {
+        std::vector<const char*> icons;
+        for (const auto& ic : g.icons) {
+            icons.push_back(ic.c_str());
+        }
+        guide.emplace_back(std::move(icons), g.label);
+    }
+    Guide(guide);
+    Fade();
+    if (hits != nullptr) {
+        const auto out = [](const std::vector<Rect>& in, std::vector<std::array<float, 4>>& to) {
+            to.clear();
+            for (const auto& r : in) {
+                const ImVec2 a = Art::ToScreen(r.p0()), b = Art::ToScreen(r.p1());
+                to.push_back({a.x, a.y, b.x, b.y});
+            }
+        };
+        // while a dialog is up only its buttons take the mouse
+        out(pv.dialog ? std::vector<Rect>{} : row_rects, hits->rows);
+        out(button_rects, hits->buttons);
+    }
+}
+
 void Painter::Fade() {
     // opening fade: the game's own black plate fading out
     const float fade = Ease(s_.opened < 0 ? -1.0 : s_.now - s_.opened, F(A_, "fade_in_ms", 200.0f));
@@ -945,6 +1014,19 @@ void PaintNetplay(double now) {
     }
     Painter p(ImGui::GetForegroundDrawList());
     p.PaintNetplay(view);
+}
+
+void PaintPage(const PageView& view, double now, PageHits* hits) {
+    if (!Ready()) {
+        return;
+    }
+    auto& s = Get();
+    s.now = now;
+    if (s.opened < 0.0) {
+        s.opened = now;
+    }
+    Painter p(ImGui::GetForegroundDrawList());
+    p.PaintPage(view, hits);
 }
 
 void PaintStatus(double now) {

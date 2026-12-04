@@ -10,6 +10,7 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/rtc/rtc.h"
 #include "core/libraries/rtc/rtc_error.h"
+#include "jstars/m0/m0.h"
 
 namespace Libraries::Rtc {
 
@@ -388,6 +389,7 @@ int PS4_SYSV_ABI sceRtcFormatRFC3339PreciseLocalTime(char* pszDateTime,
 }
 
 int PS4_SYSV_ABI sceRtcGetCurrentAdNetworkTick(OrbisRtcTick* pTick) {
+    JStars::M0::Count(JStars::M0::Ev::TimeRtc);
     LOG_TRACE(Lib_Rtc, "called");
 
     if (pTick == nullptr)
@@ -406,6 +408,7 @@ int PS4_SYSV_ABI sceRtcGetCurrentAdNetworkTick(OrbisRtcTick* pTick) {
 }
 
 int PS4_SYSV_ABI sceRtcGetCurrentClock(OrbisRtcDateTime* pTime, int timeZone) {
+    JStars::M0::Count(JStars::M0::Ev::TimeRtc);
     LOG_TRACE(Lib_Rtc, "called");
 
     if (pTime == nullptr)
@@ -426,6 +429,7 @@ int PS4_SYSV_ABI sceRtcGetCurrentClock(OrbisRtcDateTime* pTime, int timeZone) {
 }
 
 int PS4_SYSV_ABI sceRtcGetCurrentClockLocalTime(OrbisRtcDateTime* pTime) {
+    JStars::M0::Count(JStars::M0::Ev::TimeRtc);
     LOG_TRACE(Lib_Rtc, "called");
 
     if (pTime == nullptr)
@@ -452,6 +456,7 @@ int PS4_SYSV_ABI sceRtcGetCurrentClockLocalTime(OrbisRtcDateTime* pTime) {
 }
 
 int PS4_SYSV_ABI sceRtcGetCurrentDebugNetworkTick(OrbisRtcTick* pTick) {
+    JStars::M0::Count(JStars::M0::Ev::TimeRtc);
     LOG_TRACE(Lib_Rtc, "called");
 
     if (pTick == nullptr)
@@ -470,6 +475,7 @@ int PS4_SYSV_ABI sceRtcGetCurrentDebugNetworkTick(OrbisRtcTick* pTick) {
 }
 
 int PS4_SYSV_ABI sceRtcGetCurrentNetworkTick(OrbisRtcTick* pTick) {
+    JStars::M0::Count(JStars::M0::Ev::TimeRtc);
     LOG_TRACE(Lib_Rtc, "called");
 
     if (pTick == nullptr)
@@ -488,6 +494,7 @@ int PS4_SYSV_ABI sceRtcGetCurrentNetworkTick(OrbisRtcTick* pTick) {
 }
 
 int PS4_SYSV_ABI sceRtcGetCurrentRawNetworkTick(OrbisRtcTick* pTick) {
+    JStars::M0::Count(JStars::M0::Ev::TimeRtc);
     LOG_TRACE(Lib_Rtc, "called");
 
     if (pTick == nullptr)
@@ -506,6 +513,7 @@ int PS4_SYSV_ABI sceRtcGetCurrentRawNetworkTick(OrbisRtcTick* pTick) {
 }
 
 int PS4_SYSV_ABI sceRtcGetCurrentTick(OrbisRtcTick* pTick) {
+    JStars::M0::Count(JStars::M0::Ev::TimeRtc);
     LOG_TRACE(Lib_Rtc, "called");
 
     if (pTick == nullptr)

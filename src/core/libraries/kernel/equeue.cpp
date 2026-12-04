@@ -18,6 +18,7 @@
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 #include "core/net/guest_net.h"
+#include "jstars/m0/m0.h"
 
 namespace Libraries::Kernel {
 
@@ -603,6 +604,7 @@ int PS4_SYSV_ABI sceKernelCreateEqueue(OrbisKernelEqueue* eq, const char* name) 
         kqueues[kqueue_handle] = std::make_shared<EqueueInternal>(kqueue_handle, name);
     }
     *eq = kqueue_handle;
+    JStars::M0::Count(JStars::M0::Ev::EqueueCreate);
 
     return ORBIS_OK;
 }
@@ -641,6 +643,7 @@ int PS4_SYSV_ABI sceKernelDeleteEqueue(OrbisKernelEqueue eq) {
     }
     auto* handles = Common::Singleton<Core::FileSys::HandleTable>::Instance();
     handles->DeleteHandle(eq);
+    JStars::M0::Count(JStars::M0::Ev::EqueueDestroy);
     return ORBIS_OK;
 }
 
@@ -669,6 +672,7 @@ int PS4_SYSV_ABI sceKernelWaitEqueue(OrbisKernelEqueue eq, OrbisKernelEvent* ev,
         return ORBIS_KERNEL_ERROR_EFAULT;
     }
 
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Equeue, equeue->GetName().data());
     const int count = equeue->WaitForEvents(ev, num, timo);
     if (count < 0) {
         *out = 0;

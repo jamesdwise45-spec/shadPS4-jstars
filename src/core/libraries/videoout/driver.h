@@ -106,6 +106,9 @@ private:
     };
 
     void Flip(const Request& req);
+    // Re-run frame (JStars::Resim::PresentGate): Flip's bookkeeping without presenting, plus one
+    // frame's worth of vblanks.
+    void CompleteFlipNow(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop);
     void DrawBlankFrame(); // Video port out not open
     void DrawLastFrame();  // Used when there is no flip request
     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);

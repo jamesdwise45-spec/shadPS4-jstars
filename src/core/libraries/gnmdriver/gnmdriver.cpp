@@ -20,6 +20,7 @@
 #include "core/memory/address_space.h"
 #include "core/memory/kernel.h"
 #include "core/platform.h"
+#include "jstars/resim/present_gate.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
@@ -88,6 +89,109 @@ static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
     cv_lock.wait(lock, [] { return submission_lock == 0; });
+}
+
+// ---- jstars: re-run frames (JStars::Resim::PresentGate, active only while a resim re-runs a frame)
+
+namespace ResimGate = JStars::Resim::PresentGate;
+
+// GPU idle for the resim driver before a Load: no command buffer queued or running and no submitDone
+// pending. Polls with a deadline instead of blocking forever.
+static bool WaitIdleForResim(u32 timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        bool idle = !liverpool || liverpool->IsGpuIdle();
+        if (idle) {
+            std::scoped_lock lock{m_wait_idle};
+            idle = submission_lock == 0;
+        }
+        if (idle) {
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
+
+// The side effects of a re-run frame's submit, done on the submitting thread the way the GPU thread
+// does them (Liverpool::ProcessGraphics): label writes, end-of-pipe interrupts, the flip.
+class ResimSink final : public ResimGate::Sink {
+public:
+    ResimSink(u32 vo_handle, u32 buf_idx, s64 flip_arg)
+        : vo_handle_(vo_handle), buf_idx_(buf_idx), flip_arg_(flip_arg) {}
+
+    void Write(u64 addr, u64 value, u32 bytes, ResimGate::WriteKind kind) override {
+        void* p = reinterpret_cast<void*>(addr);
+        if (kind == ResimGate::WriteKind::Backing &&
+            Core::Memory::Instance()->TryWriteBacking(p, &value, bytes)) {
+            return;
+        }
+        std::memcpy(p, &value, bytes);
+    }
+    void WriteBlock(u64 addr, const u32* data, u32 dwords) override {
+        std::memcpy(reinterpret_cast<void*>(addr), data, dwords * sizeof(u32));
+    }
+    u64 Read64(u64 addr) override {
+        u64 v;
+        std::memcpy(&v, reinterpret_cast<const void*>(addr), sizeof(v));
+        return v;
+    }
+    void SignalEop() override {
+        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+    }
+    void Flip() override {
+        flip_result = VideoOut::SubmitResimEopFlip(vo_handle_, buf_idx_, flip_arg_);
+    }
+    u64 GpuClock() override {
+        return GetGpuClock64();
+    }
+    u64 PerfCounter() override {
+        return GetGpuPerfCounter();
+    }
+
+    s32 flip_result = ORBIS_OK;
+
+private:
+    u32 vo_handle_;
+    u32 buf_idx_;
+    s64 flip_arg_;
+};
+
+// Same error mapping as PatchFlipRequest.
+static s32 ResimFlipResult(s32 r) {
+    if (r == ORBIS_OK) {
+        return ORBIS_OK;
+    }
+    if (r == 0x80290012) {
+        LOG_ERROR(Lib_GnmDriver, "Flip queue is full");
+        return 0x80d11081;
+    }
+    LOG_ERROR(Lib_GnmDriver, "Flip request failed");
+    return r;
+}
+
+// Submit of a re-run frame (called with m_submit_lock held): no GPU work.
+static s32 ResimSubmit(u32 count, const u32* const* dcb_gpu_addrs, const u32* dcb_sizes_in_bytes,
+                       bool flip, u32 vo_handle, u32 buf_idx, s64 flip_arg) {
+    // Normally idle already (the driver waits before a Load); never signal ahead of older work.
+    if (liverpool && !liverpool->IsGpuIdle()) {
+        WaitIdleForResim(100);
+    }
+    ResimSink sink{vo_handle, buf_idx, flip_arg};
+    const ResimGate::WalkStats st =
+        ResimGate::WalkSubmit(count, dcb_gpu_addrs, dcb_sizes_in_bytes, flip, sink);
+    ResimGate::CountSubmit(st);
+    if (st.malformed != 0) {
+        static u32 logged = 0;
+        if (logged < 8) {
+            ++logged;
+            LOG_WARNING(Lib_GnmDriver, "jstars resim: {} malformed packet(s) in a skipped submit",
+                        st.malformed);
+        }
+    }
+    return flip ? ResimFlipResult(sink.flip_result) : ORBIS_OK;
 }
 
 // Write a special NOP packet with N DWs data block
@@ -1435,6 +1539,16 @@ s32 PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload(u64 workload, u32* gp
     }
 
     std::scoped_lock lk{m_submit_lock};
+    if (ResimGate::Active()) {
+        // Re-run frame: the buffer would hold only the flip marker, so just the flip.
+        ResimSink sink{vo_handle, buf_idx, flip_arg};
+        sink.Flip();
+        ResimGate::WalkStats st;
+        st.flips = 1;
+        ResimGate::CountSubmit(st);
+        send_init_packet = true;
+        return ResimFlipResult(sink.flip_result);
+    }
     WaitGpuIdle();
 
     // Write a PrepareFlip, then patch the flip request
@@ -2413,6 +2527,10 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     const auto size_dw = dcb_sizes_in_bytes[count - 1] / 4;
 
     std::scoped_lock lk{m_submit_lock};
+    if (ResimGate::Active()) {
+        return ResimSubmit(count, dcb_gpu_addrs, dcb_sizes_in_bytes, true, vo_handle, buf_idx,
+                           flip_arg);
+    }
     WaitGpuIdle();
 
     const s32 patch_result =
@@ -2456,6 +2574,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
     }
 
     std::scoped_lock lk{m_submit_lock};
+    if (ResimGate::Active()) {
+        return ResimSubmit(count, dcb_gpu_addrs, dcb_sizes_in_bytes, false, 0, 0, 0);
+    }
     WaitGpuIdle();
 
     return PerformSubmit(count, const_cast<const u32**>(dcb_gpu_addrs), dcb_sizes_in_bytes,
@@ -2473,6 +2594,14 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
+    if (ResimGate::Active()) {
+        // Re-run frame: nothing reached the GPU, so no submitDone and no idle round trip.
+        send_init_packet = true;
+        ++frames_submitted;
+        DebugState.IncGnmFrameNum();
+        ResimGate::Count(ResimGate::Event::SubmitDone);
+        return ORBIS_OK;
+    }
     WaitGpuIdle();
     if (!liverpool->IsGpuIdle()) {
         submission_lock = true;
@@ -3046,6 +3175,7 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
 
     Platform::IrqC::Instance()->Register(Platform::InterruptId::GpuIdle, ResetSubmissionLock,
                                          nullptr);
+    ResimGate::SetGpuIdleWaiter(&WaitIdleForResim);
 
     LIB_FUNCTION("b0xyllnVY-I", "libSceGnmDriver", 1, "libSceGnmDriver", sceGnmAddEqEvent);
     LIB_FUNCTION("b08AgtPlHPg", "libSceGnmDriver", 1, "libSceGnmDriver", sceGnmAreSubmitsAllowed);

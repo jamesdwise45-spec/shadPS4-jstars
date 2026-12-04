@@ -31,6 +31,33 @@ struct SpriteDef {
     std::array<float, 4> nine{};              // left, top, right, bottom
 };
 
+// A texture from the emulator's texture manager, or from the ImageLoader when one is set.
+struct Tex {
+    ImGui::RefCountedTexture rc;
+    Image own;
+    ImGui::RefCountedTexture::Image GetTexture() const {
+        if (own.id != nullptr) {
+            return {own.id, own.width, own.height};
+        }
+        return rc.GetTexture();
+    }
+    explicit operator bool() const {
+        return own.id != nullptr || static_cast<bool>(rc);
+    }
+};
+
+ImageLoader g_loader = nullptr;
+
+Tex LoadTex(const fs::path& png) {
+    Tex t;
+    if (g_loader != nullptr) {
+        t.own = g_loader(png);
+    } else {
+        t.rc = ImGui::RefCountedTexture::DecodePngFile(png);
+    }
+    return t;
+}
+
 struct Glyph {
     float x, y, w, h;      // atlas rect
     float left, top, adv;  // bearing, offset from the line top, advance
@@ -40,7 +67,7 @@ struct Font {
     bool loaded = false;
     float size = 44.0f, line = 46.0f, ascent = 37.0f;
     std::unordered_map<char32_t, Glyph> glyphs;
-    ImGui::RefCountedTexture atlas;
+    Tex atlas;
     std::unordered_set<char32_t> missing_logged;
 };
 
@@ -50,7 +77,7 @@ struct State {
     std::string missing;
     fs::path root;
     std::unordered_map<std::string, SpriteDef> sprites;
-    std::unordered_map<std::string, ImGui::RefCountedTexture> images; // by file
+    std::unordered_map<std::string, Tex> images; // by file
     Font font;
 };
 
@@ -118,7 +145,7 @@ void LoadFont(State& s, const nlohmann::json& f) {
                                       g.at("left").get<float>(), g.at("top").get<float>(),
                                       g.at("advance").get<float>()});
     }
-    font.atlas = ImGui::RefCountedTexture::DecodePngFile(s.root / f.at("atlas").get<std::string>());
+    font.atlas = LoadTex(s.root / f.at("atlas").get<std::string>());
     font.loaded = font.size > 0.0f && !font.glyphs.empty();
     LOG_INFO(Lib_Pad, "jstars hub: game font, {} glyphs, size {}", font.glyphs.size(), font.size);
 }
@@ -186,6 +213,10 @@ void Quad(ImDrawList* dl, const ImVec2 (&p)[4], const ImVec2 (&uv)[4], const ImU
 
 } // namespace
 
+void SetImageLoader(ImageLoader loader) {
+    g_loader = loader;
+}
+
 void Load() {
     auto& s = Get();
     if (s.tried) {
@@ -229,8 +260,7 @@ void Load() {
                           n[3].get<float>()};
             }
             if (!s.images.contains(d.file)) {
-                s.images.emplace(d.file,
-                                 ImGui::RefCountedTexture::DecodePngFile(s.root / d.file));
+                s.images.emplace(d.file, LoadTex(s.root / d.file));
             }
             s.sprites.emplace(name, std::move(d));
         }

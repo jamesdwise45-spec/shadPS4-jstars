@@ -11,6 +11,7 @@
 #include "core/libraries/kernel/posix_error.h"
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/libs.h"
+#include "jstars/m0/m0.h"
 
 namespace Libraries::Kernel {
 
@@ -83,6 +84,7 @@ static s32 MutexInit(PthreadMutexT* mutex, const PthreadMutexAttr* mutex_attr, c
     }
 
     *mutex = pmutex;
+    JStars::M0::Count(JStars::M0::Ev::MutexCreate);
     return 0;
 }
 
@@ -130,6 +132,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_destroy(PthreadMutexT* mutex) {
     }
     *mutex = THR_MUTEX_DESTROYED;
     delete m;
+    JStars::M0::Count(JStars::M0::Ev::MutexDestroy);
     return 0;
 }
 
@@ -234,6 +237,7 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec) {
         }
     }
 
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Mutex, name.c_str());
     s32 ret = 0;
     if (abstime == nullptr) {
         m_lock.lock();

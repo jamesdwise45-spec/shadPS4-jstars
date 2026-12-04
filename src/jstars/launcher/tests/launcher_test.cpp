@@ -1,0 +1,410 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// launcher_test.cpp -- launcher.json round trips (keys of the console launcher kept), the game
+// folder check on made-up folders (no game data), session files, and the page model driven by
+// keyboard/pad inputs and mouse clicks. Scratch folder: the last argument.
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "jstars/launcher/game_check.h"
+#include "jstars/launcher/launcher_model.h"
+#include "jstars/launcher/launcher_session.h"
+#include "jstars/launcher/launcher_settings.h"
+#include "jstars/netcore/tests/check.h"
+
+using namespace JStars::Launcher;
+namespace fs = std::filesystem;
+using JStars::Mode::Mode;
+
+namespace {
+
+void Put(const fs::path& p, const std::string& bytes) {
+    fs::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+// A param.sfo with string entries (format 0x0204) and one integer (0x0404).
+std::string MakeSfo(const std::vector<std::pair<std::string, std::string>>& strs) {
+    std::string keys, data;
+    std::vector<std::string> entries;
+    auto le16 = [](uint16_t v) { return std::string{char(v & 0xFF), char(v >> 8)}; };
+    auto le32 = [](uint32_t v) {
+        return std::string{char(v & 0xFF), char((v >> 8) & 0xFF), char((v >> 16) & 0xFF), char(v >> 24)};
+    };
+    for (const auto& [k, v] : strs) {
+        const std::string val = v + std::string(1, '\0');
+        entries.push_back(le16(uint16_t(keys.size())) + le16(0x0204) + le32(uint32_t(val.size())) +
+                          le32(uint32_t(val.size())) + le32(uint32_t(data.size())));
+        keys += k + std::string(1, '\0');
+        data += val;
+    }
+    entries.push_back(le16(uint16_t(keys.size())) + le16(0x0404) + le32(4) + le32(4) +
+                      le32(uint32_t(data.size())));
+    keys += std::string("APP_TYPE") + '\0';
+    data += le32(1);
+    while (keys.size() % 4) keys.push_back('\0');
+    const uint32_t n = uint32_t(entries.size());
+    const uint32_t kt = 20 + 16 * n, dt = kt + uint32_t(keys.size());
+    std::string out = std::string("\0PSF", 4) + le32(0x101) + le32(kt) + le32(dt) + le32(n);
+    for (const auto& e : entries) out += e;
+    return out + keys + data;
+}
+
+void MakeGame(const fs::path& dir, const std::string& title, const std::string& ver, bool cpk = true,
+              bool module = true, bool npbind = true) {
+    Put(dir / "eboot.bin", "not a real eboot");
+    Put(dir / "sce_sys" / "param.sfo", MakeSfo({{"APP_VER", ver}, {"TITLE_ID", title}, {"TITLE", "x"}}));
+    if (module) fs::create_directories(dir / "sce_module");
+    if (cpk) Put(dir / "data" / "PS4" / "data0.cpk", "x");
+    if (npbind) Put(dir / "sce_sys" / "npbind.dat", "x");
+}
+
+bool HasText(const std::vector<std::string>& v, const char* part) {
+    for (const auto& s : v)
+        if (s.find(part) != std::string::npos) return true;
+    return false;
+}
+
+int RowIndex(const View& v, RowId id) {
+    for (size_t i = 0; i < v.rows.size(); ++i)
+        if (v.rows[i].id == id) return int(i);
+    return -1;
+}
+
+RowId Focused(const View& v) {
+    for (const auto& r : v.rows)
+        if (r.focused) return r.id;
+    return RowId::Back;
+}
+
+std::string RowValue(const View& v, RowId id) {
+    const int i = RowIndex(v, id);
+    return i < 0 ? std::string("?") : v.rows[size_t(i)].value;
+}
+
+GameCheck GoodCheck() {
+    GameCheck c;
+    c.ok = true;
+    c.title_id = "CUSA01593";
+    c.app_ver = "01.02";
+    c.eboot_sha256 = "AB";
+    c.npbind = true;
+    return c;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Check::Init(argc, argv);
+    const fs::path work = argc > 1 ? fs::path(argv[argc - 1]) : fs::temp_directory_path() / "launcher_test";
+    fs::create_directories(work);
+
+    // ---- launcher.json ----------------------------------------------------------------------
+    {
+        // what Start-JStars.ps1 writes (ConvertTo-Json), plus a key we do not know
+        const std::string ps = R"({
+    "schema":  1,
+    "game_dir":  "D:\\Games\\CUSA01593",
+    "game":  { "title_id":  "CUSA01593", "app_ver":  "01.02", "eboot_sha256":  "D43B", "eboot_known":  true, "npbind":  false },
+    "online":  true, "record_perf":  false, "keep_sessions":  3, "art_built":  true, "online_name":  "Ace",
+    "future_key":  { "a": [1, 2] }
+})";
+        std::string note;
+        const Settings s = ParseSettings(ps, &note);
+        CHECK(note.empty(), "note: %s", note.c_str());
+        CHECK(s.game_dir == "D:\\Games\\CUSA01593", "game_dir %s", s.game_dir.c_str());
+        CHECK(s.game && s.game->title_id == "CUSA01593" && s.game->eboot_known && !s.game->npbind, "game");
+        CHECK(s.online && !s.record_perf && s.keep_sessions == 3 && s.art_built, "flags");
+        CHECK(s.online_name == "Ace", "online_name");
+        CHECK(s.mode == Mode::Base, "no mode key: Base");
+
+        Settings t = s;
+        t.mode = Mode::Enhanced;
+        t.online = false;
+        const std::string out = DumpSettings(t, ps);
+        const auto j = nlohmann::json::parse(out);
+        CHECK(j.at("mode") == "enhanced", "mode written");
+        CHECK(j.at("online") == false, "online written");
+        CHECK(j.contains("future_key") && j.at("future_key").at("a").size() == 2, "unknown key kept");
+        CHECK(j.at("schema") == 1 && j.at("keep_sessions") == 3, "schema, keep");
+        const Settings back = ParseSettings(out);
+        CHECK(back.mode == Mode::Enhanced && !back.online && back.game_dir == s.game_dir &&
+                  back.game && back.game->eboot_sha256 == "D43B",
+              "round trip");
+
+        // fresh install, bad file, odd values
+        const Settings fresh = ParseSettings("");
+        CHECK(!fresh.online && fresh.record_perf && fresh.keep_sessions == 10 && fresh.mode == Mode::Base &&
+                  !fresh.game,
+              "fresh defaults: online off, Base");
+        note.clear();
+        const Settings bad = ParseSettings("{oops", &note);
+        CHECK(!bad.online && bad.mode == Mode::Base && !note.empty(), "bad file: defaults + note");
+        const Settings odd = ParseSettings(R"({"online":"true","keep_sessions":0,"mode":"Enhanced","game":null})");
+        CHECK(odd.online && odd.keep_sessions == 1 && odd.mode == Mode::Enhanced && !odd.game, "odd values");
+        const auto jn = nlohmann::json::parse(DumpSettings(Settings{}, "{oops"));
+        CHECK(jn.at("game").is_null() && jn.at("mode") == "base" && jn.at("online") == false,
+              "dump over a bad file starts fresh");
+    }
+
+    // ---- the game folder check ----------------------------------------------------------------
+    {
+        const auto sfo = MakeSfo({{"TITLE_ID", "CUSA01593"}, {"APP_VER", "01.02"}});
+        const auto parsed = ParseSfo(std::span(reinterpret_cast<const uint8_t*>(sfo.data()), sfo.size()));
+        CHECK(parsed && parsed->strings.at("TITLE_ID") == "CUSA01593" && parsed->strings.at("APP_VER") == "01.02",
+              "sfo strings");
+        CHECK(parsed && parsed->numbers.at("APP_TYPE") == 1, "sfo number");
+        const std::string junk = "not an sfo at all, really";
+        CHECK(!ParseSfo(std::span(reinterpret_cast<const uint8_t*>(junk.data()), junk.size())), "junk sfo");
+        std::string cut = sfo.substr(0, 24);
+        CHECK(!ParseSfo(std::span(reinterpret_cast<const uint8_t*>(cut.data()), cut.size())), "cut sfo");
+
+        const fs::path good = work / "games" / "CUSA01593";
+        MakeGame(good, "CUSA01593", "01.02");
+        GameCheck c = CheckGame(good);
+        CHECK(c.ok && c.problems.empty(), "good folder: %s", c.problems.empty() ? "" : c.problems[0].c_str());
+        CHECK(c.title_id == "CUSA01593" && c.app_ver == "01.02" && c.cpk_count == 1 && c.npbind, "facts");
+        CHECK(!c.eboot_known && HasText(c.warnings, "not the one this build was tested with"),
+              "made-up eboot is unknown (a warning, not a problem)");
+        CHECK(c.eboot_sha256 == FileSha256(good / "eboot.bin") && c.eboot_sha256.size() == 64, "sha");
+        // SHA-256("abc"), the FIPS 180 example
+        Put(work / "abc.txt", "abc");
+        CHECK(FileSha256(work / "abc.txt") ==
+                  "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+              "sha256 abc");
+        const std::string_view mine[] = {c.eboot_sha256};
+        CHECK(CheckGame(good, mine).eboot_known, "known list");
+
+        // what the player may pick: the folder's parent, eboot.bin, the -app folder
+        CHECK(ResolveGameFolder(work / "games") == good, "parent");
+        CHECK(ResolveGameFolder(good / "eboot.bin") == good, "eboot.bin itself");
+        const fs::path app = work / "games2" / "CUSA01593-app";
+        MakeGame(app, "CUSA01593", "01.02");
+        CHECK(ResolveGameFolder(work / "games2") == app, "-app folder");
+        CHECK(ResolveGameFolder(work / "nowhere") == work / "nowhere", "unknown unchanged");
+
+        c = CheckGame(work / "nowhere");
+        CHECK(!c.ok && HasText(c.problems, "does not exist"), "missing folder");
+        Put(work / "game.pkg", "x");
+        c = CheckGame(work / "game.pkg");
+        CHECK(!c.ok && HasText(c.problems, ".pkg file"), "pkg");
+        c = CheckGame(work / "abc.txt");
+        CHECK(!c.ok && HasText(c.problems, "not a file"), "a file");
+
+        const fs::path other = work / "other";
+        MakeGame(other, "CUSA00001", "01.00");
+        c = CheckGame(other);
+        CHECK(!c.ok && HasText(c.problems, "This is CUSA00001, not CUSA01593"), "other title");
+        const fs::path old = work / "old";
+        MakeGame(old, "CUSA01593", "01.00");
+        c = CheckGame(old);
+        CHECK(!c.ok && HasText(c.problems, "version 01.00"), "old version");
+        const fs::path bare = work / "bare";
+        MakeGame(bare, "CUSA01593", "01.02", false, false, false);
+        c = CheckGame(bare);
+        CHECK(!c.ok && HasText(c.problems, "sce_module") && HasText(c.problems, "cpk"), "missing parts");
+        CHECK(HasText(c.warnings, "npbind.dat"), "npbind warning");
+        const fs::path badsfo = work / "badsfo";
+        MakeGame(badsfo, "CUSA01593", "01.02");
+        Put(badsfo / "sce_sys" / "param.sfo", "garbage");
+        c = CheckGame(badsfo);
+        CHECK(!c.ok && HasText(c.problems, "could not be read"), "bad sfo");
+        const fs::path noeboot = work / "noeboot";
+        MakeGame(noeboot, "CUSA01593", "01.02");
+        fs::remove(noeboot / "eboot.bin");
+        c = CheckGame(noeboot);
+        CHECK(!c.ok && HasText(c.problems, "No eboot.bin"), "no eboot");
+    }
+
+    // ---- sessions ---------------------------------------------------------------------------
+    {
+        const fs::path root = work / "sessions";
+        for (const char* n : {"20261201-100000", "20261203-090000", "20261202-120000", "20261203-100000",
+                              "20261130-235959"})
+            fs::create_directories(root / n);
+        CHECK(Session::Prune(root, 2) == 3, "prune removes 3");
+        CHECK(fs::exists(root / "20261203-100000") && fs::exists(root / "20261203-090000") &&
+                  !fs::exists(root / "20261202-120000"),
+              "newest kept");
+        CHECK(Session::Prune(root, 0) == 1 && fs::exists(root / "20261203-100000"), "keep at least 1");
+
+        const auto t = Session::Clock::now();
+        const std::string st = Session::Stamp(t);
+        CHECK(st.size() == 15 && st[8] == '-', "stamp %s", st.c_str());
+        CHECK(Session::ExitHex(-1073741819) == "0xC0000005", "exit hex %s", Session::ExitHex(-1073741819).c_str());
+        CHECK(Session::ExitHex(std::nullopt).empty(), "no code");
+
+        Session::Info info;
+        info.id = "0123456789abcdef";
+        info.started = t;
+        info.ended = t + std::chrono::seconds(90);
+        info.exit_code = 0;
+        info.mode = "enhanced";
+        auto j = nlohmann::json::parse(Session::InfoJson(info));
+        CHECK(j.at("duration_s") == 90 && j.at("crashed") == false && j.at("exit_hex") == "0x00000000" &&
+                  j.at("mode") == "enhanced" && j.at("schema") == 1,
+              "session.json");
+        info.exit_code.reset();
+        j = nlohmann::json::parse(Session::InfoJson(info));
+        CHECK(j.at("exit_code").is_null() && j.at("crashed") == false, "unknown exit");
+
+        const fs::path logs = work / "log", sess = work / "sess1";
+        fs::create_directories(sess);
+        Put(logs / "old.txt", "old");
+        fs::last_write_time(logs / "old.txt", fs::file_time_type::clock::now() - std::chrono::hours(1));
+        const auto since = fs::file_time_type::clock::now();
+        Put(logs / "CUSA01593.log", "game");
+        Put(logs / "jstars_launcher.log", "launcher");
+        CHECK(Session::CollectLogs(logs, sess, since) == 2, "two new logs");
+        CHECK(fs::exists(sess / "shad_log.txt") && fs::exists(sess / "jstars_launcher.log") &&
+                  !fs::exists(sess / "old.txt"),
+              "game log renamed, old log left");
+
+        const std::string out =
+            "\r\nSupport bundle ready (120 KB):\r\n  C:\\Users\\x\\Desktop\\jstars-bundle-tb1-a-b-solo.zip\r\n"
+            "Send this file to the team.\r\n\r\npath  : C:\\Users\\x\\Desktop\\jstars-bundle-tb1-a-b-solo.zip\r\n";
+        CHECK(Session::BundlePathFromOutput(out) == "C:\\Users\\x\\Desktop\\jstars-bundle-tb1-a-b-solo.zip",
+              "bundle path");
+        CHECK(Session::BundlePathFromOutput("Could not make the bundle: disk full\n").empty(), "no bundle");
+    }
+
+    // ---- the page model -----------------------------------------------------------------------
+    {
+        // first run: Welcome, choose the folder, a refused folder, then a good one
+        Model m(Settings{}, ModelConfig{true, false, "tb1-test"});
+        View v = m.BuildView();
+        CHECK(v.page == Page::Welcome && Focused(v) == RowId::ChooseFolder && !v.body.empty(), "welcome");
+        CHECK(v.status == "tb1-test", "build label");
+        CHECK(m.Feed(Input::Confirm) == Action::PickFolder, "choose folder");
+        m.SetBusy("Checking");
+        CHECK(m.Feed(Input::Down) == Action::None && Focused(m.BuildView()) == RowId::ChooseFolder,
+              "busy ignores input");
+        GameCheck bad;
+        bad.problems = {"This is CUSA00001, not CUSA01593 (J-Stars Victory VS+ for PS4)."};
+        CHECK(m.FolderChecked("D:\\x", bad) == Action::None, "refused: nothing saved");
+        v = m.BuildView();
+        CHECK(v.dialog == DialogKind::FolderProblems && v.dialog_text == bad.problems && !m.Busy(),
+              "problems dialog");
+        CHECK(m.Feed(Input::Confirm) == Action::PickFolder, "choose another");
+        CHECK(m.GetSettings().game_dir.empty(), "still no folder");
+        GameCheck good = GoodCheck();
+        good.warnings = {"No sce_sys\\npbind.dat: trophies use a fallback."};
+        CHECK(m.FolderChecked("D:\\Games\\CUSA01593", good) == Action::SaveSettings, "good folder saves");
+        v = m.BuildView();
+        CHECK(v.page == Page::Main && v.dialog == DialogKind::Note, "main with a note");
+        CHECK(m.GetSettings().game_dir == "D:\\Games\\CUSA01593" && m.GetSettings().game, "folder kept");
+        CHECK(m.Feed(Input::Back) == Action::None && m.GetDialog() == DialogKind::None, "note closed");
+
+        // main page
+        v = m.BuildView();
+        CHECK(Focused(v) == RowId::Play && v.rows.size() == 7, "main rows");
+        CHECK(RowValue(v, RowId::Online) == "Off" && RowValue(v, RowId::Enhanced) == "Off", "fresh: off, Base");
+        CHECK(m.Feed(Input::Confirm) == Action::Play, "play");
+
+        // online: opt-in with a confirmation that defaults to Cancel
+        m.Feed(Input::Down);
+        CHECK(Focused(m.BuildView()) == RowId::Online, "online row");
+        CHECK(m.Feed(Input::Right) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline, "asks first");
+        v = m.BuildView();
+        CHECK(v.buttons.size() == 2 && v.buttons[1].focused, "Cancel focused");
+        CHECK(m.Feed(Input::Confirm) == Action::None && !m.GetSettings().online, "cancel keeps it off");
+        m.Feed(Input::Confirm);
+        m.Feed(Input::Left);
+        CHECK(m.Feed(Input::Confirm) == Action::SaveSettings && m.GetSettings().online, "turned on");
+        CHECK(m.Feed(Input::Left) == Action::SaveSettings && !m.GetSettings().online, "off at once");
+
+        // mode checkbox
+        m.Feed(Input::Down);
+        v = m.BuildView();
+        CHECK(Focused(v) == RowId::Enhanced, "mode row");
+        bool change = false;
+        for (const auto& g : v.guide) change = change || g.label == "Change";
+        CHECK(change, "Change in the guide on a toggle row");
+        CHECK(m.Feed(Input::Confirm) == Action::SaveSettings && m.GetSettings().mode == Mode::Enhanced,
+              "enhanced on");
+        CHECK(RowValue(m.BuildView(), RowId::Enhanced) == "On", "shows On");
+        CHECK(m.Feed(Input::Right) == Action::SaveSettings && m.GetSettings().mode == Mode::Base, "back to Base");
+        CHECK(m.BuildView().help.find("Off") == 0, "help line explains Base");
+
+        // settings page and back, focus restored
+        m.Feed(Input::Down); // game folder
+        CHECK(m.Feed(Input::Confirm) == Action::PickFolder, "change folder");
+        m.FolderCancelled();
+        CHECK(m.BuildView().notice, "cancel notice");
+        m.Feed(Input::Down);
+        CHECK(Focused(m.BuildView()) == RowId::OpenSettings, "settings row");
+        m.Feed(Input::Confirm);
+        v = m.BuildView();
+        CHECK(v.page == Page::Settings && Focused(v) == RowId::RecordPerf, "settings page");
+        CHECK(m.Feed(Input::Confirm) == Action::SaveSettings && !m.GetSettings().record_perf, "perf off");
+        m.Feed(Input::Down);
+        CHECK(m.Feed(Input::Confirm) == Action::ToggleFullscreen, "fullscreen");
+        m.SetFullscreen(true);
+        CHECK(RowValue(m.BuildView(), RowId::Fullscreen) == "On", "fullscreen shown");
+        m.Feed(Input::Down);
+        CHECK(m.Feed(Input::Confirm) == Action::RebuildArt, "rebuild art");
+        CHECK(m.Feed(Input::Back) == Action::None && m.GetPage() == Page::Main &&
+                  Focused(m.BuildView()) == RowId::OpenSettings,
+              "back restores focus");
+
+        // Back walks to Quit, then quits; wrap-around
+        CHECK(m.Feed(Input::Back) == Action::None && Focused(m.BuildView()) == RowId::Quit, "back to Quit");
+        CHECK(m.Feed(Input::Down) == Action::None && Focused(m.BuildView()) == RowId::Play, "wraps");
+        m.Feed(Input::Up);
+        CHECK(m.Feed(Input::Back) == Action::Quit, "quit");
+
+        // mouse
+        v = m.BuildView();
+        m.Point(RowIndex(v, RowId::Bundle));
+        CHECK(Focused(m.BuildView()) == RowId::Bundle, "hover focuses");
+        CHECK(m.Click(RowIndex(v, RowId::Play)) == Action::Play, "click plays");
+        CHECK(m.Click(99) == Action::None && m.Click(-1) == Action::None, "click outside");
+        m.Click(RowIndex(v, RowId::Online));
+        CHECK(m.GetDialog() == DialogKind::ConfirmOnline, "click online asks");
+        CHECK(m.Click(0) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline, "rows dead under a dialog");
+        m.PointButton(0);
+        CHECK(m.BuildView().buttons[0].focused, "hover button");
+        CHECK(m.ClickButton(0) == Action::SaveSettings && m.GetSettings().online, "click Turn on");
+
+        // the game ended badly: offer a bundle; bundle result
+        m.GameEnded(false, "0x00000000");
+        CHECK(m.GetDialog() == DialogKind::None, "clean exit: no dialog");
+        m.GameEnded(true, "0xC0000005");
+        v = m.BuildView();
+        CHECK(v.dialog == DialogKind::Crashed && HasText(v.dialog_text, "0xC0000005"), "crash dialog");
+        CHECK(m.Feed(Input::Confirm) == Action::MakeBundle, "make bundle");
+        m.SetBusy("Making a support bundle...");
+        CHECK(m.BuildView().guide.empty() && !m.BuildView().busy.empty(), "busy view");
+        m.BundleMade("C:\\b.zip", "");
+        v = m.BuildView();
+        CHECK(v.dialog == DialogKind::BundleDone && HasText(v.dialog_text, "C:\\b.zip") && !m.Busy(), "bundle done");
+        m.Feed(Input::Confirm);
+        m.BundleMade("", "The bundle tool stopped with code 1.");
+        CHECK(m.GetDialog() == DialogKind::BundleFailed, "bundle failed");
+        m.Feed(Input::Back);
+
+        // a setup-check build: online stays off and says why
+        Settings on;
+        on.game_dir = "D:\\g";
+        on.online = true;
+        Model t0(on, ModelConfig{false, false, "tb0-x"});
+        CHECK(!t0.GetSettings().online, "tb0 forces online off");
+        t0.Feed(Input::Down);
+        CHECK(t0.Feed(Input::Confirm) == Action::None && t0.GetDialog() == DialogKind::None, "no dialog");
+        v = t0.BuildView();
+        CHECK(v.notice && v.help.find("later test build") != std::string::npos, "tb0 notice");
+        CHECK(RowValue(v, RowId::Online) == "Not in this build", "tb0 value");
+        CHECK(Model(on, ModelConfig{}).BuildView().page == Page::Main, "folder set: Main first");
+    }
+
+    return Check::Finish("launcher_test");
+}

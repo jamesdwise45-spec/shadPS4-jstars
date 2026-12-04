@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <string>
+
+#include "common/types.h"
+#include "jstars/netcore/types.h"
+
+namespace Libraries::Pad {
+struct OrbisPadData;
+}
+
+namespace JStars::Resim {
+class RequestSource;
+}
+
+// Connects the delay-based host loop to the game's pad reads (1v1: host = player 1, joiner =
+// player 2). Developer switch until the hub's Host/Join screens drive it; off unless set:
+//   JSTARS_NETPLAY=host            host on UDP port 31415 (next free port if busy)
+//   JSTARS_NETPLAY=host:31500      host on that port
+//   JSTARS_NETPLAY=join:<code>     join with a join code
+//   JSTARS_NETPLAY=join:@<file>    join with the code read from a file
+//   JSTARS_NETPLAY_ONLINE=1        listen on all interfaces (default: this PC only, for two copies
+//                                  on one PC)
+//   JSTARS_NETPLAY_HOST_IP=a.b.c.d the address the join code tells the joiner (default 127.0.0.1)
+//   JSTARS_NETPLAY_CODE_FILE=path  where the host writes its join code (default
+//                                  user/jstars/join_code.txt); the code is never logged
+//   JSTARS_NETPLAY_WINDOW=N        resim mode (1..24 frames of prediction; both PCs must use the
+//                                  same N). Default 0 = delay-based. Needs JSTARS_FIGHTSTATE (the
+//                                  fight-state region list) and the pad read registered through the
+//                                  boundary thunk (jstars/resim/resim_link.h); the boundary hook then
+//                                  drives the match and this file only supplies the session.
+// Turns on the frame clock. Every gameplay frame waits for both players'
+// inputs; this PC's pad 1 drives this player's fighter, the other PC's pad drives the other one.
+namespace JStars::Net::GameLink {
+
+bool Enabled();
+
+/// Called by scePadRead after the real read. `player` is the pad's player index (0 = pad 1),
+/// -1 if unknown. `boundary` is true for the first read of a gameplay frame. Rewrites the samples
+/// with the synchronized inputs while a match is linked.
+void OnPadRead(int player, bool boundary, Libraries::Pad::OrbisPadData* data, int count);
+
+/// "Delay-based - delay 2 - 34 ms - sync OK" while linked, empty otherwise.
+std::string StatusLine();
+
+// ---- resim mode (JSTARS_NETPLAY_WINDOW > 0), used by the boundary hook in jstars/resim/resim_link.cpp ----
+
+/// Prediction window (0 = delay-based).
+int ResimWindow();
+/// The boundary hook is installed (called by Resim::Link::RegisterPadRead). Without it resim mode
+/// turns netplay off with an error instead of letting the game run unsynchronized.
+void AttachResim();
+/// The session as a request source (the socket opens and the handshake starts on first use).
+Resim::RequestSource& ResimSource();
+/// True once per boundary read on this thread (cleared by the call); `player` = that read's pad.
+bool TakeBoundary(int* player);
+/// This PC's pad 1 as of the latest read.
+Netcore::Input8 LocalInput();
+/// Inputs of the frame the game runs now: every later read of this frame returns them.
+void SetFrameInputs(const Netcore::InputFrame& inputs);
+/// Writes one player's input into a read's samples (what every netplay read returns).
+void ApplyInput(const Netcore::Input8& in, Libraries::Pad::OrbisPadData* data, int count);
+
+} // namespace JStars::Net::GameLink

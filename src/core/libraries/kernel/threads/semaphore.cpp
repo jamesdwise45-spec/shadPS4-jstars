@@ -17,6 +17,7 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
+#include "jstars/m0/m0.h"
 
 namespace Libraries::Kernel {
 
@@ -65,6 +66,7 @@ static bool PthreadSemTryAcquire(PthreadSem* sem) {
 }
 
 static s32 PthreadSemWait(PthreadSem* sem, const OrbisKernelTimespec* abstime, u64 usec = 0) {
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Sema, nullptr);
     const bool is_reltime = abstime == THR_RELTIME;
     auto reltime_deadline = std::chrono::steady_clock::time_point{};
     bool first_sleep = true;
@@ -323,6 +325,7 @@ s32 PS4_SYSV_ABI sceKernelCreateSema(OrbisKernelSema* sem, const char* pName, u3
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
     *sem = orbis_sems.Insert(initCount, maxCount, pName, attr == 1);
+    JStars::M0::Count(JStars::M0::Ev::SemaCreate);
     return ORBIS_OK;
 }
 
@@ -330,6 +333,7 @@ s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTim
     if (!orbis_sems.IsAllocated(sem)) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Sema, nullptr);
     return orbis_sems[sem].Wait(true, needCount, pTimeout);
 }
 
@@ -363,6 +367,7 @@ s32 PS4_SYSV_ABI sceKernelDeleteSema(OrbisKernelSema sem) {
     }
     orbis_sems[sem].Delete();
     orbis_sems.Erase(sem);
+    JStars::M0::Count(JStars::M0::Ev::SemaDestroy);
     return ORBIS_OK;
 }
 
@@ -373,6 +378,7 @@ s32 PS4_SYSV_ABI posix_sem_init(PthreadSem** sem, s32 /*pshared*/, u32 value) {
     }
     if (sem != nullptr) {
         *sem = new PthreadSem(static_cast<s32>(value));
+        JStars::M0::Count(JStars::M0::Ev::SemaCreate);
     }
     return 0;
 }
@@ -384,6 +390,7 @@ s32 PS4_SYSV_ABI posix_sem_destroy(PthreadSem** sem) {
     }
     delete *sem;
     *sem = nullptr;
+    JStars::M0::Count(JStars::M0::Ev::SemaDestroy);
     return 0;
 }
 

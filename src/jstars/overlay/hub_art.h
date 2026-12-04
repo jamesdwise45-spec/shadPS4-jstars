@@ -28,6 +28,17 @@
 // Drawing happens in a 1920 x 1080 design space scaled to the window (Scale(), ToScreen()).
 namespace JStars::Overlay::Art {
 
+/// An image made by an ImageLoader: its ImGui texture and size in pixels.
+struct Image {
+    ImTextureID id = nullptr;
+    unsigned width = 0, height = 0;
+};
+using ImageLoader = Image (*)(const std::filesystem::path& png);
+/// For drawing outside the emulator's renderer (the launcher's window, open before the game
+/// starts): every image of the art folder goes through `loader`. Set before the first Load().
+/// Without it the images go to the emulator's ImGui texture manager.
+void SetImageLoader(ImageLoader loader);
+
 /// Loads the manifest and starts decoding its images (once; safe to call every frame).
 void Load();
 /// True once the manifest loaded (images may still be decoding).

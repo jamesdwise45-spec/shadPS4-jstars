@@ -140,6 +140,9 @@ s32 PS4_SYSV_ABI sceVideoOutAdjustColor(s32 handle, const SceVideoOutColorSettin
 
 // Internal system functions
 s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, void** unk);
+// Re-run frame (JStars::Resim::PresentGate): the EOP flip of a skipped submit-and-flip, completed
+// at once (lock label set, flip status and events as after a present, no present).
+s32 SubmitResimEopFlip(s32 handle, u32 buf_id, s64 flip_arg);
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
 

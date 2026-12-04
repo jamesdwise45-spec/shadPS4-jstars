@@ -85,12 +85,25 @@ struct State {
     std::atomic<u64> frame{0};
 };
 
+bool EnvSet(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && *v != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
 State* Load() {
+    // The clock runs when the CSV log is wanted or a feature needs frame boundaries (netplay,
+    // synctest); the CSV is written only with JSTARS_FRAME_LOG.
     const char* path = std::getenv("JSTARS_FRAME_LOG");
-    if (path == nullptr || *path == '\0') {
+    const bool log = path != nullptr && *path != '\0';
+    if (!log && !EnvSet("JSTARS_NETPLAY") && !EnvSet("JSTARS_SYNCTEST") &&
+        !EnvSet("JSTARS_FRAME_CLOCK")) {
         return nullptr;
     }
     auto* s = new State();
+    if (!log) {
+        LOG_INFO(Lib_Pad, "jstars frame clock: on (no CSV)");
+        return s;
+    }
     s->out.open(path, std::ios::out | std::ios::trunc);
     if (!s->out) {
         LOG_ERROR(Lib_Pad, "jstars frame clock: cannot open {}", path);
@@ -150,13 +163,16 @@ bool OnPadRead(s32 handle) {
     const u64 frame = s->frame.fetch_add(1, std::memory_order_relaxed) + 1;
     const double wall =
         std::chrono::duration<double, std::milli>(Clock::now() - s->t0).count();
-    s->out << fmt::format("{},{:.3f},{},{},{},{:.3f},{}\n", frame, wall, s->flips, s->pad_reads,
-                          s->other_reads, cpu - s->last_cpu_ms, s->last_flip_tid);
+    if (s->out.is_open()) {
+        s->out << fmt::format("{},{:.3f},{},{},{},{:.3f},{}\n", frame, wall, s->flips,
+                              s->pad_reads, s->other_reads, cpu - s->last_cpu_ms,
+                              s->last_flip_tid);
+    }
     s->last_cpu_ms = cpu;
     s->flips = 0;
     s->pad_reads = 0;
     s->other_reads = 0;
-    if (frame % 30 == 0) {
+    if (frame % 30 == 0 && s->out.is_open()) {
         s->out.flush();
     }
     return true;
@@ -168,7 +184,7 @@ u64 Frame() {
 }
 
 void OnMark(const char* name) {
-    if (auto* s = Get()) {
+    if (auto* s = Get(); s != nullptr && s->out.is_open()) {
         std::scoped_lock lock{s->mutex};
         s->out << "# mark " << name << ' ' << s->frame.load(std::memory_order_relaxed) << "\n";
         s->out.flush();

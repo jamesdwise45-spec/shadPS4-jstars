@@ -12,6 +12,7 @@
 #include "core/libraries/videoout/video_out.h"
 #include "core/libraries/videoout/videoout_error.h"
 #include "core/platform.h"
+#include "jstars/resim/present_gate.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
@@ -360,6 +361,23 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
     return ORBIS_OK;
 }
 
+s32 SubmitResimEopFlip(s32 handle, u32 buf_id, s64 flip_arg) {
+    auto* port = driver->GetPort(handle);
+    if (!port) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
+    if (buf_id >= MaxDisplayBuffers) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_INDEX;
+    }
+    // What the patched flip packet does on the GPU: lock the surface label, then the EOP flip
+    // (completed at once while a frame is re-run).
+    port->buffer_labels[buf_id] = 1;
+    if (!driver->SubmitFlip(port, static_cast<s32>(buf_id), flip_arg, true)) {
+        return ORBIS_VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
+    }
+    return ORBIS_OK;
+}
+
 s32 PS4_SYSV_ABI sceVideoOutGetDeviceCapabilityInfo(
     s32 handle, SceVideoOutDeviceCapabilityInfo* pDeviceCapabilityInfo) {
     pDeviceCapabilityInfo->capability = 0;
@@ -376,6 +394,12 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
     auto* port = driver->GetPort(handle);
     if (!port) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
+
+    if (JStars::Resim::PresentGate::Active()) {
+        // Re-run frame: the flip already advanced the vblank count by one frame.
+        JStars::Resim::PresentGate::Count(JStars::Resim::PresentGate::Event::VblankWait);
+        return ORBIS_OK;
     }
 
     std::unique_lock lock{port->vo_mutex};

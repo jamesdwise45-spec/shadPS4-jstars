@@ -55,6 +55,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #endif
+#include "jstars/m0/m0.h"
 
 namespace D = Core::Devices;
 namespace fs = std::filesystem;
@@ -707,6 +708,7 @@ s64 ReadFile(Core::FileSys::File* file, void* buf, u64 nbytes) {
     if (nbytes == 0) {
         return 0;
     }
+    JStars::M0::Count(JStars::M0::Ev::FileRead, nbytes, -1);
 
     const auto* memory = Core::Memory::Instance();
     // Invalidate up to the actual number of bytes that could be read.

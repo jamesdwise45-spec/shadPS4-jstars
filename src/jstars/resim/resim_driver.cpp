@@ -1,0 +1,375 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "jstars/resim/resim_driver.h"
+
+#include <algorithm>
+
+#include "jstars/net/host_loop.h"
+#include "jstars/netcore/hash.h"
+
+namespace JStars::Resim {
+
+using Netcore::Frame;
+using Netcore::kNoFrame;
+using Netcore::Request;
+using Netcore::RequestKind;
+using Snapshot::Status;
+
+namespace {
+std::atomic<bool> g_in_resim{false};
+
+void SetInResim(bool on) {
+    g_in_resim.store(on, std::memory_order_release);
+}
+} // namespace
+
+bool InResim() {
+    return g_in_resim.load(std::memory_order_acquire);
+}
+
+// ---------------------------------------------------------------------------------------------------- HostLoopSource
+
+RequestSource::Kind HostLoopSource::Next(const Netcore::Input8& local, std::vector<Request>& out) {
+    std::unique_lock<std::mutex> lk;
+    if (lock_ != nullptr) {
+        lk = std::unique_lock<std::mutex>(*lock_);
+    }
+    switch (loop_.TickRequests(local, out)) {
+    case Net::TickKind::Run:
+        return Kind::Requests;
+    case Net::TickKind::Wait:
+        return Kind::Wait;
+    case Net::TickKind::Handshaking:
+        return Kind::Handshaking;
+    case Net::TickKind::Ended:
+        return Kind::Ended;
+    }
+    return Kind::Ended;
+}
+
+void HostLoopSource::SetChecksum(Frame frame, uint64_t value, std::span<const uint64_t> regions) {
+    std::unique_lock<std::mutex> lk;
+    if (lock_ != nullptr) {
+        lk = std::unique_lock<std::mutex>(*lock_);
+    }
+    Net::ChecksumResult c;
+    c.value = value;
+    c.region_count = int(std::min<size_t>(regions.size(), Netcore::kMaxRegions));
+    for (int i = 0; i < c.region_count; ++i) {
+        c.regions[size_t(i)] = regions[size_t(i)];
+    }
+    loop_.SetChecksum(frame, c);
+}
+
+void HostLoopSource::Abort(const std::string& reason) {
+    std::unique_lock<std::mutex> lk;
+    if (lock_ != nullptr) {
+        lk = std::unique_lock<std::mutex>(*lock_);
+    }
+    loop_.Fail(reason);
+}
+
+std::string HostLoopSource::EndText() const {
+    std::unique_lock<std::mutex> lk;
+    if (lock_ != nullptr) {
+        lk = std::unique_lock<std::mutex>(*lock_);
+    }
+    return loop_.End().message;
+}
+
+// ------------------------------------------------------------------------------------------------------------ Driver
+
+Driver::Driver(Snapshot::Session& snapshot, RequestSource& source) : snap_(snapshot), src_(source) {
+    slots_.fill(kNoFrame);
+}
+
+std::string Driver::RefusalText(Status s) {
+    const char* why = "the saved game state was not set up correctly";
+    switch (s) {
+    case Status::WorkerNotParked:
+        why = "a game thread was still busy at the frame boundary";
+        break;
+    case Status::WorkerSiteMismatch:
+        why = "a game thread was waiting somewhere else than in the saved frame";
+        break;
+    case Status::WorkerRaced:
+        why = "a game thread ran while the game state was being copied";
+        break;
+    case Status::StackMismatch:
+        why = "the game read the pad from a different place than in the saved frame";
+        break;
+    case Status::FrameNotSaved:
+    case Status::NoContext:
+        why = "the saved frame to go back to was missing";
+        break;
+    case Status::FpControlMismatch:
+        why = "the CPU floating-point mode changed during the match";
+        break;
+    case Status::SyncStateMismatch:
+        why = "a game thread lock or signal was not in its saved state";
+        break;
+    default:
+        break;
+    }
+    return std::string("Netplay stopped: ") + why + ". The match was stopped on both PCs.";
+}
+
+int Driver::FoldRegions(const uint64_t* in, uint32_t n, std::array<uint64_t, Netcore::kMaxRegions>& out) {
+    out.fill(0);
+    const uint32_t k = std::min<uint32_t>(n, Netcore::kMaxRegions);
+    for (uint32_t i = 0; i < k; ++i) {
+        out[i] = in[i];
+    }
+    for (uint32_t i = Netcore::kMaxRegions; i < n; ++i) {
+        out[Netcore::kMaxRegions - 1] = Netcore::HashCombine(out[Netcore::kMaxRegions - 1], in[i]);
+    }
+    return int(k);
+}
+
+void Driver::Fail(const std::string& reason) {
+    Stop(reason);
+}
+
+Driver::Result Driver::Stop(const std::string& reason) {
+    if (!ended_) {
+        ended_ = true;
+        end_text_ = reason;
+        src_.Abort(reason);
+    }
+    SetInResim(false);
+    current_resim_ = false;
+    queue_.clear();
+    Result r;
+    r.kind = Kind::Ended;
+    return r;
+}
+
+Driver::Result Driver::Advanced() {
+    Result r;
+    r.kind = Kind::Run;
+    r.frame = guest_;
+    r.inputs = current_;
+    r.resim = current_resim_;
+    r.rewound = rewound_;
+    return r;
+}
+
+uint64_t Driver::SavedRsp(Frame frame) const {
+    for (const auto& [f, rsp] : saved_rsp_) {
+        if (f == frame) {
+            return rsp;
+        }
+    }
+    return 0;
+}
+
+void Driver::Discard() {
+    // Keep every frame the session may still load (its slots); the ring keeps the newest save anyway.
+    Frame keep = guest_;
+    for (const Frame s : slots_) {
+        if (s != kNoFrame) {
+            keep = std::min(keep, s);
+        }
+    }
+    if (keep == kNoFrame) {
+        return;
+    }
+    snap_.DiscardBefore(keep);
+    while (saved_rsp_.size() > 1 && saved_rsp_.front().first < keep) {
+        saved_rsp_.pop_front();
+    }
+}
+
+bool Driver::DoSave(Snapshot::BoundaryFrame* f, Frame frame, uint64_t* checksum,
+                    std::array<uint64_t, Netcore::kMaxRegions>* regions, int* nreg) {
+    Snapshot::Engine& eng = snap_.GetEngine();
+    if (eng.HasFrame(frame)) {
+        // Already saved at this boundary (a checksum save, then the session's Save of the same frame).
+        if (checksum != nullptr) {
+            const uint64_t* h = eng.RegionHashes(frame, nullptr);
+            *checksum = h != nullptr ? Netcore::HashBytes(h, region_count_ * sizeof(uint64_t)) : 0;
+            *nreg = h != nullptr ? FoldRegions(h, region_count_, *regions) : 0;
+        }
+        return true;
+    }
+    Snapshot::SaveResult res;
+    const Status st = snap_.Save(frame, &res, &f->ctx);
+    if (st != Status::Ok) {
+        Stop(RefusalText(st));
+        return false;
+    }
+    ++stats_.saves;
+    region_count_ = res.region_count;
+    saved_rsp_.emplace_back(frame, f->ctx.rsp);
+    if (checksum != nullptr) {
+        // From the region hashes, not res.checksum: that one is seeded with the layout hash, which contains host
+        // addresses (the layout itself is compared at the handshake through the manifest's region_list_hash).
+        *checksum = Netcore::HashBytes(res.region_hashes, res.region_count * sizeof(uint64_t));
+        *nreg = FoldRegions(res.region_hashes, res.region_count, *regions);
+    }
+    return true;
+}
+
+bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced) {
+    if (guest_ == kNoFrame) {
+        // The first request names the frame the guest is at.
+        guest_ = q.kind == RequestKind::Checksum ? q.frame + 1 : q.frame;
+    }
+    const auto order = [&](const char* what) {
+        Stop("Netplay stopped because of an internal error (" + std::string(what) + " for frame " +
+             std::to_string(q.frame) + " while the game is at frame " + std::to_string(guest_) +
+             "). The match was stopped on both PCs.");
+        return false;
+    };
+    switch (q.kind) {
+    case RequestKind::Save: {
+        if (q.frame != guest_) {
+            return order("save");
+        }
+        if (q.slot < 0 || q.slot >= int(slots_.size())) {
+            return order("save slot");
+        }
+        if (!DoSave(f, q.frame, nullptr, nullptr, nullptr)) {
+            return false;
+        }
+        slots_[size_t(q.slot)] = q.frame;
+        ++stats_.netcore_saves;
+        Discard();
+        return true;
+    }
+    case RequestKind::Checksum: {
+        if (q.frame + 1 != guest_) {
+            return order("checksum");
+        }
+        uint64_t value = 0;
+        std::array<uint64_t, Netcore::kMaxRegions> regions{};
+        int nreg = 0;
+        if (!DoSave(f, guest_, &value, &regions, &nreg)) {
+            return false;
+        }
+        ++stats_.checksums;
+        src_.SetChecksum(q.frame, value, std::span<const uint64_t>(regions.data(), size_t(nreg)));
+        Discard();
+        return true;
+    }
+    case RequestKind::Load: {
+        if (q.slot < 0 || q.slot >= int(slots_.size()) || slots_[size_t(q.slot)] != q.frame) {
+            return order("load");
+        }
+        if (q.frame > guest_) {
+            return order("load of a later frame");
+        }
+        // Resume is only possible at the same stack position: check before memory is touched, so a refusal leaves the
+        // game exactly as it is.
+        if (SavedRsp(q.frame) != f->ctx.rsp) {
+            Stop(RefusalText(Status::StackMismatch));
+            return false;
+        }
+        const Snapshot::BoundaryContext* ctx = nullptr;
+        const Status st = snap_.Load(q.frame, &ctx);
+        if (st != Status::Ok) {
+            Stop(RefusalText(st));
+            return false;
+        }
+        const Status rs = Snapshot::RequestResume(f, ctx);
+        if (rs != Status::Ok) {
+            Stop(RefusalText(rs));
+            return false;
+        }
+        stats_.max_rewind_depth = std::max(stats_.max_rewind_depth, int(guest_ - q.frame));
+        ++stats_.rewinds;
+        for (auto& s : slots_) {
+            if (s != kNoFrame && s > q.frame) {
+                s = kNoFrame;
+            }
+        }
+        while (!saved_rsp_.empty() && saved_rsp_.back().first > q.frame) {
+            saved_rsp_.pop_back();
+        }
+        guest_ = q.frame;
+        rewound_ = true;
+        return true;
+    }
+    case RequestKind::Advance: {
+        if (q.frame != guest_) {
+            return order("advance");
+        }
+        current_ = q.inputs;
+        current_resim_ = q.resim;
+        SetInResim(q.resim);
+        ++stats_.frames;
+        if (q.resim) {
+            ++stats_.resim_frames;
+        }
+        *advanced = true;
+        return true;
+    }
+    }
+    return order("unknown request");
+}
+
+Driver::Result Driver::Boundary(Snapshot::BoundaryFrame* f, const Netcore::Input8& local) {
+    if (ended_) {
+        SetInResim(false);
+        Result r;
+        r.kind = Kind::Ended;
+        return r;
+    }
+    if (!arrived_) {
+        // The guest ran the frame handed out last time: it is now at the start of the next one.
+        arrived_ = true;
+        rewound_ = false;
+        ++guest_;
+        ++stats_.boundaries;
+    }
+    SetInResim(false); // no frame runs while the guest is held here
+    for (int round = 0; round < 8; ++round) {
+        while (!queue_.empty()) {
+            const Request q = queue_.front();
+            queue_.pop_front();
+            bool advanced = false;
+            if (!RunOne(f, q, &advanced)) {
+                return Stop(end_text_.empty() ? RefusalText(Status::NotConfigured) : end_text_);
+            }
+            if (advanced) {
+                arrived_ = false;
+                return Advanced();
+            }
+        }
+        scratch_.clear();
+        const RequestSource::Kind k = src_.Next(local, scratch_);
+        Result r;
+        switch (k) {
+        case RequestSource::Kind::Handshaking:
+            ++stats_.waits;
+            r.kind = Kind::Handshaking;
+            return r;
+        case RequestSource::Kind::Wait:
+            ++stats_.waits;
+            r.kind = Kind::Wait;
+            return r;
+        case RequestSource::Kind::Ended:
+            ended_ = true;
+            end_text_ = src_.EndText();
+            SetInResim(false);
+            queue_.clear();
+            r.kind = Kind::Ended;
+            return r;
+        case RequestSource::Kind::Requests:
+            if (scratch_.empty()) {
+                ++stats_.waits;
+                r.kind = Kind::Wait;
+                return r;
+            }
+            queue_.insert(queue_.end(), scratch_.begin(), scratch_.end());
+            break;
+        }
+    }
+    ++stats_.waits;
+    Result r;
+    r.kind = Kind::Wait;
+    return r;
+}
+
+} // namespace JStars::Resim

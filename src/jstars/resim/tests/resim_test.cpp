@@ -1,0 +1,591 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// resim_test.cpp -- the resim driver with a fake game: two PCs (host + joiner), each a HostLoop in resim mode (window 8)
+// over netcore's simulated network, a snapshot Session over the fake game's memory, and a Driver run at every frame
+// boundary. One thread, virtual clock. The fake game is plain memory stepped once per frame by the inputs the driver
+// hands out; Load is simulated without the real thunk: the engine restores the memory, RequestResume marks the
+// boundary frame (frame->resume), and the fake "guest" just carries on from the restored memory.
+//
+// Asserted per run: both PCs end with the same inputs and the same checksums for every frame (game hash and the
+// snapshot checksums sent to the session), no desync, rewinds happen at 60 ms and 130 ms, each player's own pad drives
+// only its own entity (markers, exact delay, and positions = sum of own inputs), InResim() is true exactly on frames
+// that were already run once, a resumed boundary carries the context saved at the target frame, presentation-only
+// state (excluded bytes) counts each frame once. Refusals (stack position, a busy worker) and a forced desync end the
+// match on both PCs with a plain reason.
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "jstars/net/tests/pair.h"
+#include "jstars/netcore/hash.h"
+#include "jstars/netcore/tests/check.h"
+#include "jstars/resim/resim_driver.h"
+
+using namespace JStars;
+using Netcore::Frame;
+using Netcore::Input8;
+using Netcore::InputFrame;
+
+namespace {
+
+constexpr int kWindow = 8;
+
+// ------------------------------------------------------------------------------------------------------- fake game
+struct alignas(64) World {
+    uint32_t frame;   // frames simulated (the guest's own frame counter)
+    uint32_t rng;
+    int32_t x[2], y[2];
+    int32_t hp[2];
+    uint64_t trail[2]; // fold of every input each entity received
+    uint64_t presented; // presentation only: excluded from the snapshot, counts frames shown (never re-runs)
+    uint8_t pad_[8];
+};
+constexpr size_t kBulk = 64 * 1024;
+
+int Dx(const Input8& in) {
+    return ((in.buttons & 1) ? 3 : 0) - ((in.buttons & 2) ? 2 : 0) + (int(in.lx) - 128) / 32;
+}
+int Dy(const Input8& in) {
+    return ((in.buttons & 4) ? 5 : 0) + (int(in.ly) - 128) / 32;
+}
+
+struct Game {
+    World* w = nullptr;
+    uint8_t* bulk = nullptr;
+    std::unique_ptr<uint8_t[]> mem;
+
+    Game() {
+        mem.reset(new uint8_t[sizeof(World) + kBulk + 128]);
+        uint8_t* p = mem.get();
+        p += (64 - (reinterpret_cast<uintptr_t>(p) & 63)) & 63;
+        w = reinterpret_cast<World*>(p);
+        std::memset(p, 0, sizeof(World) + kBulk);
+        bulk = p + sizeof(World) + 64; // a gap between the two regions
+        w->rng = 0x12345678u;
+        w->hp[0] = w->hp[1] = 1000;
+    }
+    void Step(const InputFrame& in, bool resim) {
+        for (int p = 0; p < 2; ++p) {
+            w->x[p] += Dx(in[size_t(p)]);
+            w->y[p] += Dy(in[size_t(p)]);
+            uint8_t b[8];
+            in[size_t(p)].ToBytes(b);
+            w->trail[p] = Netcore::HashCombine(w->trail[p], Netcore::HashBytes(b, 8));
+        }
+        w->rng ^= w->rng << 13;
+        w->rng ^= w->rng >> 17;
+        w->rng ^= w->rng << 5;
+        if (std::abs(w->x[0] - w->x[1]) + std::abs(w->y[0] - w->y[1]) < 400) {
+            w->hp[w->rng & 1] -= 1; // both inputs matter here: a wrong prediction changes the state
+        }
+        for (int k = 0; k < 6; ++k) {
+            bulk[(w->rng >> (k * 3)) % kBulk] ^= uint8_t(w->frame + uint32_t(k));
+        }
+        ++w->frame;
+        if (!resim) {
+            ++w->presented;
+        }
+    }
+    uint64_t Hash() const {
+        return Netcore::HashCombine(Netcore::HashBytes(w, offsetof(World, presented)), Netcore::HashBytes(bulk, kBulk));
+    }
+};
+
+// ------------------------------------------------------------------------------------------------ source recorder
+struct Recorder final : Resim::RequestSource {
+    Resim::RequestSource* inner = nullptr;
+    std::vector<uint64_t> cs; // last snapshot checksum sent per frame
+    std::vector<int> nreg;
+    Kind Next(const Input8& local, std::vector<Netcore::Request>& out) override { return inner->Next(local, out); }
+    void SetChecksum(Frame f, uint64_t v, std::span<const uint64_t> regions) override {
+        if (f >= 0) {
+            if (cs.size() <= size_t(f)) {
+                cs.resize(size_t(f) + 1, 0);
+                nreg.resize(size_t(f) + 1, 0);
+            }
+            cs[size_t(f)] = v;
+            nreg[size_t(f)] = int(regions.size());
+        }
+        inner->SetChecksum(f, v, regions);
+    }
+    void Abort(const std::string& r) override { inner->Abort(r); }
+    std::string EndText() const override { return inner->EndText(); }
+};
+
+// ------------------------------------------------------------------------------------------------------------ PC
+struct Side {
+    int index = 0;
+    Game game;
+    ToyGame::InputGen pad;
+    Snapshot::RegionSet regions;
+    Snapshot::Session snap;
+    int64_t now = 0;
+    std::unique_ptr<Net::HostLoop> loop;
+    std::unique_ptr<Resim::HostLoopSource> hsrc;
+    Recorder rec;
+    std::unique_ptr<Resim::Driver> drv;
+
+    Input8 cur{};
+    bool have_cur = false;
+    Frame reached = 0;
+    std::vector<InputFrame> fin;   // inputs of the last run of frame f
+    std::vector<uint64_t> cs;      // game hash after the last run of frame f
+    std::vector<int> runs;         // how often frame f ran
+    std::vector<Input8> given;     // the pad handed in when frame f first ran
+    std::vector<std::string> failures;
+    uint64_t resim_seen = 0, rewinds_seen = 0, wait_resim_set = 0;
+    uint64_t flag_errors = 0, resume_errors = 0, frame_errors = 0;
+    Frame stack_flip_from = -1;    // from this frame on, odd frames read the pad at another stack position
+    Frame worker_busy_at = -1;     // a registered worker never parks from this frame on
+    Frame corrupt_at = -1;         // the state is changed outside the inputs on every run of this frame
+
+    Side(int i, uint64_t seed) : index(i), pad(seed) {
+        regions.Add("world", game.w, sizeof(World));
+        regions.Exclude(0, offsetof(World, presented), 8);
+        regions.Add("bulk", game.bulk, kBulk);
+        CHECK(regions.Finalize() == Snapshot::Status::Ok, "side %d: region list rejected", i);
+        Snapshot::SessionConfig sc;
+        sc.engine.threads = 1;
+        sc.engine.chunk_size = 256;
+        sc.engine.max_frames = kWindow + 4 + 8;
+        CHECK(snap.Configure(regions, sc) == Snapshot::Status::Ok, "side %d: snapshot configure", i);
+    }
+
+    Input8 Pad() {
+        if (!have_cur) {
+            cur = pad.Next();
+            cur.buttons = uint16_t((cur.buttons & 0x3FFF) | Pair::kMarker[index]);
+            cur.flags = Netcore::kInputFlagConnected;
+            have_cur = true;
+        }
+        return cur;
+    }
+
+    template <class T> static T& At(std::vector<T>& v, Frame f) {
+        if (v.size() <= size_t(f))
+            v.resize(size_t(f) + 1, T{});
+        return v[size_t(f)];
+    }
+
+    // One boundary. Returns the driver's answer.
+    Resim::Driver::Result Boundary() {
+        Snapshot::BoundaryFrame bf{};
+        const Frame gf = Frame(game.w->frame);
+        bf.ctx.rbx = game.w->frame; // marks which frame a context was captured at
+        bf.ctx.rsp = 0x7FF0'0000ull + uint64_t(index) * 0x1000 +
+                     ((stack_flip_from >= 0 && gf >= stack_flip_from && (gf & 1)) ? 16 : 0);
+        bf.ctx.rip = 0x80'0000'1234ull;
+        const Snapshot::FpControl fp = Snapshot::ReadFpControl();
+        bf.ctx.mxcsr = fp.mxcsr;
+        bf.ctx.fcw = fp.fcw;
+        if (worker_busy_at >= 0 && gf == worker_busy_at && snap.Workers().WorkerCount() == 0)
+            snap.Workers().Register("busy worker"); // registered, never parked
+        const Input8 in = Pad();
+        const Resim::Driver::Result r = drv->Boundary(&bf, in);
+        if (r.kind != Resim::Driver::Kind::Run) {
+            if (Resim::InResim())
+                ++wait_resim_set;
+            return r;
+        }
+        const Frame f = r.frame;
+        if (Frame(game.w->frame) != f) {
+            if (frame_errors++ == 0)
+                failures.push_back("side " + std::to_string(index) + ": driver runs frame " + std::to_string(f) +
+                                   " but the game is at " + std::to_string(game.w->frame));
+        }
+        if (r.rewound) {
+            ++rewinds_seen;
+            // The thunk would now return into the saved frame's pad read with that frame's registers.
+            if (bf.resume == nullptr || bf.resume->rbx != uint64_t(f) || bf.resume->rsp != bf.ctx.rsp)
+                ++resume_errors;
+        } else if (bf.resume != nullptr) {
+            ++resume_errors;
+        }
+        int& n = At(runs, f);
+        const bool rerun = n > 0;
+        if (Resim::InResim() != rerun || r.resim != rerun)
+            ++flag_errors;
+        if (r.resim)
+            ++resim_seen;
+        game.Step(r.inputs, r.resim);
+        if (f == corrupt_at)
+            game.w->hp[1] ^= 0x40;
+        ++n;
+        At(fin, f) = r.inputs;
+        At(cs, f) = game.Hash();
+        if (!r.resim) {
+            At(given, f) = in;
+            have_cur = false;
+            reached = f + 1;
+        }
+        return r;
+    }
+};
+
+struct Run {
+    const char* name = "";
+    Netcore::LinkParams link{};
+    uint64_t seed = 1;
+    Frame frames = 3000;
+    bool adaptive = false;
+    int delay = 1;
+    Frame stack_flip_from = -1;  // side 1
+    Frame worker_busy_at = -1;   // side 1
+    Frame corrupt_at = -1;       // side 1
+};
+
+struct Outcome {
+    std::unique_ptr<Side> s[2];
+    bool finished = false;
+    int64_t end_us = 0;
+};
+
+Outcome Play(const Run& cfg) {
+    Outcome o;
+    Netcore::SimNetwork net(cfg.seed);
+    const int e0 = net.AddEndpoint(), e1 = net.AddEndpoint();
+    net.SetAllLinks(cfg.link);
+    const uint64_t nonce = 0x5E51'0000ULL + cfg.seed;
+    for (int i = 0; i < 2; ++i) {
+        o.s[i] = std::make_unique<Side>(i, cfg.seed * 31 + uint64_t(i) + 1);
+        Side& s = *o.s[i];
+        Net::HostLoopConfig hc;
+        hc.info = Pair::BaseInfo(i == 0 ? Net::Role::Host : Net::Role::Join, nonce, cfg.delay);
+        hc.peer_address = i == 0 ? e1 : e0;
+        hc.process_nonce = 0xABCD0000ULL + uint64_t(i);
+        hc.adaptive_delay = cfg.adaptive;
+        hc.min_delay = cfg.adaptive ? 1 : cfg.delay;
+        hc.max_delay = cfg.adaptive ? 4 : cfg.delay;
+        hc.max_prediction = kWindow;
+        Net::HostLoopHooks h;
+        h.now_us = [&s] { return s.now; };
+        s.loop = std::make_unique<Net::HostLoop>(hc, net.Endpoint(i == 0 ? e0 : e1), h);
+        s.hsrc = std::make_unique<Resim::HostLoopSource>(*s.loop);
+        s.rec.inner = s.hsrc.get();
+        s.drv = std::make_unique<Resim::Driver>(s.snap, s.rec);
+    }
+    o.s[1]->stack_flip_from = cfg.stack_flip_from;
+    o.s[1]->worker_busy_at = cfg.worker_busy_at;
+    o.s[1]->corrupt_at = cfg.corrupt_at;
+
+    const int64_t limit = int64_t(cfg.frames) * Netcore::kTickUs * 3 + 60'000'000;
+    const int64_t step = 250;
+    int64_t next[2] = {0, 0};
+    const double skew[2] = {0.0, 0.004};
+    const int64_t start[2] = {0, 137'000};
+    for (int64_t t = 0; t <= limit; t += step) {
+        net.SetNow(t);
+        for (int i = 0; i < 2; ++i) {
+            Side& s = *o.s[i];
+            if (t < start[i])
+                continue;
+            s.now = start[i] + int64_t(double(t - start[i]) * (1.0 + skew[i]));
+            if (s.drv->Ended() || s.reached >= cfg.frames) {
+                if ((t / step) % 20 == 0)
+                    s.loop->Poll(); // keep answering so the other PC can finish / hear the end
+                continue;
+            }
+            if (s.now < next[i])
+                continue;
+            // Re-runs follow each other without waiting for the frame period (no present, no vblank wait).
+            for (int guard = 0; guard < 4 * kWindow + 8; ++guard) {
+                const Resim::Driver::Result r = s.Boundary();
+                if (r.kind == Resim::Driver::Kind::Run && r.resim)
+                    continue;
+                if (r.kind == Resim::Driver::Kind::Run) {
+                    const double rate = s.loop->RateMultiplier();
+                    const int64_t period = int64_t(double(Netcore::kTickUs) / rate);
+                    next[i] = std::max(next[i] + period, s.now - period);
+                } else if (r.kind == Resim::Driver::Kind::Handshaking) {
+                    next[i] = s.now + 1000;
+                }
+                break;
+            }
+        }
+        const bool d0 = o.s[0]->reached >= cfg.frames || o.s[0]->drv->Ended();
+        const bool d1 = o.s[1]->reached >= cfg.frames || o.s[1]->drv->Ended();
+        if (d0 && d1) {
+            o.end_us = t;
+            o.finished = o.s[0]->reached >= cfg.frames && o.s[1]->reached >= cfg.frames;
+            for (int64_t u = t; u < t + 2'000'000; u += 5000) { // drain: late end notices
+                net.SetNow(u);
+                for (int i = 0; i < 2; ++i) {
+                    o.s[i]->now += 5000;
+                    o.s[i]->loop->Poll();
+                }
+            }
+            return o;
+        }
+        o.end_us = t;
+    }
+    return o;
+}
+
+// Positions are the sum of the entity's own inputs only.
+bool OwnPositions(const Side& s, Frame frames, std::string& why) {
+    for (int p = 0; p < 2; ++p) {
+        int64_t x = 0, y = 0;
+        for (Frame f = 0; f < frames; ++f) {
+            x += Dx(s.fin[size_t(f)][size_t(p)]);
+            y += Dy(s.fin[size_t(f)][size_t(p)]);
+        }
+        if (x != s.game.w->x[p] || y != s.game.w->y[p]) {
+            why = "side " + std::to_string(s.index) + ": entity " + std::to_string(p) + " at (" +
+                  std::to_string(s.game.w->x[p]) + "," + std::to_string(s.game.w->y[p]) + "), own inputs give (" +
+                  std::to_string(x) + "," + std::to_string(y) + ")";
+            return false;
+        }
+    }
+    return true;
+}
+
+void Match(const Run& cfg) {
+    const Outcome o = Play(cfg);
+    const Side& a = *o.s[0];
+    const Side& b = *o.s[1];
+    const char* name = cfg.name;
+    CHECK(o.finished, "%s: did not finish: reached %d / %d, ended '%s' | '%s'", name, a.reached, b.reached,
+          a.drv->EndText().c_str(), b.drv->EndText().c_str());
+    CHECK(!a.drv->Ended() && !b.drv->Ended(), "%s: ended early: '%s' | '%s'", name, a.drv->EndText().c_str(),
+          b.drv->EndText().c_str());
+    CHECK(a.failures.empty() && b.failures.empty(), "%s: %s", name,
+          a.failures.empty() ? (b.failures.empty() ? "" : b.failures[0].c_str()) : a.failures[0].c_str());
+
+    // Every frame the game ran must be final on both sides: compare up to the last frame both confirmed.
+    const Frame upto = std::min<Frame>(cfg.frames - 2 * kWindow, Frame(std::min(a.fin.size(), b.fin.size())));
+    bool same_in = true, same_game = true, same_snap = true, markers = true;
+    std::string why;
+    int snap_compared = 0;
+    for (Frame f = 0; f < upto; ++f) {
+        if (!(a.fin[size_t(f)] == b.fin[size_t(f)]) && same_in) {
+            same_in = false;
+            why += "inputs differ at frame " + std::to_string(f) + "; ";
+        }
+        if (a.cs[size_t(f)] != b.cs[size_t(f)] && same_game) {
+            same_game = false;
+            why += "game hash differs at frame " + std::to_string(f) + "; ";
+        }
+        if (size_t(f) < a.rec.cs.size() && size_t(f) < b.rec.cs.size()) {
+            ++snap_compared;
+            if ((a.rec.cs[size_t(f)] != b.rec.cs[size_t(f)] || a.rec.cs[size_t(f)] == 0) && same_snap) {
+                same_snap = false;
+                why += "snapshot checksum differs at frame " + std::to_string(f) + "; ";
+            }
+        }
+        if (f >= cfg.delay + 1 && markers) {
+            for (int p = 0; p < 2; ++p) {
+                const uint16_t bt = a.fin[size_t(f)][size_t(p)].buttons;
+                if (!(bt & Pair::kMarker[p]) || (bt & Pair::kMarker[1 - p])) {
+                    markers = false;
+                    why += "player " + std::to_string(p + 1) + " at frame " + std::to_string(f) +
+                           " is not driven by its own PC's pad; ";
+                    break;
+                }
+            }
+        }
+    }
+    CHECK(upto >= cfg.frames - 2 * kWindow, "%s: compared only %d frames", name, upto);
+    CHECK(same_in, "%s: %s", name, why.c_str());
+    CHECK(same_game, "%s: %s", name, why.c_str());
+    CHECK(same_snap && snap_compared >= upto, "%s: %s (%d snapshot checksums compared)", name, why.c_str(),
+          snap_compared);
+    CHECK(markers, "%s: %s", name, why.c_str());
+    CHECK(a.rec.nreg.size() > 10 && a.rec.nreg[10] == 2, "%s: region hashes not passed to the session", name);
+
+    // Exact ownership at a fixed delay: the pad a PC handed in when frame f first ran is its player's input at f+d.
+    if (!cfg.adaptive) {
+        for (const Side* s : {&a, &b}) {
+            const Side& other = s == &a ? b : a;
+            bool exact = true;
+            Frame checked = 0;
+            for (Frame f = 0; f + cfg.delay < upto; ++f) {
+                const Input8& g = s->given[size_t(f)];
+                if (!(s->fin[size_t(f + cfg.delay)][size_t(s->index)] == g) ||
+                    !(other.fin[size_t(f + cfg.delay)][size_t(s->index)] == g)) {
+                    exact = false;
+                    CHECK(false, "%s: side %d pad of frame %d is not player %d's input at frame %d", name, s->index, f,
+                          s->index + 1, f + cfg.delay);
+                    break;
+                }
+                ++checked;
+            }
+            CHECK(exact && checked > 1000, "%s: side %d exact ownership (%d frames)", name, s->index, checked);
+        }
+    }
+    for (const Side* s : {&a, &b}) {
+        std::string w;
+        CHECK(OwnPositions(*s, Frame(s->game.w->frame), w), "%s: %s", name, w.c_str());
+        CHECK(s->flag_errors == 0, "%s: side %d: InResim() wrong on %llu frames", name, s->index,
+              (unsigned long long)s->flag_errors);
+        CHECK(s->wait_resim_set == 0, "%s: side %d: InResim() set while the guest was held", name, s->index);
+        CHECK(s->resume_errors == 0, "%s: side %d: %llu resumes with a wrong context", name, s->index,
+              (unsigned long long)s->resume_errors);
+        CHECK(s->frame_errors == 0, "%s: side %d: driver and game frame differ %llu times", name, s->index,
+              (unsigned long long)s->frame_errors);
+        const auto& st = s->drv->Stats();
+        CHECK(st.rewinds == s->rewinds_seen && st.resim_frames == s->resim_seen, "%s: side %d: stats disagree", name,
+              s->index);
+        const auto* ss = s->loop->GetSession();
+        CHECK(ss != nullptr && ss->Stats().resim_frames == st.resim_frames && ss->Stats().loads == st.rewinds,
+              "%s: side %d: session and driver counts differ", name, s->index);
+        CHECK(ss != nullptr && ss->FinalizedFrame() >= cfg.frames - 64, "%s: side %d: checksums finalized only to %d",
+              name, s->index, ss ? ss->FinalizedFrame() : -1);
+        // Presentation-only state is never restored and never advanced by a re-run: one count per frame.
+        CHECK(s->game.w->presented == s->game.w->frame, "%s: side %d: presented %llu for %u frames", name, s->index,
+              (unsigned long long)s->game.w->presented, s->game.w->frame);
+    }
+    const uint64_t rewinds = a.drv->Stats().rewinds + b.drv->Stats().rewinds;
+    const uint64_t resims = a.drv->Stats().resim_frames + b.drv->Stats().resim_frames;
+    if (cfg.link.delay_ms >= 60) {
+        CHECK(rewinds > 0 && resims > 0, "%s: no rewind at %.0f ms", name, cfg.link.delay_ms);
+    }
+    char key[96];
+    std::snprintf(key, sizeof key, "%s_rewinds", name);
+    RESULT(key, "%llu", (unsigned long long)rewinds);
+    std::snprintf(key, sizeof key, "%s_resim_frames", name);
+    RESULT(key, "%llu", (unsigned long long)resims);
+    std::snprintf(key, sizeof key, "%s_max_rewind_depth", name);
+    RESULT(key, "%d", std::max(a.drv->Stats().max_rewind_depth, b.drv->Stats().max_rewind_depth));
+    std::snprintf(key, sizeof key, "%s_frames_compared", name);
+    RESULT(key, "%d", upto);
+    std::snprintf(key, sizeof key, "%s_snapshot_saves", name);
+    RESULT(key, "%llu", (unsigned long long)(a.drv->Stats().saves + b.drv->Stats().saves));
+    std::snprintf(key, sizeof key, "%s_final_delay", name);
+    RESULT(key, "%d", a.loop->GetSession() ? a.loop->GetSession()->InputDelay() : -1);
+    std::printf("  %s: %d frames, %llu rewinds, %llu re-run frames, max depth %d, checksums equal %s, ownership %s\n",
+                name, upto, (unsigned long long)rewinds, (unsigned long long)resims,
+                std::max(a.drv->Stats().max_rewind_depth, b.drv->Stats().max_rewind_depth),
+                same_snap && same_game ? "yes" : "NO", markers ? "yes" : "NO");
+}
+
+Netcore::LinkParams Link(double d, double j, double loss) {
+    Netcore::LinkParams p;
+    p.delay_ms = d;
+    p.jitter_ms = j;
+    p.loss = loss;
+    return p;
+}
+
+// A refusal on side 1 ends the match on both PCs, with a plain reason here and the internal-error notice there.
+void Refusal(const char* name, Run cfg, const char* expect) {
+    cfg.name = name;
+    const Outcome o = Play(cfg);
+    const Side& a = *o.s[0];
+    const Side& b = *o.s[1];
+    CHECK(b.drv->Ended(), "%s: side 1 did not end (reached %d)", name, b.reached);
+    CHECK(std::strstr(b.drv->EndText().c_str(), expect) != nullptr, "%s: side 1 reason '%s'", name,
+          b.drv->EndText().c_str());
+    CHECK(b.loop->End().kind == Net::EndKind::Internal && b.loop->End().message == b.drv->EndText(),
+          "%s: side 1 loop end %s '%s'", name, Net::EndKindName(b.loop->End().kind), b.loop->End().message.c_str());
+    CHECK(a.loop->Ended(), "%s: side 0 still running", name);
+    CHECK(a.drv->Ended() || a.reached >= cfg.frames, "%s: side 0 driver did not end", name);
+    CHECK(!Resim::InResim(), "%s: InResim() left set after the end", name);
+    const std::string banned = std::string("roll") + "back"; // R-NET-02 wording
+    CHECK(b.drv->EndText().find(banned) == std::string::npos, "%s: wording", name);
+    std::printf("  %s: side 1 '%s' | side 0 '%s'\n", name, b.drv->EndText().c_str(), a.loop->End().message.c_str());
+}
+
+void ForcedDesync() {
+    Run cfg;
+    cfg.name = "desync_60ms";
+    cfg.link = Link(60, 10, 0.01);
+    cfg.seed = 9;
+    cfg.frames = 1500;
+    cfg.corrupt_at = 500;
+    const Outcome o = Play(cfg);
+    for (int i = 0; i < 2; ++i) {
+        const auto& e = o.s[i]->loop->End();
+        CHECK(e.kind == Net::EndKind::Desync && e.frame == 500, "desync: side %d ended %s at %d (%s)", i,
+              Net::EndKindName(e.kind), e.frame, e.message.c_str());
+    }
+    std::printf("  desync_60ms: side 0 '%s'\n", o.s[0]->loop->End().message.c_str());
+}
+
+void Units() {
+    uint64_t in[10];
+    for (int i = 0; i < 10; ++i)
+        in[i] = 0x1000u + uint64_t(i);
+    std::array<uint64_t, Netcore::kMaxRegions> out{};
+    CHECK(Resim::Driver::FoldRegions(in, 10, out) == Netcore::kMaxRegions, "fold count");
+    CHECK(out[0] == in[0] && out[6] == in[6] &&
+              out[7] == Netcore::HashCombine(Netcore::HashCombine(in[7], in[8]), in[9]),
+          "fold values");
+    CHECK(Resim::Driver::FoldRegions(in, 3, out) == 3 && out[2] == in[2] && out[3] == 0, "fold short");
+    for (const auto st : {Snapshot::Status::StackMismatch, Snapshot::Status::WorkerRaced,
+                          Snapshot::Status::WorkerNotParked, Snapshot::Status::FrameNotSaved}) {
+        const std::string t = Resim::Driver::RefusalText(st);
+        CHECK(t.rfind("Netplay stopped: ", 0) == 0 && t.find(std::string("roll") + "back") == std::string::npos,
+              "text '%s'", t.c_str());
+    }
+    CHECK(!Resim::InResim(), "InResim() set at start");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Check::Init(argc, argv);
+    Units();
+    {
+        Run r;
+        r.name = "link_0ms";
+        r.seed = 1;
+        Match(r);
+    }
+    {
+        Run r;
+        r.name = "link_60ms_10j_1loss";
+        r.link = Link(60, 10, 0.01);
+        r.seed = 2;
+        Match(r);
+    }
+    {
+        Run r;
+        r.name = "link_130ms_36j_2loss";
+        r.link = Link(130, 36, 0.02);
+        r.seed = 3;
+        Match(r);
+    }
+    {
+        Run r;
+        r.name = "link_130ms_adaptive";
+        r.link = Link(130, 36, 0.02);
+        r.seed = 4;
+        r.adaptive = true;
+        Match(r);
+    }
+    if (Check::g_long) {
+        for (uint64_t seed = 10; seed < 14; ++seed) {
+            Run r;
+            r.name = "long_100ms_3loss";
+            r.link = Link(100, 30, 0.03);
+            r.seed = seed;
+            r.frames = 6000;
+            Match(r);
+        }
+    }
+    {
+        Run r;
+        r.link = Link(130, 36, 0.02);
+        r.seed = 5;
+        r.frames = 2000;
+        r.stack_flip_from = 300;
+        Refusal("refuse_stack", r, "different place");
+    }
+    {
+        Run r;
+        r.link = Link(60, 10, 0.01);
+        r.seed = 6;
+        r.frames = 2000;
+        r.worker_busy_at = 400;
+        Refusal("refuse_worker", r, "still busy");
+    }
+    ForcedDesync();
+    return Check::Finish("resim_test");
+}

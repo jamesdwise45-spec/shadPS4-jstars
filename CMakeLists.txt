@@ -598,6 +598,124 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/telemetry.h
             src/jstars/frame_clock.cpp
             src/jstars/frame_clock.h
+            src/jstars/gfx/dds.cpp
+            src/jstars/gfx/dds.h
+            src/jstars/gfx/tex_budget.cpp
+            src/jstars/gfx/tex_budget.h
+            src/jstars/gfx/tex_formats.cpp
+            src/jstars/gfx/tex_formats.h
+            src/jstars/gfx/tex_key.cpp
+            src/jstars/gfx/tex_key.h
+            src/jstars/gfx/tex_pack.cpp
+            src/jstars/gfx/tex_pack.h
+            src/jstars/gfx/tex_replace.cpp
+            src/jstars/gfx/tex_replace.h
+            src/jstars/m0/m0.cpp
+            src/jstars/m0/m0.h
+            src/jstars/m0/m0_internal.h
+            src/jstars/m0/memdump.cpp
+            src/jstars/overlay/hub_art.cpp
+            src/jstars/overlay/hub_art.h
+            src/jstars/overlay/hub_controller.cpp
+            src/jstars/overlay/hub_controller.h
+            src/jstars/online/hub_model.h
+            src/jstars/profile/profile_store.cpp
+            src/jstars/profile/profile_store.h
+            src/jstars/overlay/hub_bridge.cpp
+            src/jstars/overlay/hub_bridge.h
+            src/jstars/overlay/hub_layer.cpp
+            src/jstars/overlay/hub_layer.h
+            src/jstars/overlay/hub_painter.cpp
+            src/jstars/overlay/hub_painter.h
+            src/jstars/assets/bytes.h
+            src/jstars/assets/containers.cpp
+            src/jstars/assets/containers.h
+            src/jstars/assets/cpk.cpp
+            src/jstars/assets/cpk.h
+            src/jstars/assets/hub_art_builder.cpp
+            src/jstars/assets/hub_art_builder.h
+            src/jstars/assets/hub_art_job.cpp
+            src/jstars/assets/hub_art_job.h
+            src/jstars/assets/hub_layout_data.h
+            src/jstars/assets/texture.cpp
+            src/jstars/assets/texture.h
+            src/jstars/mode/mode.cpp
+            src/jstars/mode/mode.h
+            src/jstars/mode/mode_runtime.cpp
+            src/jstars/launcher/game_check.cpp
+            src/jstars/launcher/game_check.h
+            src/jstars/launcher/launcher.h
+            src/jstars/launcher/launcher_app.cpp
+            src/jstars/launcher/launcher_model.cpp
+            src/jstars/launcher/launcher_model.h
+            src/jstars/launcher/launcher_session.cpp
+            src/jstars/launcher/launcher_session.h
+            src/jstars/launcher/launcher_settings.cpp
+            src/jstars/launcher/launcher_settings.h
+            src/jstars/snapshot/boundary.h
+            src/jstars/snapshot/boundary_thunk.cpp
+            src/jstars/snapshot/hash64.cpp
+            src/jstars/snapshot/hash64.h
+            src/jstars/snapshot/kobject_journal.cpp
+            src/jstars/snapshot/kobject_journal.h
+            src/jstars/snapshot/page_tracker.cpp
+            src/jstars/snapshot/page_tracker.h
+            src/jstars/snapshot/quiescence.cpp
+            src/jstars/snapshot/quiescence.h
+            src/jstars/snapshot/region_json.cpp
+            src/jstars/snapshot/region_set.cpp
+            src/jstars/snapshot/region_set.h
+            src/jstars/snapshot/session.cpp
+            src/jstars/snapshot/snapshot.h
+            src/jstars/snapshot/snapshot_engine.cpp
+            src/jstars/snapshot/snapshot_engine.h
+            src/jstars/snapshot/snapshot_types.h
+            src/jstars/snapshot/verify.cpp
+            src/jstars/snapshot/verify.h
+            src/jstars/snapshot/worker_pool.cpp
+            src/jstars/snapshot/worker_pool.h
+            src/jstars/resim/synctest_glue.cpp
+            src/jstars/resim/synctest_glue.h
+            src/jstars/resim/resim_driver.cpp
+            src/jstars/resim/resim_driver.h
+            src/jstars/resim/resim_link.cpp
+            src/jstars/resim/resim_link.h
+            src/jstars/resim/present_gate.cpp
+            src/jstars/resim/present_gate.h
+            src/jstars/net/address.h
+            src/jstars/net/game_link.cpp
+            src/jstars/net/game_link.h
+            src/jstars/net/handshake.cpp
+            src/jstars/net/handshake.h
+            src/jstars/net/host_loop.cpp
+            src/jstars/net/host_loop.h
+            src/jstars/net/join_code.cpp
+            src/jstars/net/join_code.h
+            src/jstars/net/udp_transport.cpp
+            src/jstars/net/udp_transport.h
+            src/jstars/netcore/delay_policy.cpp
+            src/jstars/netcore/delay_policy.h
+            src/jstars/netcore/hash.h
+            src/jstars/netcore/input_queue.cpp
+            src/jstars/netcore/input_queue.h
+            src/jstars/netcore/netcore.h
+            src/jstars/netcore/protocol.cpp
+            src/jstars/netcore/protocol.h
+            src/jstars/netcore/replay.cpp
+            src/jstars/netcore/replay.h
+            src/jstars/netcore/rng.h
+            src/jstars/netcore/session.cpp
+            src/jstars/netcore/session.h
+            src/jstars/netcore/sim_network.cpp
+            src/jstars/netcore/sim_network.h
+            src/jstars/netcore/spectator.cpp
+            src/jstars/netcore/spectator.h
+            src/jstars/netcore/synctest.cpp
+            src/jstars/netcore/synctest.h
+            src/jstars/netcore/time_sync.h
+            src/jstars/netcore/transport.h
+            src/jstars/netcore/types.h
+            src/jstars/netcore/wire.h
 )
 
 set(SYSTEM_GESTURE_LIB
@@ -1420,6 +1538,9 @@ target_link_libraries(shadps4 PRIVATE Freetype::Freetype)
 target_link_libraries(shadps4 PRIVATE libprotobuf)
 target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
 target_link_libraries(shadps4 PRIVATE zstd::libzstd)
+if (WIN32)
+    target_link_libraries(shadps4 PRIVATE ws2_32)
+endif()
 target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
 
 if (${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD")

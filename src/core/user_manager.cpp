@@ -297,7 +297,18 @@ Users UserManager::CreateDefaultUsers() {
             std::filesystem::create_directory(user_dir / "trophy");
             std::filesystem::create_directory(user_dir / "inputs");
             if (u.user_id == 1000) {
-                TransferOption user_choice = AskMigrationOption();
+                // Only ask when there is something in the old locations to move: a fresh
+                // install (or a test copy with its own user folder) has nothing, and the
+                // question would block startup until someone clicks it.
+                const auto user_root = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+                std::error_code ec;
+                const auto has_files = [&ec](const fs::path& dir) {
+                    return fs::exists(dir, ec) && !fs::is_empty(dir, ec);
+                };
+                const bool old_data = has_files(user_root / "savedata" / "1") ||
+                                      has_files(user_root / "game_data");
+                TransferOption user_choice =
+                    old_data ? AskMigrationOption() : TransferOption::Nothing;
                 CheckAndMigrateSaves(user_choice);
                 CheckAndMigrateTrophies(user_choice);
             }

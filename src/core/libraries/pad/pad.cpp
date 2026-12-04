@@ -18,6 +18,11 @@
 
 #include "jstars/pad_script.h"
 #include "jstars/frame_clock.h"
+#include "jstars/m0/m0.h"
+#include "jstars/overlay/hub_bridge.h"
+#include "jstars/net/game_link.h"
+#include "jstars/resim/resim_link.h"
+#include "jstars/resim/synctest_glue.h"
 #include "jstars/telemetry.h"
 
 namespace Libraries::Pad {
@@ -447,9 +452,60 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     const int ret_num = controller.ReadStates(states.data(), num);
     const int result = ProcessStates(pData, states.data(), ret_num);
     // Frame clock first, so a boundary read already sees the new frame number.
-    JStars::FrameClock::OnPadRead(handle);
+    const bool boundary = JStars::FrameClock::OnPadRead(handle);
+    if (boundary) {
+        JStars::Resim::NoteBoundary(); // synctest hook (no-op unless JSTARS_SYNCTEST is set)
+    }
     if (result > 0) {
         JStars::PadScript::Apply(handle, pData, result);
+        // The hub overlay reads the newest sample (real pad + scripted input) and, while open,
+        // the game gets a neutral pad for every sample of this read.
+        const int last = result - 1;
+        const u32 raw = static_cast<u32>(pData[last].buttons) |
+                        (last < ret_num ? static_cast<u32>(states[last].buttonsState) : 0u);
+        if (JStars::Overlay::Bridge::OnPadRead(raw)) {
+            for (int i = 0; i < result; ++i) {
+                pData[i].buttons = OrbisPadButtonDataOffset::Intercepted;
+                pData[i].leftStick = {128, 128};
+                pData[i].rightStick = {128, 128};
+                pData[i].analogButtons = {};
+                pData[i].touchData.touchNum = 0;
+            }
+        }
+    }
+    if (JStars::Net::GameLink::Enabled()) {
+        // Netplay (developer switch, off by default): both players' synchronized inputs.
+        auto& all = *Common::Singleton<GameControllers>::Instance();
+        int player = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (all[i] == &controller) {
+                player = i;
+                break;
+            }
+        }
+        const u32 before = result > 0 ? static_cast<u32>(pData[0].buttons) : 0u;
+        JStars::Net::GameLink::OnPadRead(player, boundary, pData, result);
+        // JSTARS_NETPLAY_TRACE=1: log every change of the buttons this read sees, before and
+        // after the netplay override (finds presses that never reach the game).
+        static const bool trace = [] {
+            const char* v = std::getenv("JSTARS_NETPLAY_TRACE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (trace && result > 0) {
+            static u32 last_before = 0, last_after = 0;
+            const u32 after = static_cast<u32>(pData[0].buttons);
+            if (before != last_before || after != last_after) {
+                LOG_INFO(Lib_Pad, "jstars netplay trace: frame {} handle {} player {} boundary {} "
+                                  "local {:#x} game {:#x} samples {}",
+                         JStars::FrameClock::Frame(), handle, player, boundary, before, after,
+                         result);
+                last_before = before;
+                last_after = after;
+            }
+        }
+    }
+    if (boundary) {
+        JStars::M0::OnBoundary();
     }
     JStars::Telemetry::OnPadRead();
     return result;
@@ -804,7 +860,13 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("WFIiSfXGUq8", "libScePad", 1, "libScePad", scePadOpenExt);
     LIB_FUNCTION("71E9e6n+2R8", "libScePad", 1, "libScePad", scePadOpenExt2);
     LIB_FUNCTION("DrUu8cPrje8", "libScePad", 1, "libScePad", scePadOutputReport);
-    LIB_FUNCTION("q1cHNfGycLI", "libScePad", 1, "libScePad", scePadRead);
+    if (JStars::Resim::Enabled()) {
+        JStars::Resim::RegisterPadRead(sym, reinterpret_cast<void*>(&scePadRead));
+    } else if (JStars::Resim::Link::Enabled()) {
+        JStars::Resim::Link::RegisterPadRead(sym, reinterpret_cast<void*>(&scePadRead));
+    } else {
+        LIB_FUNCTION("q1cHNfGycLI", "libScePad", 1, "libScePad", scePadRead);
+    }
     LIB_FUNCTION("fm1r2vv5+OU", "libScePad", 1, "libScePad", scePadReadBlasterForTracker);
     LIB_FUNCTION("QjwkT2Ycmew", "libScePad", 1, "libScePad", scePadReadExt);
     LIB_FUNCTION("2NhkFTRnXHk", "libScePad", 1, "libScePad", scePadReadForTracker);

@@ -11,6 +11,7 @@
 #include "common/hash.h"
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
+#include "jstars/gfx/tex_replace.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
@@ -927,7 +928,14 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += offset;
     }
 
+    // HD texture dump/replacement keys the upload; off unless JSTARS_TEX_DUMP or JSTARS_TEX_PACK is set.
+    const bool jstars_tex = JStars::Gfx::TexHooksActive() && JStars::Gfx::BeginUpload(image);
     runtime.UploadImage(&image, buffer, image_copies);
+    if (jstars_tex) {
+        JStars::Gfx::EndUpload(image,
+                               HashBackingMemory(image.info.guest_address, image.info.guest_size),
+                               runtime, scheduler);
+    }
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,

@@ -11,6 +11,7 @@
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/libs.h"
 #include "pthread.h"
+#include "jstars/m0/m0.h"
 
 namespace Libraries::Kernel {
 
@@ -224,6 +225,10 @@ public:
         }
     }
 
+    const std::string& Name() const {
+        return m_name;
+    }
+
 private:
     std::mutex m_mutex;
 
@@ -291,6 +296,7 @@ int PS4_SYSV_ABI sceKernelCreateEventFlag(OrbisKernelEventFlag* ef, const char* 
     }
 
     *ef = new EventFlagInternal(std::string(pName), thread_mode, queue_mode, initPattern);
+    JStars::M0::Count(JStars::M0::Ev::EventFlagCreate);
     return ORBIS_OK;
 }
 
@@ -300,6 +306,7 @@ int PS4_SYSV_ABI sceKernelDeleteEventFlag(OrbisKernelEventFlag ef) {
     }
 
     delete ef;
+    JStars::M0::Count(JStars::M0::Ev::EventFlagDestroy);
     return ORBIS_OK;
 }
 
@@ -391,6 +398,8 @@ int PS4_SYSV_ABI sceKernelPollEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
 int PS4_SYSV_ABI sceKernelWaitEventFlag(OrbisKernelEventFlag ef, u64 bitPattern, u32 waitMode,
                                         u64* pResultPat, OrbisKernelUseconds* pTimeout) {
     LOG_DEBUG(Kernel_Event, "called bitPattern = {:#x} waitMode = {:#x}", bitPattern, waitMode);
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::EventFlag,
+                                   ef != nullptr ? ef->Name().c_str() : nullptr);
     if (ef == nullptr) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }

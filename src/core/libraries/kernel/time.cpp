@@ -27,6 +27,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 #endif
+#include "jstars/m0/m0.h"
 
 namespace Libraries::Kernel {
 
@@ -55,11 +56,13 @@ u64 PS4_SYSV_ABI sceKernelGetCpuFrequency() {
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() {
+    JStars::M0::Count(JStars::M0::Ev::TimeProcess);
     // TODO: this timer should support suspends, so initial ptc needs to be updated on wake up
     return clock->GetTimeUS(initial_host_uptime);
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() {
+    JStars::M0::Count(JStars::M0::Ev::TimeCounter);
     return sceKernelReadTsc() - initial_ptc;
 }
 
@@ -68,6 +71,7 @@ u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() {
 }
 
 u64 PS4_SYSV_ABI sceKernelReadTsc() {
+    JStars::M0::Count(JStars::M0::Ev::TimeTsc);
     return Core::ScaleHostTsc(clock->GetUptime());
 }
 
@@ -78,6 +82,7 @@ static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTime
         return -1;
     }
     const auto duration = std::chrono::nanoseconds(rqtp->tv_sec * 1'000'000'000 + rqtp->tv_nsec);
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Sleep, nullptr);
     std::chrono::nanoseconds remain;
     const auto uninterrupted = Common::AccurateSleep(duration, &remain, interruptible);
     if (rmtp) {
@@ -135,6 +140,7 @@ s32 PS4_SYSV_ABI sceKernelSleep(u32 seconds) {
 }
 
 s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
+    JStars::M0::Count(JStars::M0::Ev::TimeClock);
     if (ts == nullptr) {
         SetPosixErrno(EFAULT);
         return -1;
@@ -420,6 +426,7 @@ s32 PS4_SYSV_ABI sceKernelClockGetres(const u32 clock_id, OrbisKernelTimespec* r
 }
 
 s32 PS4_SYSV_ABI posix_gettimeofday(OrbisKernelTimeval* tp, OrbisKernelTimezone* tz) {
+    JStars::M0::Count(JStars::M0::Ev::TimeOfDay);
 #ifdef _WIN64
     if (tp) {
         FILETIME filetime;

@@ -30,4 +30,18 @@ bool Enabled();
 // Applies active steps to `num` entries of pad data read for `handle`.
 void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num);
 
+// Gameplay frames since FRAMEZERO fired, or -1 before that (or without a script).
+s64 FramesSinceZero();
+// Netplay: time the game spent waiting for the other PC does not count, so scripted presses
+// still land on the screens they were written for.
+void PauseClock(double seconds);
+
+// JSTARS_ZERO_WATCH: FRAMEZERO arms (ZeroArmed), and the watcher in jstars/m0 calls
+// ZeroAtNextFrame when the watched guest value matches, so frame 0 is a game event, not a time.
+bool ZeroArmed();
+void ZeroAtNextFrame();
+
+// A MARK may carry extra words after its name: "dump" (memory dump at that frame boundary) and
+// "window" (per-frame dump window); both feed the netplay M0 probes (jstars/m0/m0.h).
+
 } // namespace JStars::PadScript

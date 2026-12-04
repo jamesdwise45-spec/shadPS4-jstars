@@ -1,0 +1,1059 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <array>
+#include <atomic>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <SDL3/SDL.h>
+#include <imgui.h>
+#include <nlohmann/json.hpp>
+#include <stb_image.h>
+
+#include "common/logging/log.h"
+#include "common/path_util.h"
+#include "core/emulator_settings.h"
+#include "imgui/big_picture/imgui_impl_sdl3_big_picture.h"
+#include "imgui/big_picture/imgui_impl_sdlrenderer3.h"
+#include "imgui/renderer/font_stack.h"
+#include "jstars/assets/hub_art_builder.h"
+#include "jstars/assets/hub_art_job.h"
+#include "jstars/launcher/game_check.h"
+#include "jstars/launcher/launcher.h"
+#include "jstars/launcher/launcher_model.h"
+#include "jstars/launcher/launcher_session.h"
+#include "jstars/launcher/launcher_settings.h"
+#include "jstars/mode/mode.h"
+#include "jstars/overlay/hub_art.h"
+#include "jstars/overlay/hub_painter.h"
+#include "sdl_window.h"
+
+namespace JStars::Launcher {
+
+namespace {
+
+namespace fs = std::filesystem;
+namespace Art = Overlay::Art;
+namespace HubPainter = Overlay::HubPainter;
+
+std::string Utf8(const fs::path& p) {
+    return Common::FS::PathToUTF8String(p);
+}
+
+fs::path FromUtf8(const std::string& s) {
+    return fs::path(std::u8string(s.begin(), s.end()));
+}
+
+bool Exists(const fs::path& p) {
+    std::error_code ec;
+    return fs::exists(p, ec);
+}
+
+std::optional<std::string> ReadText(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) {
+        return std::nullopt;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+bool WriteTextAtomic(const fs::path& p, const std::string& text) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    const fs::path tmp = p.parent_path() / (p.filename().u8string() + u8".tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        if (!out) {
+            return false;
+        }
+    }
+    fs::rename(tmp, p, ec);
+    return !ec;
+}
+
+void SetProcessEnv(const char* key, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(key, value.c_str());
+#else
+    setenv(key, value.c_str(), 1);
+#endif
+}
+
+std::string RandomId() {
+    std::random_device rd;
+    std::mt19937_64 gen((static_cast<std::uint64_t>(rd()) << 32) ^ rd());
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string s;
+    std::uint64_t v = gen();
+    for (int i = 0; i < 16; ++i) {
+        s.push_back(kHex[(v >> (4 * i)) & 15]);
+    }
+    return s;
+}
+
+double Now() {
+    return static_cast<double>(SDL_GetTicks()) / 1000.0;
+}
+
+// ---- the art's images as SDL textures (this window has no Vulkan renderer) ---------------------
+
+SDL_Renderer* g_renderer = nullptr;
+std::vector<SDL_Texture*> g_textures;
+
+Art::Image LoadSdlImage(const fs::path& png) {
+    std::ifstream in(png, std::ios::binary);
+    if (!in || g_renderer == nullptr) {
+        LOG_WARNING(Frontend, "jstars launcher: art image missing: {}", Utf8(png.filename()));
+        return {};
+    }
+    const std::vector<unsigned char> data((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+    int w = 0, h = 0;
+    unsigned char* px = stbi_load_from_memory(data.data(), static_cast<int>(data.size()), &w, &h,
+                                              nullptr, 4);
+    if (px == nullptr) {
+        LOG_WARNING(Frontend, "jstars launcher: art image unreadable: {}", Utf8(png.filename()));
+        return {};
+    }
+    SDL_Texture* t =
+        SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
+    if (t != nullptr) {
+        SDL_UpdateTexture(t, nullptr, px, w * 4);
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
+        g_textures.push_back(t);
+    }
+    stbi_image_free(px);
+    if (t == nullptr) {
+        return {};
+    }
+    return Art::Image{reinterpret_cast<ImTextureID>(t), static_cast<unsigned>(w),
+                      static_cast<unsigned>(h)};
+}
+
+// ---- the plain look (before the game's art and font exist) --------------------------------------
+
+constexpr ImU32 kBg = IM_COL32(10, 10, 14, 255);
+constexpr ImU32 kText = IM_COL32(240, 240, 240, 255);
+constexpr ImU32 kDim = IM_COL32(150, 150, 160, 255);
+constexpr ImU32 kGold = IM_COL32(255, 204, 0, 255);
+
+class Plain {
+public:
+    Plain() : dl_(ImGui::GetForegroundDrawList()), font_(ImGui::GetFont()), k_(Art::Scale()) {
+        dl_->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, kBg);
+    }
+    // Text at design (x, y) top; returns its height in design pixels.
+    float Text(const std::string& t, float x, float y, float size, ImU32 col, float align = 0.0f,
+               float wrap = 0.0f) {
+        if (t.empty()) {
+            return 0.0f;
+        }
+        const float sz = size * k_, ww = wrap * k_;
+        const ImVec2 ts = font_->CalcTextSizeA(sz, FLT_MAX, ww, t.c_str());
+        ImVec2 p = Art::ToScreen(ImVec2(x, y));
+        p.x -= ts.x * align;
+        dl_->AddText(font_, sz, p, col, t.c_str(), nullptr, ww);
+        return ts.y / k_;
+    }
+    void Box(float x0, float y0, float x1, float y1, ImU32 col) {
+        dl_->AddRectFilled(Art::ToScreen(ImVec2(x0, y0)), Art::ToScreen(ImVec2(x1, y1)), col);
+    }
+    void Frame(float x0, float y0, float x1, float y1, ImU32 col, float px) {
+        dl_->AddRect(Art::ToScreen(ImVec2(x0, y0)), Art::ToScreen(ImVec2(x1, y1)), col, 0.0f, 0,
+                     px * k_);
+    }
+    std::array<float, 4> Screen(float x0, float y0, float x1, float y1) const {
+        const ImVec2 a = Art::ToScreen(ImVec2(x0, y0)), b = Art::ToScreen(ImVec2(x1, y1));
+        return {a.x, a.y, b.x, b.y};
+    }
+    void Clip(float x0, float y0, float x1, float y1) {
+        dl_->PushClipRect(Art::ToScreen(ImVec2(x0, y0)), Art::ToScreen(ImVec2(x1, y1)), true);
+    }
+    void Unclip() {
+        dl_->PopClipRect();
+    }
+    // An indeterminate progress bar.
+    void Bar(float x, float y, float w, double t) {
+        Box(x, y, x + w, y + 10, IM_COL32(50, 50, 60, 255));
+        const float seg = w * 0.2f;
+        const float pos = static_cast<float>(std::fmod(t * 0.5, 1.0)) * (w + seg) - seg;
+        Box(x + std::max(0.0f, pos), y, x + std::min(w, pos + seg), y + 10, kGold);
+    }
+
+private:
+    ImDrawList* dl_;
+    ImFont* font_;
+    float k_;
+};
+
+std::string KeyName(const std::string& icon) {
+    if (icon == "pad_cross") {
+        return "Enter";
+    }
+    if (icon == "pad_circle") {
+        return "Esc";
+    }
+    if (icon == "pad_left") {
+        return "Left";
+    }
+    if (icon == "pad_right") {
+        return "Right";
+    }
+    return icon;
+}
+
+// ---- the app ---------------------------------------------------------------------------------
+
+struct BundleResult {
+    std::string path, error;
+};
+
+class App {
+public:
+    int Run(const char* argv0);
+
+private:
+    void LoadState(const char* argv0);
+    void OnEvent(const SDL_Event& e);
+    void Press(Input in, bool repeatable);
+    void Handle(Action a);
+    void PollJobs();
+    void EnsureArt();
+    void Paint();
+    void PaintPlain(const View& v);
+    void PaintPreparing();
+    void Save();
+    void ShowPicker();
+    void StartCheck(const std::string& picked_utf8);
+    void StartGame();
+    void WaitForGame();
+    void OnGameExit(int code);
+    void StartBundle();
+    void RebuildArt();
+    void ToggleFullscreen();
+    void OpenPads();
+    void ClosePads();
+    static void SDLCALL OnPicked(void* userdata, const char* const* files, int filter);
+
+    // paths and settings
+    fs::path root_, user_, settings_path_, art_dir_, exe_;
+    bool art_env_ = false;
+    std::string settings_text_;
+    std::unique_ptr<Model> model_;
+    bool quit_ = false;
+    // window
+    SDL_Window* window_ = nullptr;
+    SDL_Renderer* renderer_ = nullptr;
+    std::vector<SDL_Gamepad*> pads_;
+    // input
+    struct Held {
+        std::optional<Input> in;
+        double next = 0.0;
+    } held_;
+    int stick_x_ = 0, stick_y_ = 0;
+    HubPainter::PageHits hits_;
+    // art
+    bool art_started_ = false, art_running_ = false;
+    double art_t0_ = 0.0;
+    // folder picker (its callback may come on another thread)
+    std::mutex pick_mutex_;
+    bool pick_done_ = false;
+    std::optional<std::string> picked_;
+    std::future<std::pair<std::string, GameCheck>> check_;
+    // bundle
+    std::thread bundle_thread_;
+    std::atomic<bool> bundle_done_{false};
+    BundleResult bundle_result_;
+    // the game
+    SDL_Process* game_ = nullptr;
+    Session::Info session_;
+    fs::path session_dir_;
+    fs::file_time_type session_since_{};
+};
+
+void SDLCALL App::OnPicked(void* userdata, const char* const* files, int) {
+    auto* app = static_cast<App*>(userdata);
+    std::scoped_lock lk{app->pick_mutex_};
+    if (files != nullptr && files[0] != nullptr) {
+        app->picked_ = std::string(files[0]);
+    }
+    app->pick_done_ = true;
+}
+
+void App::LoadState(const char* argv0) {
+    root_ = fs::current_path();
+    user_ = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+    settings_path_ = user_ / "jstars" / "launcher.json";
+    std::error_code ec;
+    fs::create_directories(user_ / "jstars", ec);
+    if (const char* v = std::getenv("JSTARS_ART_DIR"); v != nullptr && *v != '\0') {
+        art_dir_ = fs::path(v);
+        art_env_ = true;
+    } else {
+        art_dir_ = user_ / "jstars" / "art";
+    }
+    // the exe to start for Play (argv[0] may be relative or lack .exe)
+    fs::path name = fs::path(argv0 != nullptr ? argv0 : "shadps4").filename();
+#ifdef _WIN32
+    if (!name.has_extension()) {
+        name += ".exe";
+    }
+#endif
+    const char* base = SDL_GetBasePath();
+    exe_ = base != nullptr ? FromUtf8(base) / name : fs::absolute(fs::path(argv0 ? argv0 : ""), ec);
+
+    settings_text_ = ReadText(settings_path_).value_or(std::string());
+    std::string note;
+    Settings s = ParseSettings(settings_text_, &note);
+    if (!note.empty()) {
+        LOG_WARNING(Frontend, "jstars launcher: {}", note);
+    }
+    bool folder_gone = false;
+    if (!s.game_dir.empty() && !Exists(FromUtf8(s.game_dir) / "eboot.bin")) {
+        s.game_dir.clear();
+        folder_gone = true;
+    }
+    ModelConfig c;
+    c.fullscreen = EmulatorSettings.IsFullScreen();
+    std::string flavor = "dev";
+    c.build_label = "dev";
+    if (const auto b = ReadText(root_ / "BUILD.json")) {
+        const auto j = nlohmann::json::parse(*b, nullptr, false);
+        if (j.is_object()) {
+            flavor = j.value("flavor", flavor);
+            c.build_label = j.value("build_id", c.build_label);
+        }
+    }
+    c.online_available = flavor != "tb0";
+    model_ = std::make_unique<Model>(s, c);
+    if (folder_gone) {
+        model_->Notice("The game folder chosen before can't be found. Choose it again.");
+    }
+    LOG_INFO(Frontend, "jstars launcher: started (build {}, mode {}, online {}, game folder {})",
+             c.build_label, Mode::Name(s.mode), s.online ? "on" : "off",
+             s.game_dir.empty() ? "not set" : "set");
+}
+
+void App::OpenPads() {
+    int n = 0;
+    if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
+        for (int i = 0; i < n; ++i) {
+            if (SDL_Gamepad* g = SDL_OpenGamepad(ids[i])) {
+                pads_.push_back(g);
+            }
+        }
+        SDL_free(ids);
+    }
+}
+
+void App::ClosePads() {
+    for (SDL_Gamepad* g : pads_) {
+        SDL_CloseGamepad(g);
+    }
+    pads_.clear();
+}
+
+void App::Press(Input in, bool repeatable) {
+    Handle(model_->Feed(in));
+    held_.in = repeatable ? std::optional<Input>(in) : std::nullopt;
+    held_.next = Now() + 0.40;
+}
+
+void App::OnEvent(const SDL_Event& e) {
+    const bool blocked = art_running_; // the preparing screen takes no input
+    switch (e.type) {
+    case SDL_EVENT_QUIT:
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        quit_ = true;
+        return;
+    case SDL_EVENT_GAMEPAD_ADDED:
+        if (SDL_Gamepad* g = SDL_OpenGamepad(e.gdevice.which)) {
+            pads_.push_back(g);
+        }
+        return;
+    default:
+        break;
+    }
+    if (blocked) {
+        return;
+    }
+    switch (e.type) {
+    case SDL_EVENT_KEY_DOWN:
+        switch (e.key.key) {
+        case SDLK_UP:
+            Handle(model_->Feed(Input::Up));
+            break;
+        case SDLK_DOWN:
+            Handle(model_->Feed(Input::Down));
+            break;
+        case SDLK_LEFT:
+            Handle(model_->Feed(Input::Left));
+            break;
+        case SDLK_RIGHT:
+            Handle(model_->Feed(Input::Right));
+            break;
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER:
+        case SDLK_SPACE:
+            if (!e.key.repeat) {
+                Handle(model_->Feed(Input::Confirm));
+            }
+            break;
+        case SDLK_ESCAPE:
+        case SDLK_BACKSPACE:
+            if (!e.key.repeat) {
+                Handle(model_->Feed(Input::Back));
+            }
+            break;
+        default:
+            break;
+        }
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        switch (e.gbutton.button) {
+        case SDL_GAMEPAD_BUTTON_DPAD_UP:
+            Press(Input::Up, true);
+            break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+            Press(Input::Down, true);
+            break;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+            Press(Input::Left, true);
+            break;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+            Press(Input::Right, true);
+            break;
+        case SDL_GAMEPAD_BUTTON_SOUTH:
+        case SDL_GAMEPAD_BUTTON_START:
+            Press(Input::Confirm, false);
+            break;
+        case SDL_GAMEPAD_BUTTON_EAST:
+            Press(Input::Back, false);
+            break;
+        default:
+            break;
+        }
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        held_.in.reset();
+        break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        const bool y = e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY;
+        if (!y && e.gaxis.axis != SDL_GAMEPAD_AXIS_LEFTX) {
+            break;
+        }
+        int& cur = y ? stick_y_ : stick_x_;
+        const int v = e.gaxis.value;
+        const int d = v < -20000 ? -1 : v > 20000 ? 1 : (v > -10000 && v < 10000) ? 0 : cur;
+        if (d != cur) {
+            cur = d;
+            if (d == 0) {
+                held_.in.reset();
+            } else {
+                Press(y ? (d < 0 ? Input::Up : Input::Down) : (d < 0 ? Input::Left : Input::Right),
+                      true);
+            }
+        }
+        break;
+    }
+    case SDL_EVENT_MOUSE_MOTION:
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+        const float mx = e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x;
+        const float my = e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.y : e.button.y;
+        const auto inside = [&](const std::array<float, 4>& r) {
+            return mx >= r[0] && mx < r[2] && my >= r[1] && my < r[3];
+        };
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_RIGHT) {
+            Handle(model_->Feed(Input::Back));
+            break;
+        }
+        const bool click =
+            e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT;
+        for (size_t i = 0; i < hits_.buttons.size(); ++i) {
+            if (inside(hits_.buttons[i])) {
+                if (click) {
+                    Handle(model_->ClickButton(static_cast<int>(i)));
+                } else {
+                    model_->PointButton(static_cast<int>(i));
+                }
+                return;
+            }
+        }
+        for (size_t i = 0; i < hits_.rows.size(); ++i) {
+            if (inside(hits_.rows[i])) {
+                if (click) {
+                    Handle(model_->Click(static_cast<int>(i)));
+                } else {
+                    model_->Point(static_cast<int>(i));
+                }
+                return;
+            }
+        }
+        break;
+    }
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (e.wheel.y != 0.0f) {
+            Handle(model_->Feed(e.wheel.y > 0.0f ? Input::Up : Input::Down));
+        }
+        break;
+    case SDL_EVENT_DROP_FILE:
+        if (e.drop.data != nullptr && !model_->Busy() && model_->GetDialog() == DialogKind::None) {
+            StartCheck(e.drop.data);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void App::Handle(Action a) {
+    switch (a) {
+    case Action::None:
+        break;
+    case Action::Play:
+        StartGame();
+        break;
+    case Action::PickFolder:
+        ShowPicker();
+        break;
+    case Action::SaveSettings:
+        Save();
+        break;
+    case Action::MakeBundle:
+        StartBundle();
+        break;
+    case Action::RebuildArt:
+        RebuildArt();
+        break;
+    case Action::ToggleFullscreen:
+        ToggleFullscreen();
+        break;
+    case Action::Quit:
+        quit_ = true;
+        break;
+    }
+}
+
+void App::Save() {
+    const auto& s = model_->GetSettings();
+    const std::string text = DumpSettings(s, settings_text_);
+    if (WriteTextAtomic(settings_path_, text)) {
+        settings_text_ = text;
+    } else {
+        model_->Notice("The settings could not be saved. Is this folder read-only?");
+        LOG_ERROR(Frontend, "jstars launcher: could not write launcher.json");
+    }
+    // Online is the emulator's own network switch: off keeps every socket on 127.0.0.1.
+    if (EmulatorSettings.IsConnectedToNetwork() != s.online) {
+        EmulatorSettings.SetConnectedToNetwork(s.online);
+        EmulatorSettings.Save();
+    }
+}
+
+void App::ToggleFullscreen() {
+    const bool on = !EmulatorSettings.IsFullScreen();
+    EmulatorSettings.SetFullScreen(on);
+    EmulatorSettings.Save();
+    SDL_SetWindowFullscreen(window_, on);
+    model_->SetFullscreen(on);
+}
+
+void App::ShowPicker() {
+    {
+        std::scoped_lock lk{pick_mutex_};
+        pick_done_ = false;
+        picked_.reset();
+    }
+    model_->SetBusy("Choose your game folder in the window that opened.");
+    const std::string where = model_->GetSettings().game_dir;
+    SDL_ShowOpenFolderDialog(OnPicked, this, window_, where.empty() ? nullptr : where.c_str(),
+                             false);
+}
+
+void App::StartCheck(const std::string& picked) {
+    model_->SetBusy("Checking the game folder (reads a few files, copies nothing)...");
+    check_ = std::async(std::launch::async, [p = FromUtf8(picked)] {
+        const fs::path dir = ResolveGameFolder(p);
+        return std::make_pair(Utf8(dir), CheckGame(dir));
+    });
+}
+
+void App::PollJobs() {
+    {
+        std::optional<std::string> picked;
+        bool done = false;
+        {
+            std::scoped_lock lk{pick_mutex_};
+            if (pick_done_) {
+                done = true;
+                pick_done_ = false;
+                picked = std::move(picked_);
+            }
+        }
+        if (done) {
+            if (picked) {
+                StartCheck(*picked);
+            } else {
+                model_->FolderCancelled();
+            }
+        }
+    }
+    if (check_.valid() &&
+        check_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        const auto [dir, chk] = check_.get();
+        LOG_INFO(Frontend, "jstars launcher: game folder check: {} ({} problems, {} warnings, eboot known {})",
+                 chk.ok ? "ok" : "refused", chk.problems.size(), chk.warnings.size(), chk.eboot_known);
+        Handle(model_->FolderChecked(dir, chk));
+    }
+    if (bundle_done_.exchange(false)) {
+        if (bundle_thread_.joinable()) {
+            bundle_thread_.join();
+        }
+        model_->BundleMade(bundle_result_.path, bundle_result_.error);
+    }
+    if (held_.in && Now() >= held_.next) {
+        Handle(model_->Feed(*held_.in));
+        held_.next = Now() + 0.12;
+    }
+}
+
+void App::EnsureArt() {
+    if (!art_started_) {
+        bool have = false;
+        try {
+            have = Exists(art_dir_ / "manifest.json") &&
+                   (art_env_ || !Assets::NeedsBuild(art_dir_));
+        } catch (const std::exception&) {
+            have = false;
+        }
+        const auto& s = model_->GetSettings();
+        if (!have && s.game_dir.empty()) {
+            return; // the art is made from the game folder: wait for it
+        }
+        if (!s.game_dir.empty()) {
+            SetProcessEnv("JSTARS_GAME_DIR", s.game_dir);
+        }
+        art_started_ = true;
+        art_t0_ = Now();
+        Art::Load(); // starts the build when the folder is missing or old
+        art_running_ = Assets::HubArtJob::StartIfNeeded(art_dir_, art_env_);
+        if (art_running_) {
+            LOG_INFO(Frontend, "jstars launcher: preparing the menu art from the game copy");
+        }
+        return;
+    }
+    if (art_running_) {
+        art_running_ = Assets::HubArtJob::StartIfNeeded(art_dir_, art_env_);
+        if (art_running_) {
+            return;
+        }
+        Art::Load(); // reads the new folder
+        LOG_INFO(Frontend, "jstars launcher: menu art ready after {:.1f} s: {}", Now() - art_t0_,
+                 Art::HasManifest() ? "yes" : "no");
+        if (Art::HasManifest() && !model_->GetSettings().art_built) {
+            model_->SetArtBuilt(true);
+            Save();
+        }
+        return;
+    }
+    Art::Load();
+}
+
+void App::Paint() {
+    hits_ = {};
+    if (art_running_) {
+        PaintPreparing();
+        return;
+    }
+    const View v = model_->BuildView();
+    if (art_started_ && Art::HasManifest() && HubPainter::Ready() && Art::FontReady()) {
+        HubPainter::PageView pv;
+        pv.key = v.key;
+        pv.title = v.title;
+        pv.status = v.status;
+        pv.body = v.body;
+        for (const auto& r : v.rows) {
+            pv.rows.push_back(HubPainter::PageRow{r.label, r.value, r.focused, r.enabled});
+        }
+        pv.help = v.help;
+        pv.notice = v.notice;
+        pv.dialog = v.dialog != DialogKind::None;
+        pv.dialog_title = v.dialog_title;
+        pv.dialog_text = v.dialog_text;
+        for (const auto& b : v.buttons) {
+            pv.dialog_buttons.push_back(HubPainter::NetplayButton{b.label, b.focused});
+        }
+        pv.busy = v.busy;
+        for (const auto& g : v.guide) {
+            pv.guide.push_back(HubPainter::PageGuide{g.icons, g.label});
+        }
+        HubPainter::PaintPage(pv, ImGui::GetTime(), &hits_);
+        return;
+    }
+    PaintPlain(v);
+}
+
+void App::PaintPlain(const View& v) {
+    Plain p;
+    p.Text(v.title, 120, 60, 64, kText);
+    p.Text(v.status, 1800, 80, 30, kDim, 1.0f);
+    p.Box(120, 150, 1800, 154, kGold);
+    float y = 200;
+    if (!v.body.empty()) {
+        y += p.Text(v.body, 120, y, 36, kText, 0.0f, 1680) + 50;
+    }
+    const bool dialog = v.dialog != DialogKind::None;
+    for (const auto& r : v.rows) {
+        if (r.focused) {
+            p.Box(160, y, 1760, y + 70, IM_COL32(255, 204, 0, 45));
+            p.Box(160, y, 168, y + 70, kGold);
+        }
+        p.Text(r.label, 200, y + 12, 40, r.enabled ? (r.focused ? kGold : kText) : kDim);
+        if (!r.value.empty()) {
+            p.Clip(1000, y, 1740, y + 70);
+            p.Text(r.value, 1000, y + 12, 40, r.focused ? kText : kDim);
+            p.Unclip();
+        }
+        if (!dialog) {
+            hits_.rows.push_back(p.Screen(160, y, 1760, y + 70));
+        }
+        y += 82;
+    }
+    if (!v.help.empty()) {
+        p.Text(v.help, 120, 950, 32, v.notice ? kGold : kDim, 0.0f, 1680);
+    }
+    std::string guide;
+    for (const auto& g : v.guide) {
+        std::string keys;
+        for (const auto& ic : g.icons) {
+            keys += (keys.empty() ? "" : "/") + KeyName(ic);
+        }
+        guide += (guide.empty() ? "" : "     ") + std::string("[") + keys + "] " + g.label;
+    }
+    p.Text(guide, 1800, 1010, 28, kDim, 1.0f);
+    if (dialog) {
+        p.Box(0, 0, 1920, 1080, IM_COL32(0, 0, 0, 170));
+        p.Box(360, 260, 1560, 820, IM_COL32(24, 24, 30, 255));
+        p.Frame(360, 260, 1560, 820, kGold, 3);
+        p.Text(v.dialog_title, 960, 300, 46, kGold, 0.5f);
+        float ty = 390;
+        for (const auto& para : v.dialog_text) {
+            ty += p.Text(para, 420, ty, 32, kText, 0.0f, 1080) + 14;
+        }
+        const float bw = 380, bh = 70, gap = 40;
+        const float n = static_cast<float>(v.buttons.size());
+        float bx = 960 - (n * bw + (n - 1) * gap) / 2;
+        for (const auto& b : v.buttons) {
+            p.Box(bx, 710, bx + bw, 710 + bh, b.focused ? IM_COL32(255, 204, 0, 90) : IM_COL32(50, 50, 60, 255));
+            if (b.focused) {
+                p.Frame(bx, 710, bx + bw, 710 + bh, kGold, 2);
+            }
+            p.Text(b.label, bx + bw / 2, 724, 34, kText, 0.5f);
+            hits_.buttons.push_back(p.Screen(bx, 710, bx + bw, 710 + bh));
+            bx += bw + gap;
+        }
+    }
+    if (!v.busy.empty()) {
+        p.Box(0, 0, 1920, 1080, IM_COL32(0, 0, 0, 170));
+        p.Box(460, 430, 1460, 650, IM_COL32(24, 24, 30, 255));
+        p.Text(v.busy, 960, 470, 34, kText, 0.5f);
+        p.Bar(560, 590, 800, ImGui::GetTime());
+    }
+}
+
+void App::PaintPreparing() {
+    Plain p;
+    p.Text("Preparing the menu art", 120, 60, 64, kText);
+    p.Box(120, 150, 1800, 154, kGold);
+    p.Text("The menus are drawn with the game's own art, made from your own game copy. This "
+           "happens once and takes about a minute. Nothing is copied out of your game folder "
+           "and nothing is downloaded.",
+           120, 220, 36, kText, 0.0f, 1680);
+    const int secs = static_cast<int>(Now() - art_t0_);
+    p.Bar(120, 520, 1680, ImGui::GetTime());
+    p.Text(std::to_string(secs) + " s", 1800, 550, 32, kDim, 1.0f);
+}
+
+void App::StartGame() {
+    const Settings& s = model_->GetSettings();
+    const fs::path game_dir = FromUtf8(s.game_dir);
+    const fs::path eboot = game_dir / "eboot.bin";
+    if (!Exists(eboot)) {
+        model_->Notice("eboot.bin is missing from the game folder. Choose the folder again.");
+        return;
+    }
+    if (!Exists(exe_)) {
+        model_->Notice("shadps4.exe is missing from this folder. Unzip the whole download again.");
+        return;
+    }
+    const auto sessions = user_ / "jstars" / "sessions";
+    session_ = {};
+    session_.id = RandomId();
+    session_.started = Session::Clock::now();
+    session_.online = s.online;
+    session_.record_perf = s.record_perf;
+    session_.mode = Mode::Key(s.mode);
+    session_dir_ = sessions / Session::Stamp(session_.started);
+    std::error_code ec;
+    fs::create_directories(session_dir_, ec);
+    session_since_ = fs::file_time_type::clock::now();
+
+    SDL_Environment* env = SDL_CreateEnvironment(true);
+    SDL_SetEnvironmentVariable(env, "JSTARS_SESSION_DIR", Utf8(session_dir_).c_str(), true);
+    if (s.record_perf) {
+        SDL_SetEnvironmentVariable(env, "JSTARS_PERF_FILE", Utf8(session_dir_ / "perf.csv").c_str(),
+                                   true);
+    } else {
+        SDL_UnsetEnvironmentVariable(env, "JSTARS_PERF_FILE");
+    }
+    if (s.online) {
+        SDL_SetEnvironmentVariable(env, "JSTARS_HUB", "1", true);
+    } else {
+        SDL_UnsetEnvironmentVariable(env, "JSTARS_HUB");
+    }
+    SDL_SetEnvironmentVariable(env, "JSTARS_MODE", Mode::Key(s.mode), true);
+    SDL_SetEnvironmentVariable(env, "JSTARS_GAME_DIR", s.game_dir.c_str(), true);
+    SDL_UnsetEnvironmentVariable(env, "JSTARS_LAUNCHER");
+
+    const std::string exe = Utf8(exe_), eb = Utf8(eboot), cwd = Utf8(root_);
+    const char* args[] = {exe.c_str(), "-g", eb.c_str(), nullptr};
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, const_cast<char**>(args));
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ENVIRONMENT_POINTER, env);
+    SDL_SetStringProperty(props, SDL_PROP_PROCESS_CREATE_WORKING_DIRECTORY_STRING, cwd.c_str());
+    // The game opens the pads itself; the launcher lets go of them while it runs.
+    ClosePads();
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    game_ = SDL_CreateProcessWithProperties(props);
+    SDL_DestroyProperties(props);
+    SDL_DestroyEnvironment(env);
+    if (game_ == nullptr) {
+        LOG_ERROR(Frontend, "jstars launcher: the game could not start: {}", SDL_GetError());
+        model_->Notice(std::string("The game could not start: ") + SDL_GetError());
+        SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+        OpenPads();
+        return;
+    }
+    LOG_INFO(Frontend, "jstars launcher: game started (session {}, mode {}, online {})", session_.id,
+             session_.mode, s.online ? "on" : "off");
+    SDL_HideWindow(window_);
+    held_.in.reset();
+    stick_x_ = stick_y_ = 0;
+}
+
+void App::WaitForGame() {
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        // the window is hidden; nothing to do until the game ends
+    }
+    int code = 0;
+    if (!SDL_WaitProcess(game_, false, &code)) {
+        SDL_Delay(100);
+        return;
+    }
+    SDL_DestroyProcess(game_);
+    game_ = nullptr;
+    OnGameExit(code);
+}
+
+void App::OnGameExit(int code) {
+    session_.ended = Session::Clock::now();
+    session_.exit_code = code;
+    const int logs = Session::CollectLogs(Common::FS::GetUserPath(Common::FS::PathType::LogDir),
+                                          session_dir_, session_since_);
+    WriteTextAtomic(session_dir_ / "session.json", Session::InfoJson(session_));
+    Session::Prune(user_ / "jstars" / "sessions", model_->GetSettings().keep_sessions);
+    LOG_INFO(Frontend, "jstars launcher: game ended, exit {} ({} log files kept)",
+             Session::ExitHex(session_.exit_code), logs);
+    SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+    OpenPads();
+    SDL_ShowWindow(window_);
+    SDL_RaiseWindow(window_);
+    model_->GameEnded(session_.Crashed(), Session::ExitHex(session_.exit_code));
+}
+
+void App::StartBundle() {
+    const fs::path script = root_ / "tools" / "bundle" / "New-SupportBundle.ps1";
+    if (!Exists(script)) {
+        model_->BundleMade("", "The bundle tool is missing from this folder. Unzip the whole "
+                               "download again.");
+        return;
+    }
+    if (bundle_thread_.joinable()) {
+        return;
+    }
+    model_->SetBusy("Making a support bundle...");
+    bundle_thread_ = std::thread([this, script] {
+        const std::string s = Utf8(script), r = Utf8(root_);
+        const char* args[] = {"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                              s.c_str(),    "-Root",      r.c_str(),          nullptr};
+        BundleResult out;
+        SDL_Process* p = SDL_CreateProcess(args, true);
+        if (p == nullptr) {
+            out.error = std::string("The bundle tool could not start: ") + SDL_GetError();
+        } else {
+            SDL_CloseIO(SDL_GetProcessInput(p));
+            size_t n = 0;
+            int code = -1;
+            void* data = SDL_ReadProcess(p, &n, &code);
+            std::string text;
+            if (data != nullptr) {
+                text.assign(static_cast<const char*>(data), n);
+                SDL_free(data);
+            }
+            SDL_DestroyProcess(p);
+            out.path = Session::BundlePathFromOutput(text);
+            if (out.path.empty()) {
+                out.error = code == 0 ? "The bundle tool did not say where it saved the bundle."
+                                      : "The bundle tool stopped with code " + std::to_string(code) +
+                                            ".";
+            }
+        }
+        bundle_result_ = std::move(out);
+        bundle_done_.store(true);
+    });
+}
+
+void App::RebuildArt() {
+    if (art_env_) {
+        model_->Notice("The art folder is set by JSTARS_ART_DIR; rebuild it there.");
+        return;
+    }
+    std::error_code ec;
+    fs::remove(art_dir_ / "manifest.json", ec);
+    model_->SetArtBuilt(false);
+    Save();
+    // The art is built once per process: start a fresh launcher to build it again.
+    const std::string exe = Utf8(exe_);
+    const char* args[] = {exe.c_str(), "--launcher", nullptr};
+    if (SDL_Process* p = SDL_CreateProcess(args, false)) {
+        SDL_DestroyProcess(p); // does not stop it
+        quit_ = true;
+    } else {
+        model_->Notice("The menu art is rebuilt the next time the launcher starts.");
+    }
+}
+
+int App::Run(const char* argv0) {
+    // its own log file: the game, a second process, writes shadps4.log and the game's log
+    Common::Log::Switch("jstars_launcher.log", false);
+    LoadState(argv0);
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+        LOG_ERROR(Frontend, "jstars launcher: SDL could not start: {}", SDL_GetError());
+        return 1;
+    }
+    window_ = SDL_CreateWindow("J-Stars Victory VS+", 1280, 720,
+                               SDL_WINDOW_RESIZABLE |
+                                   (EmulatorSettings.IsFullScreen() ? SDL_WINDOW_FULLSCREEN : 0));
+    if (window_ == nullptr) {
+        LOG_ERROR(Frontend, "jstars launcher: no window: {}", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    Frontend::SetDefaultWindowIcon(window_);
+    renderer_ = SDL_CreateRenderer(window_, nullptr);
+    if (renderer_ == nullptr) {
+        LOG_ERROR(Frontend, "jstars launcher: no renderer: {}", SDL_GetError());
+        SDL_DestroyWindow(window_);
+        SDL_Quit();
+        return 1;
+    }
+    SDL_SetRenderVSync(renderer_, 1);
+    g_renderer = renderer_;
+    OpenPads();
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    ImFontConfig cfg;
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 1;
+    io.FontDefault = ImGui::FontStack::AddPrimaryUiFont(
+        io.Fonts, 64.0f, EmulatorSettings.GetConsoleLanguage(), cfg, false);
+    ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
+    ImGui_ImplSDLRenderer3_Init(renderer_);
+    Art::SetImageLoader(LoadSdlImage);
+
+    while (!quit_) {
+        if (game_ != nullptr) {
+            WaitForGame();
+            continue;
+        }
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            ImGui_ImplSDL3_ProcessEvent(&e);
+            OnEvent(e);
+        }
+        PollJobs();
+        EnsureArt();
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        Paint();
+        ImGui::Render();
+        SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+        SDL_RenderClear(renderer_);
+        ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
+        SDL_RenderPresent(renderer_);
+    }
+
+    if (bundle_thread_.joinable()) {
+        bundle_thread_.join();
+    }
+    if (check_.valid()) {
+        check_.wait();
+    }
+    ImGui_ImplSDLRenderer3_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+    for (SDL_Texture* t : g_textures) {
+        SDL_DestroyTexture(t);
+    }
+    g_textures.clear();
+    ClosePads();
+    SDL_DestroyRenderer(renderer_);
+    g_renderer = nullptr;
+    SDL_DestroyWindow(window_);
+    SDL_Quit();
+    LOG_INFO(Frontend, "jstars launcher: closed");
+    return 0;
+}
+
+} // namespace
+
+bool EnvRequested() {
+    const char* v = std::getenv("JSTARS_LAUNCHER");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+int Run(const char* argv0) {
+    App app;
+    return app.Run(argv0);
+}
+
+} // namespace JStars::Launcher

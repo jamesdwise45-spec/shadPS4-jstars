@@ -12,6 +12,7 @@
 #include "core/memory/kernel.h"
 #include "core/tls.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "jstars/m0/m0.h"
 
 namespace Core {
 
@@ -114,11 +115,13 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
 
 s32 MemoryManager::MapDirectMemory(VAddr* out_addr, u64 size, DmemMemoryType mtype, MemoryProt prot,
                                    MemoryMapFlags flags, PAddr phys_addr, u32 alignment_shift) {
+    JStars::M0::Count(JStars::M0::Ev::Map);
     return dmem.MapDirectMemory(vm_map, out_addr, size, mtype, prot, flags, phys_addr,
                                 alignment_shift);
 }
 
 s32 MemoryManager::PoolMap(VAddr virtual_addr, u64 size, MemoryProt prot, s32 mtype) {
+    JStars::M0::Count(JStars::M0::Ev::Map);
     if (!Common::Is64KBAligned(virtual_addr) || !Common::Is64KBAligned(size)) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
@@ -143,6 +146,7 @@ s32 MemoryManager::PoolMap(VAddr virtual_addr, u64 size, MemoryProt prot, s32 mt
 }
 
 s32 MemoryManager::PoolUnmap(VAddr virtual_addr, u64 size) {
+    JStars::M0::Count(JStars::M0::Ev::Unmap);
     if (!Common::Is64KBAligned(virtual_addr) || !Common::Is64KBAligned(size)) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
@@ -167,6 +171,7 @@ s32 MemoryManager::PoolUnmap(VAddr virtual_addr, u64 size) {
 
 s32 MemoryManager::MapMemory(VAddr* out_addr, u64 size, MemoryProt prot, MemoryMapFlags flags,
                              s32 fd, u64 offset, std::string_view name) {
+    JStars::M0::Count(JStars::M0::Ev::Map);
     if (True(flags & MemoryMapFlags::Sanitizer) && !EmulatorSettings.IsDevKit()) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
@@ -354,6 +359,7 @@ s32 MemoryManager::MapMemory(VAddr* out_addr, u64 size, MemoryProt prot, MemoryM
 }
 
 s32 MemoryManager::UnmapMemory(VAddr addr, u64 size) {
+    JStars::M0::Count(JStars::M0::Ev::Unmap);
     std::scoped_lock lk{vm_map.lock};
     size = Common::AlignUpPow2((addr & (PAGE_SIZE - 1)) + size, PAGE_SIZE);
     addr = Common::AlignDownPow2(addr, PAGE_SIZE);
@@ -407,6 +413,7 @@ s32 MemoryManager::QueryProtection(VAddr addr, VAddr* out_start, VAddr* out_end,
 }
 
 s32 MemoryManager::Protect(VAddr start, u64 size, MemoryProt new_prot) {
+    JStars::M0::Count(JStars::M0::Ev::Protect);
     size = Common::AlignUpPow2((start & (PAGE_SIZE - 1)) + size, PAGE_SIZE);
     start = Common::AlignDownPow2(start, PAGE_SIZE);
     s32 result = vm_map.Protect(dmem, start, start + size, new_prot, 0);

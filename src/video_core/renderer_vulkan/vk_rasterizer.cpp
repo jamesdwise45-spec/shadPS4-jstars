@@ -5,6 +5,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
+#include "jstars/gfx/tex_replace.h"
 #include "shader_recompiler/resource.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -1085,6 +1086,16 @@ void Rasterizer::BindTextures(u32 num_images) {
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
 
+            // HD texture replacement (JSTARS_TEX_PACK): sample the upscaled copy of plain texture art.
+            if (JStars::Gfx::TexHooksActive() && !is_storage && !binding.force_general &&
+                !binding.is_target) {
+                if (const vk::ImageView hd =
+                        JStars::Gfx::FindReplacement(image, desc.view_info, runtime, scheduler)) {
+                    image_infos.emplace_back(VK_NULL_HANDLE, hd,
+                                             vk::ImageLayout::eShaderReadOnlyOptimal);
+                    continue;
+                }
+            }
             image_infos.emplace_back(VK_NULL_HANDLE, *image_view.image_view,
                                      image.backing->state.layout);
         }

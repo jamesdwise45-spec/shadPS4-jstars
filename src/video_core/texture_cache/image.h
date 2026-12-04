@@ -190,6 +190,8 @@ public:
     u64 gpu_hash{};
     u64 head_hash{};
     u64 tail_hash{};
+    u64 jstars_tex_key{};      ///< HD texture key of the last CPU upload, 0 if none (jstars/gfx)
+    u32 jstars_tex_uploads{};  ///< CPU uploads keyed so far (jstars/gfx)
 
     struct {
         u32 texture : 1;

@@ -18,6 +18,7 @@
 
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "jstars/mode/mode.h"
 #include "jstars/gfx/dds.h"
 #include "jstars/gfx/tex_budget.h"
 #include "jstars/gfx/tex_formats.h"
@@ -75,8 +76,14 @@ u64 EnvNum(const char* name, u64 fallback) {
     return (end && *end == '\0') ? n : fallback;
 }
 
+// The pack is an Enhanced-mode feature; the dump is a test tool and works in both modes.
+std::string PackDir() {
+    return JStars::Mode::Allows(JStars::Mode::Feature::HdTextures) ? Env("JSTARS_TEX_PACK")
+                                                                    : std::string{};
+}
+
 bool ReadActive() {
-    return !Env("JSTARS_TEX_DUMP").empty() || !Env("JSTARS_TEX_PACK").empty();
+    return !Env("JSTARS_TEX_DUMP").empty() || !PackDir().empty();
 }
 
 struct LoadRequest {
@@ -127,7 +134,7 @@ struct Stats {
 class Service {
 public:
     Service()
-        : dump_dir{Env("JSTARS_TEX_DUMP")}, pack_dir{Env("JSTARS_TEX_PACK")},
+        : dump_dir{Env("JSTARS_TEX_DUMP")}, pack_dir{PackDir()},
           budget{EnvNum("JSTARS_TEX_BUDGET_MB", 300) << 20},
           dump_min{static_cast<u32>(EnvNum("JSTARS_TEX_DUMP_MIN", 8))} {
         if (!dump_dir.empty()) {

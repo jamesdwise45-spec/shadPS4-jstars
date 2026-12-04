@@ -24,6 +24,7 @@
 #include "core/libraries/libs.h"
 #include "core/memory/kernel.h"
 #include "core/signals.h"
+#include "jstars/m0/m0.h"
 
 #if defined(ARCH_X86_64) || defined(__arm64__) || defined(__aarch64__)
 extern "C" void* PS4_SYSV_ABI _runOnAnotherStack(void* arg, void* func,
@@ -271,6 +272,9 @@ static void* RunThread(void* arg) {
     g_curthread = curthread;
     g_curhostthread = curthread->GetHostContext();
     Common::SetCurrentThreadName(curthread->GetName().c_str());
+    JStars::M0::OnThreadStart(curthread->GetName().c_str(),
+                              reinterpret_cast<u64>(curthread->attr.stackaddr_attr),
+                              curthread->attr.stacksize_attr);
     DebugState.AddCurrentThreadToGuestList();
     Core::InitializeTLS();
 
@@ -323,6 +327,7 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
 
     static std::atomic<int> TidCounter = 100001;
     new_thread->tid = ++TidCounter;
+    JStars::M0::Count(JStars::M0::Ev::ThreadCreate);
 
     if (thread_state->CreateStack(&new_thread->attr) != 0) {
         /* Insufficient memory to create a stack: */

@@ -13,6 +13,7 @@
 #include "core/libraries/kernel/threads/sleepq.h"
 #include "core/libraries/kernel/threads/thread_state.h"
 #include "core/libraries/libs.h"
+#include "jstars/m0/m0.h"
 
 namespace Libraries::Kernel {
 
@@ -31,6 +32,7 @@ static int CondInit(PthreadCondT* cond, const PthreadCondAttrT* cond_attr, const
     if (cvp == nullptr) {
         return POSIX_ENOMEM;
     }
+    JStars::M0::Count(JStars::M0::Ev::CondCreate);
 
     if (name) {
         cvp->name = name;
@@ -104,10 +106,12 @@ int PS4_SYSV_ABI posix_pthread_cond_destroy(PthreadCondT* cond) {
     cvp = *cond;
     *cond = THR_COND_DESTROYED;
     delete cvp;
+    JStars::M0::Count(JStars::M0::Ev::CondDestroy);
     return 0;
 }
 
 int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, u64 usec) {
+    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Cond, name.c_str());
     PthreadMutex* mp = *mutex;
     if (const int error = mp->IsOwned(g_curthread); error != 0) {
         return error;

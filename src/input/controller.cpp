@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
@@ -354,6 +355,21 @@ void GameControllers::TryOpenSDLControllers() {
             controllers[0]->user_id = u->user_id;
             controllers[0]->ConnectController(nullptr);
             UserManagement.LoginUser(u, 1);
+            // Test switch: JSTARS_PAD_USERS=N logs in users 2..N with no physical pad, so a
+            // pad script can drive pad N (local multiplayer tests). Off when unset.
+            const char* users_env = std::getenv("JSTARS_PAD_USERS");
+            const int users = users_env != nullptr ? std::atoi(users_env) : 1;
+            for (int i = 1; i < std::min(users, 4); i++) {
+                auto extra = UserManagement.GetUserByPlayerIndex(i + 1);
+                if (extra == nullptr || controllers[i]->user_id != -1) {
+                    continue;
+                }
+                controllers[i]->user_id = extra->user_id;
+                controllers[i]->ConnectController(nullptr);
+                UserManagement.LoginUser(extra, i + 1);
+                LOG_INFO(Input, "jstars: virtual user {} logged in for pad {}", extra->user_id,
+                         i + 1);
+            }
         }
     }
     SDL_free(new_joysticks);

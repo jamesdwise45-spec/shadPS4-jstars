@@ -25,6 +25,8 @@
 #include "core/user_settings.h"
 #include "emulator.h"
 #include "imgui/big_picture/big_picture.h"
+#include "jstars/launcher/launcher.h"
+#include "jstars/mode/mode.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -67,6 +69,7 @@ int main(int argc, char* argv[]) {
     bool configGlobal = false;
     bool bigPicture = false;
     bool sameProcess = false;
+    bool jstarsLauncher = false;
     bool append_log{};
 
     std::optional<std::filesystem::path> addGameFolder;
@@ -86,6 +89,7 @@ int main(int argc, char* argv[]) {
     app.add_flag("-b,--big-picture", bigPicture, "Start in Big Picture Mode");
     app.add_flag("--same-process", sameProcess,
                  "Launch the game in the same process when using Big Picture Mode");
+    app.add_flag("--launcher", jstarsLauncher, "Start the J-Stars launcher");
 
     app.add_option("-f,--fullscreen", fullscreenStr, "Fullscreen mode (true|false)");
 
@@ -112,7 +116,7 @@ int main(int argc, char* argv[]) {
     app.allow_extras();
 
     // ---- No-args behavior ----
-    if (argc == 1) {
+    if (argc == 1 && !JStars::Launcher::EnvRequested()) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "shadPS4",
                                  "This is a CLI application. Please use the '-b' flag for Big "
                                  "Picture mode, or QTLauncher for a standalone GUI:\n"
@@ -161,6 +165,13 @@ int main(int argc, char* argv[]) {
     // Load configurations
     EmulatorSettings.Load();
     UserSettings.Load();
+
+    // The J-Stars launcher: --launcher, or JSTARS_LAUNCHER=1 when no game is named.
+    if (jstarsLauncher ||
+        (!gamePath.has_value() && gameArgs.empty() && JStars::Launcher::EnvRequested())) {
+        return JStars::Launcher::Run(argv[0]);
+    }
+    JStars::Mode::Current(); // reads and logs the game mode once (Base unless chosen)
 
     if (bigPicture) {
         BigPictureMode::Launch(argv[0], sameProcess);
