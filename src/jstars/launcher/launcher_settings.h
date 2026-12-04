@@ -12,7 +12,7 @@
 // <user>/jstars/launcher.json, shared with tools/launcher/Start-JStars.ps1 (same keys, same
 // meaning). Keys this code does not know are kept when it writes the file back. Pure: no files.
 //   { "schema": 1, "game_dir": "...", "game": { "title_id", "app_ver", "eboot_sha256",
-//     "eboot_known", "npbind" } | null, "online": false, "record_perf": true, "keep_sessions": 10,
+//     "eboot_known", "npbind" } | null, "online": false, "record_perf": true, "keep_sessions": 30,
 //     "art_built": false, "online_name": "", "mode": "base" | "enhanced", "signal_url": "",
 //     "install_id": "" }
 namespace JStars::Launcher {
@@ -30,7 +30,7 @@ struct Settings {
     std::optional<GameStamp> game;
     bool online = false; // fresh installs are offline
     bool record_perf = true;
-    int keep_sessions = 10;
+    int keep_sessions = 30; // a lobby match makes 2 session folders: about 15 matches kept
     bool art_built = false;
     std::string online_name;
     Mode::Mode mode = Mode::Mode::Base;

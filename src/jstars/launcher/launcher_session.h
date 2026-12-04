@@ -54,6 +54,15 @@ int Prune(const std::filesystem::path& sessions_root, int keep);
 /// The bundle path from New-SupportBundle.ps1's console output ("" when none).
 std::string BundlePathFromOutput(std::string_view text);
 
+/// A crash this soon after the start counts as a start-up crash (CrashCause).
+inline constexpr std::chrono::seconds kEarlyCrash{30};
+/// The game's log says Vulkan or the graphics card could not start (the renderer's own fatal
+/// messages: no instance, no device, Vulkan too old, a required extension or feature missing).
+bool VulkanStartFailure(std::string_view log_text);
+/// Plain words for the crash notice naming the likely cause, "" when there is none: a crash in the
+/// first kEarlyCrash with a Vulkan failure in the log, or with the launcher's own Vulkan check failing.
+std::string CrashCause(const Info& info, std::string_view log_text, bool vulkan_check_ok);
+
 // ---- online 1v1 (Host / Join pages) -------------------------------------------------------------
 
 /// The UDP port the host listens on (net/udp_transport.h kDefaultPort; the game takes the next free

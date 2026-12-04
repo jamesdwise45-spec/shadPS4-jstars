@@ -16,6 +16,8 @@
 #include <stb_image.h>
 #include <stb_image_write.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -697,6 +699,32 @@ void TestFont() {
 }
 
 // A small game folder with the hub's resident packs: two sprites and the font.
+void TestLauncherList() {
+    Image img;
+    img.w = 5, img.h = 4;
+    img.rgba.assign(5 * 4 * 4, 0);
+    CHECK(OpaqueRect(img) == (std::array<int, 4>{0, 0, 5, 4})); // nothing drawn: the whole image
+    img.rgba[(2 * 5 + 1) * 4 + 3] = 1;
+    img.rgba[(3 * 5 + 3) * 4 + 3] = 255;
+    CHECK(OpaqueRect(img) == (std::array<int, 4>{1, 2, 3, 2}));
+    // every launcher sprite name is new (no clash with the hub's) and every pack it names exists
+    const auto names = LauncherSpriteNames();
+    CHECK(names.size() == 30);
+    for (const auto& n : names) {
+        CHECK(n.rfind("ln_", 0) == 0);
+        for (const auto& h : HubSprites()) {
+            CHECK(h.name != n);
+        }
+    }
+    for (const auto& sp : LauncherSprites()) {
+        bool found = false;
+        for (const auto& pk : LauncherPacks()) {
+            found = found || pk.key == sp.pack;
+        }
+        CHECK(found);
+    }
+}
+
 void TestBuildSynthetic(const fs::path& work) {
     const fs::path game = work / "game";
     const fs::path data = game / "data" / "PS4";
@@ -723,6 +751,27 @@ void TestBuildSynthetic(const fs::path& work) {
                        {"game/resident/game_resident_US_v.pak", fv}},
                       false));
 
+    // launcher art: the paper from the menu background pack, and the logo only in the EU pack (the
+    // US one is the first choice, so this is the fallback), drawn in the middle of a clear image
+    Bytes logo(24 * 8 * 4, 0);
+    for (int y = 2; y < 6; ++y) {
+        for (int x = 4; x < 12; ++x) {
+            const std::size_t p = (static_cast<std::size_t>(y) * 24 + x) * 4;
+            logo[p] = 10, logo[p + 1] = 200, logo[p + 2] = 250, logo[p + 3] = 255;
+        }
+    }
+    const Bytes tl = TileBgra8(logo, 24, 8);
+    WriteFile(data / "partition_op_progress_ps4.cpk",
+              MakeCpk({{"progress/bg/progress_bg_ALL_m.pak",
+                        MakePack({{"common_bg.srd", MakeSrd({{"bg_000.tga", 24, 8, sz}})}})},
+                       {"progress/bg/progress_bg_ALL_v.pak", MakePack({{"common_bg.srdv", tw}})},
+                       {"progress/title/progress_scene_title_logo_EU_ALL_m.pak",
+                        MakePack({{"title_logo_texture_EU.srd",
+                                   MakeSrd({{"title_logo_tx_logo_OUSHU.tga", 24, 8, sz}})}})},
+                       {"progress/title/progress_scene_title_logo_EU_ALL_v.pak",
+                        MakePack({{"title_logo_texture_EU.srdv", tl}})}},
+                      false));
+
     CHECK(FindGameData(game) == std::optional<fs::path>(data));
     CHECK(!FindGameData(work / "nowhere").has_value());
 
@@ -742,6 +791,10 @@ void TestBuildSynthetic(const fs::path& work) {
     CHECK(r.sprites == 2);
     CHECK(r.font);
     CHECK(r.missing.size() == HubSprites().size() - 2);
+    CHECK(r.launcher_sprites == 2);
+    CHECK(r.launcher_missing.size() == LauncherSpriteNames().size() - 2);
+    CHECK(std::find(r.launcher_missing.begin(), r.launcher_missing.end(), "ln_logo") ==
+          r.launcher_missing.end());
     CHECK(!fs::exists(work / "art.new"));
     CHECK(!NeedsBuild(art));
 
@@ -753,6 +806,13 @@ void TestBuildSynthetic(const fs::path& work) {
     CHECK(j.at("sprites").at("dlg_left").at("size") == nlohmann::json({24, 8}));
     CHECK(!j.at("sprites").at("btn_focus").contains("nine"));
     CHECK(j.at("font").at("glyphs") == 2);
+    const auto& ls = j.at("launcher").at("sprites");
+    CHECK(ls.size() == 2);
+    CHECK(ls.at("ln_paper").at("size") == nlohmann::json({24, 8}));
+    CHECK(!ls.at("ln_paper").contains("rect"));
+    CHECK(ls.at("ln_logo").at("rect") == nlohmann::json({4, 2, 8, 4}));
+    const Image lg = ReadPng(art / "sprites" / "ln_logo.png");
+    CHECK(lg.w == 24 && lg.h == 8 && lg.rgba[3] == 0);
     CHECK(j.at("layout") == "hub_layout.json");
     const Image dl = ReadPng(art / "sprites" / "dlg_left.png");
     CHECK(dl.w == 24 && dl.h == 8 && dl.rgba[0] == 200 && dl.rgba[1] == 80 && dl.rgba[2] == 40);
@@ -900,6 +960,25 @@ void TestGame(const fs::path& game, const fs::path& py, const fs::path& layout, 
     // the second run must be just as fast-ish and give the same files: covered by the comparison
     CHECK(r.sprites > 0);
     CHECK(r.font);
+    // the launcher's art: every piece found in the player's copy, pictures trimmed to their panel
+    std::printf("RESULT launcher_sprites %d (missing %zu)\n", r.launcher_sprites, r.launcher_missing.size());
+    for (const auto& n : r.launcher_missing) {
+        std::printf("  launcher missing: %s\n", n.c_str());
+    }
+    CHECK(r.launcher_missing.empty());
+    {
+        std::ifstream lin(out / "manifest.json");
+        const auto lj = nlohmann::json::parse(lin).at("launcher").at("sprites");
+        CHECK(lj.size() == LauncherSpriteNames().size());
+        for (const auto& [name, ent] : lj.items()) {
+            const Image im = ReadPng(out / ent.at("file").get<std::string>());
+            CHECK(im.w > 0 && im.h > 0);
+            if (ent.contains("rect")) {
+                const auto rc = ent.at("rect");
+                CHECK(rc[0].get<int>() + rc[2].get<int>() <= im.w && rc[1].get<int>() + rc[3].get<int>() <= im.h);
+            }
+        }
+    }
 
     if (!layout.empty()) {
         CHECK(Normalised(layout) == HubLayoutJson()); // the built-in layout is the tool's file
@@ -911,7 +990,7 @@ void TestGame(const fs::path& game, const fs::path& py, const fs::path& layout, 
     auto pj = nlohmann::json::parse(pin);
     auto cj = nlohmann::json::parse(cin);
     const auto norm = [](nlohmann::json j) {
-        for (const char* k : {"source", "extractor", "layout_hash"}) {
+        for (const char* k : {"source", "extractor", "layout_hash", "launcher"}) {
             j.erase(k);
         }
         return j;
@@ -989,6 +1068,7 @@ int main(int argc, char** argv) {
         TestCompression();
         TestTextures();
         TestFont();
+        TestLauncherList();
         TestBuildSynthetic(work);
         if (!blocks.empty()) {
             TestPyBlocks(blocks);

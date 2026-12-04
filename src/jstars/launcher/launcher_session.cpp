@@ -186,6 +186,46 @@ std::string BundlePathFromOutput(std::string_view text) {
     return found;
 }
 
+bool VulkanStartFailure(std::string_view text) {
+    // The renderer's fatal messages (vk_platform.cpp, vk_instance.cpp, vk_swapchain.cpp); an
+    // assertion logs "Assertion Failed!" and the message on the next line.
+    static constexpr std::string_view kSigns[] = {
+        "Failed to create instance",
+        "Failed to query Vulkan API version",
+        "is required, but only",
+        "Failed to enumerate physical devices",
+        "No physical devices found",
+        "Required Vulkan extension unavailable",
+        "Required Vulkan feature unavailable",
+        "Failed to create device",
+        "Unable to find graphics and/or present queues",
+        "Physical device reported no queues",
+        "Failed to initialize Win32 surface",
+        "Failed to create swapchain",
+        "Failed to initialize VMA",
+        "ErrorIncompatibleDriver",
+        "ErrorInitializationFailed",
+        "ErrorDeviceLost",
+        "[Render.Vulkan] <Critical>",
+    };
+    for (const auto sign : kSigns) {
+        if (text.find(sign) != std::string_view::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string CrashCause(const Info& info, std::string_view log_text, bool vulkan_check_ok) {
+    if (!info.Crashed() || info.ended < info.started || info.ended - info.started > kEarlyCrash) {
+        return {};
+    }
+    if (!VulkanStartFailure(log_text) && vulkan_check_ok) {
+        return {};
+    }
+    return "Your graphics driver may be too old or doesn't support Vulkan. Update it and try again.";
+}
+
 // ---- online 1v1 -----------------------------------------------------------------------------------
 
 NetplayProfile TestNetplayDefaults() {

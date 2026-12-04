@@ -40,14 +40,25 @@ void Run(fs::path data_dir, fs::path art_dir) {
         const BuildResult r = PrepareHubArt(data_dir, art_dir);
         const double secs =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        LOG_INFO(Lib_Pad, "jstars hub: menu art prepared from the game copy in {:.1f} s: {} sprites, font {}, in {}",
-                 secs, r.sprites, r.font ? "yes" : "no", Common::FS::PathToUTF8String(art_dir));
+        LOG_INFO(Lib_Pad,
+                 "jstars hub: menu art prepared from the game copy in {:.1f} s: {} sprites, {} launcher "
+                 "sprites, font {}, in {}",
+                 secs, r.sprites, r.launcher_sprites, r.font ? "yes" : "no",
+                 Common::FS::PathToUTF8String(art_dir));
         if (!r.missing.empty()) {
             std::string list;
             for (const auto& m : r.missing) {
                 list += (list.empty() ? "" : ", ") + m;
             }
             LOG_WARNING(Lib_Pad, "jstars hub: menu art left out (drawn as nothing): {}", list);
+        }
+        if (!r.launcher_missing.empty()) {
+            std::string list;
+            for (const auto& m : r.launcher_missing) {
+                list += (list.empty() ? "" : ", ") + m;
+            }
+            LOG_WARNING(Lib_Pad, "jstars hub: launcher art left out (the launcher keeps its plain page): {}",
+                        list);
         }
     } catch (const std::exception& e) {
         LOG_ERROR(Lib_Pad, "jstars hub: could not prepare the menu art from {}: {}",
