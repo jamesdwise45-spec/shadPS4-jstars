@@ -428,20 +428,61 @@ NetplayLog ScanNetplayLog(std::string_view text) {
     return r;
 }
 
+namespace {
+// The game's error lines that are already one plain sentence for the player (game_link.cpp SetStatus texts, the
+// connection ladder's reasons, join-code checks). Anything else on a "jstars netplay:/resim:" error line is developer
+// detail: the dialog shows kUnexpectedEnd and the raw line stays in the log and the support bundle.
+constexpr std::string_view kPlayerErrorStarts[] = {
+    "Could not reach the other player",
+    "The online lobby is closed",
+    "The online service ",
+    "The lobby",
+    "That code ",
+    "That join code ",
+    "Type or paste the host's join code",
+    "The join code holds no address",
+    "This PC has no network address",
+    "The connection could not be made",
+    "The game was closed",
+    "Hosting needs this PC's network address",
+};
+
+bool DeveloperWords(std::string_view t) {
+    for (const std::string_view w : {"JSTARS_", "esim", "ollback", "frame ", "lockstep", "region", "snapshot",
+                                     "checksum", "internal error", "{", "0x"}) {
+        if (Has(t, w)) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
 std::string NetplayEndText(const NetplayLog& log, std::string_view mode_name) {
     if (!log.error.empty()) {
         if (Has(log.error, "fightstate") || Has(log.error, "fight-state")) {
-            return "A file online play needs is missing from this folder (the fight-state list). Unzip the "
-                   "whole download again.";
+            return "A file online play needs is missing from this folder. Unzip the whole download again.";
         }
         if (Has(log.error, "network port")) {
             return "The game could not open its network port. Close other copies of the game, then try "
                    "again.";
         }
-        return log.error;
+        for (const std::string_view p : kPlayerErrorStarts) {
+            if (Starts(log.error, p) && !DeveloperWords(log.error)) {
+                return log.error;
+            }
+        }
+        return std::string(kUnexpectedEnd);
     }
     if (log.ended.empty()) {
         return {};
+    }
+    if (Has(log.ended, "went out of sync")) {
+        // host_loop.cpp DesyncText names the frame: the log keeps it, the player doesn't need it
+        return "The two games went out of sync, so the match was stopped on both PCs. Please send a support bundle.";
+    }
+    if (DeveloperWords(log.ended)) {
+        return std::string(kUnexpectedEnd); // e.g. "Netplay stopped because of an internal error..."
     }
     std::string t = log.ended;
     if (Has(t, "match settings differ")) {

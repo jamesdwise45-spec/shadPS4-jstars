@@ -441,6 +441,13 @@ void DoHandoff(const L::Handoff& h, const std::string& blob) {
     TryHandoff();
 }
 
+// Keyboard players: Enter is the pad's OPTIONS (input config). Join by Code keeps it ("Enter joins"); on the other
+// lobby pages OPTIONS does nothing, so while the Enter key itself is down it chooses the focused item (Cross).
+bool EnterKeyDown() {
+    const bool* keys = SDL_GetKeyboardState(nullptr);
+    return keys != nullptr && (keys[SDL_SCANCODE_RETURN] || keys[SDL_SCANCODE_KP_ENTER]);
+}
+
 std::optional<L::In> ToLobby(Bridge::Input in) {
     switch (in) {
     case Bridge::Input::Up:
@@ -821,7 +828,10 @@ void Feed(Bridge::Input input) {
     if (s.flow == nullptr) {
         return;
     }
-    if (const auto in = ToLobby(input)) {
+    if (auto in = ToLobby(input)) {
+        if (*in == L::In::Options && s.flow->screen() != L::Screen::JoinCode && EnterKeyDown()) {
+            in = L::In::Cross; // Enter chooses the focused item
+        }
         s.flow->input(*in);
     }
     Poll();

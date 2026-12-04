@@ -33,6 +33,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "handshake.h"
@@ -188,8 +189,12 @@ public:
     NetStats GetNetStats();
     std::string NetStatsLine();
     HostLoopStatus Status() const;
-    // Overlay line: "Delay-based - delay 2 - 34 ms - sync OK" (resim mode: "Resim window 8 - delay 1 - ...").
-    std::string StatusLine() const;
+    // Log line: "Delay-based - delay 2 - 34 ms - sync OK" (resim mode: "Resim window 8 - delay 1 - ...").
+    std::string StatusLine() const; // log only: developer words
+    // On-screen line in plain words: "Connected, same network - You are player 1 (host)", "Waiting for the other
+    // player - You are player 2", "Connection interrupted, waiting - ...", "Match ended". path_words: "" or the
+    // connection type in plain words (GameLink's PathPlainWords).
+    std::string PlayerLine(std::string_view path_words = {}) const;
     int LocalPlayer() const { return cfg_.info.role == Role::Host ? 0 : 1; }
     int MaxPrediction() const { return cfg_.max_prediction; }
     const Netcore::Session* GetSession() const { return session_.get(); }

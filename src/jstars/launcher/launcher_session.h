@@ -144,9 +144,14 @@ struct NetplayLog {
 };
 NetplayLog ScanNetplayLog(std::string_view text);
 
-/// The text for the player after an online session: the reason the game gave, with a hint when
-/// the two PCs' settings differ (most often one is in Base mode and the other in Enhanced mode).
-/// "" when the log says nothing went wrong.
+/// The dialog text for an error or ending that is not one of the game's plain player sentences (the raw line stays in
+/// the log and the support bundle).
+inline constexpr std::string_view kUnexpectedEnd =
+    "The online match ended unexpectedly. Please send a support bundle.";
+
+/// The text for the player after an online session: the reason the game gave when it is a plain player sentence
+/// (kUnexpectedEnd otherwise), with a hint when the two PCs' settings differ (most often one is in Base mode and the
+/// other in Enhanced mode). "" when the log says nothing went wrong.
 std::string NetplayEndText(const NetplayLog& log, std::string_view mode_name);
 
 /// The join code from the file the host's game writes (first line, trimmed; "" when none).
