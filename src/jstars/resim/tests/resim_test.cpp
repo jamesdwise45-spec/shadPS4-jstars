@@ -37,6 +37,13 @@ namespace {
 
 constexpr int kWindow = 8;
 
+// Refused saves (a game thread busy at the boundary): Session::Save asks this before copying (SetWakesInFlight); the
+// side sets it around its boundary call on the frames it should refuse at. Loads do not ask.
+uint64_t g_busy = 0;
+uint64_t Busy() {
+    return g_busy;
+}
+
 // ------------------------------------------------------------------------------------------------------- fake game
 struct alignas(64) World {
     uint32_t frame;   // frames simulated (the guest's own frame counter)
@@ -147,6 +154,10 @@ struct Side {
     Frame stack_flip_from = -1;    // from this frame on, odd frames read the pad at another stack position
     Frame worker_busy_at = -1;     // a registered worker never parks from this frame on
     Frame corrupt_at = -1;         // the state is changed outside the inputs on every run of this frame
+    Frame refuse_from = -1, refuse_to = -1; // saves at these boundaries are refused (first runs and re-runs)
+    bool drain = false;            // turn prediction off while the driver asks for lockstep (as resim_link)
+    bool drained = false;
+    uint64_t lockstep_asks = 0, drains = 0;
 
     Side(int i, uint64_t seed) : index(i), pad(seed) {
         regions.Add("world", game.w, sizeof(World));
@@ -190,7 +201,26 @@ struct Side {
         if (worker_busy_at >= 0 && gf == worker_busy_at && snap.Workers().WorkerCount() == 0)
             snap.Workers().Register("busy worker"); // registered, never parked
         const Input8 in = Pad();
+        g_busy = (gf >= refuse_from && gf < refuse_to) ? 1 : 0;
         const Resim::Driver::Result r = drv->Boundary(&bf, in);
+        g_busy = 0;
+        if (drv->WantsLockstep()) {
+            ++lockstep_asks;
+            if (drain && !drained) {
+                drained = true;
+                ++drains;
+                loop->SetPredictionLimit(0);
+            }
+        }
+        if (drained) {
+            const Netcore::Session* ss = loop->GetSession();
+            if (ss != nullptr && ss->ConfirmedFrame() != Netcore::kFrameMax && ss->ConfirmedFrame() + 1 >= ss->CurrentFrame() &&
+                !ss->CorrectionPending() && drv->Idle() && gf >= refuse_to) {
+                drv->ResetSaveFailures();
+                loop->SetPredictionLimit(kWindow);
+                drained = false;
+            }
+        }
         if (r.kind != Resim::Driver::Kind::Run) {
             if (Resim::InResim())
                 ++wait_resim_set;
@@ -241,6 +271,9 @@ struct Run {
     Frame stack_flip_from = -1;  // side 1
     Frame worker_busy_at = -1;   // side 1
     Frame corrupt_at = -1;       // side 1
+    Frame refuse_from = -1, refuse_to = -1; // side 1: saves refused on these frames
+    bool drain = false;          // side 1
+    bool state_hash = false;     // checksums from a state hash (no checkpoint save), as in the emulator
 };
 
 struct Outcome {
@@ -276,6 +309,20 @@ Outcome Play(const Run& cfg) {
     o.s[1]->stack_flip_from = cfg.stack_flip_from;
     o.s[1]->worker_busy_at = cfg.worker_busy_at;
     o.s[1]->corrupt_at = cfg.corrupt_at;
+    o.s[1]->refuse_from = cfg.refuse_from;
+    o.s[1]->refuse_to = cfg.refuse_to;
+    o.s[1]->drain = cfg.drain;
+    for (int i = 0; i < 2; ++i) {
+        Side& s = *o.s[i];
+        s.snap.SetWakesInFlight(&Busy);
+        if (cfg.state_hash) {
+            s.drv->SetStateHash([&s](std::vector<uint64_t>& out) {
+                out = {Netcore::HashBytes(s.game.w, offsetof(World, presented)),
+                       Netcore::HashBytes(s.game.bulk, kBulk)};
+                return true;
+            });
+        }
+    }
 
     const int64_t limit = int64_t(cfg.frames) * Netcore::kTickUs * 3 + 60'000'000;
     const int64_t step = 250;
@@ -432,7 +479,8 @@ void Match(const Run& cfg) {
         CHECK(s->frame_errors == 0, "%s: side %d: driver and game frame differ %llu times", name, s->index,
               (unsigned long long)s->frame_errors);
         const auto& st = s->drv->Stats();
-        CHECK(st.rewinds == s->rewinds_seen && st.resim_frames == s->resim_seen, "%s: side %d: stats disagree", name,
+        CHECK(st.rewinds == s->rewinds_seen && st.resim_frames + st.replayed_frames == s->resim_seen,
+              "%s: side %d: stats disagree", name,
               s->index);
         const auto* ss = s->loop->GetSession();
         CHECK(ss != nullptr && ss->Stats().resim_frames == st.resim_frames && ss->Stats().loads == st.rewinds,
@@ -492,6 +540,59 @@ void Refusal(const char* name, Run cfg, const char* expect) {
     const std::string banned = std::string("roll") + "back"; // R-NET-02 wording
     CHECK(b.drv->EndText().find(banned) == std::string::npos, "%s: wording", name);
     std::printf("  %s: side 1 '%s' | side 0 '%s'\n", name, b.drv->EndText().c_str(), a.loop->End().message.c_str());
+}
+
+// Saves refused on side 1 for a stretch shorter than the limit: no checkpoint for those frames, the match goes on,
+// rewinds into the stretch load the last good checkpoint and re-run up to the frame asked for, and both PCs still
+// agree on every frame's inputs and state (Match).
+void SkippedSaves(const char* name, Frame from, Frame to, bool drain) {
+    Run r;
+    r.name = name;
+    r.link = Link(130, 36, 0.02);
+    r.seed = 21;
+    r.frames = 1500;
+    r.refuse_from = from;
+    r.refuse_to = to;
+    r.drain = drain;
+    r.state_hash = true;
+    Match(r);
+    // Again for the side-1 numbers (Play is deterministic for a seed).
+    const Outcome o = Play(r);
+    const Side& b = *o.s[1];
+    const auto& st = b.drv->Stats();
+    CHECK(o.finished && !b.drv->Ended(), "%s: ended: '%s'", name, b.drv->EndText().c_str());
+    CHECK(st.skipped_saves > 0, "%s: no save was refused", name);
+    CHECK(st.replays > 0 && st.replayed_frames > 0, "%s: no rewind was served from an older checkpoint (%llu skipped)",
+          name, (unsigned long long)st.skipped_saves);
+    CHECK(b.lockstep_asks > 0, "%s: the driver never asked for lockstep", name);
+    if (drain) {
+        CHECK(b.drains >= 1 && !b.drained, "%s: drained %llu times, still drained %d", name,
+              (unsigned long long)b.drains, int(b.drained));
+    }
+    std::printf("  %s: side 1 skipped %llu saves, %llu rewinds from an older checkpoint (%llu extra re-runs), "
+                "lockstep asked %llu, drains %llu\n",
+                name, (unsigned long long)st.skipped_saves, (unsigned long long)st.replays,
+                (unsigned long long)st.replayed_frames, (unsigned long long)b.lockstep_asks,
+                (unsigned long long)b.drains);
+}
+
+// Saves that keep failing end the match after the limit (2 s of first-run frames), not at the first refusal.
+void SavesKeepFailing() {
+    Run r;
+    r.name = "refuse_saves_forever";
+    r.link = Link(130, 36, 0.02);
+    r.seed = 22;
+    r.frames = 2000;
+    r.refuse_from = 400;
+    r.refuse_to = 1 << 30;
+    r.state_hash = true;
+    const Outcome o = Play(r);
+    const Side& b = *o.s[1];
+    CHECK(b.drv->Ended() && std::strstr(b.drv->EndText().c_str(), "still busy") != nullptr,
+          "saves failing: side 1 ended %d '%s'", int(b.drv->Ended()), b.drv->EndText().c_str());
+    CHECK(b.reached >= 400 + 120, "saves failing: ended at frame %d, before the 2 s limit", b.reached);
+    CHECK(o.s[0]->loop->Ended(), "saves failing: side 0 still running");
+    std::printf("  refuse_saves_forever: side 1 ended at frame %d: '%s'\n", b.reached, b.drv->EndText().c_str());
 }
 
 void ForcedDesync() {
@@ -589,5 +690,8 @@ int main(int argc, char** argv) {
         Refusal("refuse_worker", r, "still busy");
     }
     ForcedDesync();
+    SkippedSaves("skip_saves_40", 400, 440, false);
+    SkippedSaves("skip_saves_40_drain", 600, 640, true);
+    SavesKeepFailing();
     return Check::Finish("resim_test");
 }
