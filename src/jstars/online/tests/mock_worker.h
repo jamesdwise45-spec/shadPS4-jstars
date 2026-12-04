@@ -58,7 +58,8 @@ public:
     bool room_mode_in_errors = false;
     bool rematch_peek = true;   // the requested POST /v1/rematch/peek route (false: an older Worker, not_found)   // "incompatible" answers name the room's mode ("room_mode"), as proposed
     std::vector<std::pair<int, std::string>> inject;   // the next calls get these answers (oldest first)
-    struct Stub { std::string pid[2]; std::string room; };
+    struct Stub { std::string pid[2]; std::string room; std::map<std::string, std::pair<int64_t, std::string>> want; };
+    bool rematch_want = true;   // the proposed peek "want" / "room" fields (false: the Worker as deployed before them)
     std::map<std::string, Stub> stubs;   // rematch stubs by sid (requested API, LOBBY_REVIEW F11)
     std::string region = "FRA";
     bool room_rtt = false;      // the proposed room ping: heartbeat / ready keep "rtt_ms", member views show it per slot
@@ -86,13 +87,20 @@ public:
             const std::string pid = j.get_str("pid");
             if (pid != st->second.pid[0] && pid != st->second.pid[1]) return err(403, "bad_token");
             std::string name;
+            bool room = false;
             if (!st->second.room.empty()) {
                 const Room& r = rooms[st->second.room];
-                for (int k = 0; k < 2; k++) if (r.slot[k] && r.slot[k]->pid != pid) name = r.slot[k]->name;
+                for (int k = 0; k < 2; k++) if (r.slot[k] && r.slot[k]->pid != pid) name = r.slot[k]->name, room = true;
+            }
+            if (rematch_want) {
+                if (j.get_bool("want")) st->second.want[pid] = {now_ms, j.get_str("name")};
+                for (const auto& [wp, w] : st->second.want)   // the other player chose Rematch in the last 10 s
+                    if (wp != pid && now_ms - w.first <= 10000 && name.empty()) name = w.second.empty() ? "Player" : w.second;
             }
             Value o = Value::object();
             o.set("offered", Value::boolean(!name.empty()));
             if (!name.empty()) o.set("name", Value::string(name));
+            if (rematch_want) o.set("room_ready", Value::boolean(room));
             return {200, JStars::Online::Json::dump(o)};
         }
         if (method == "POST" && path == "/v1/rematch") {

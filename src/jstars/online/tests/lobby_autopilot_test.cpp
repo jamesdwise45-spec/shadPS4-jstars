@@ -49,6 +49,7 @@ struct Game {
     std::vector<Handoff> handoffs;
     std::vector<std::string> handoff_files;   // lobby_handoff.json as written
     std::vector<std::string> log;
+    std::vector<std::string> shots;
     Game(const std::string& p, const std::string& n, ApConfig c)
         : pid(p), name(n), ap(std::move(c), Autopilot::Files{[](const std::string& code) {
                                                                   g_code_file = code + "\n";
@@ -106,6 +107,7 @@ struct Game {
         }
         pump();
         for (auto& l : ap.take_log()) log.push_back(l);
+        for (auto& x : ap.take_shots()) shots.push_back(x);
     }
 };
 
@@ -168,6 +170,13 @@ int main()
                   "linked relaunch: pad-script companions cleared");
         }
         CHECK(val(eh, kEnvAutopilotLeaveS) == "8" && val(ej, kEnvAutopilotLeaveS).empty(), "only the linked host leaves");
+        // "{role}": the linked game's script follows its real link role, not the launcher folder (a rematch or a
+        // Quick Match may make the host folder's game the joiner)
+        la.link_script = "D:/pair/link_{role}.txt";
+        CHECK(val(autopilot_env(la, ApStart::Link, true), "JSTARS_PAD_SCRIPT") == "D:/pair/link_host.txt", "{role} -> host");
+        CHECK(val(autopilot_env(la, ApStart::Link, false), "JSTARS_PAD_SCRIPT") == "D:/pair/link_join.txt", "{role} -> join");
+        CHECK(link_script_for("a_{role}/b_{role}.txt", false) == "a_join/b_join.txt", "every {role} replaced");
+        CHECK(link_script_for("plain.txt", true) == "plain.txt", "no token: unchanged");
         la.link_script.clear();
         CHECK(val(autopilot_env(la, ApStart::Link, true), "JSTARS_PAD_SCRIPT").empty(),
               "no link script: the launcher's pad script does not leak into the linked relaunch");
@@ -213,13 +222,16 @@ int main()
     Game host(pa, "A", hc), join(pb, "B", jc);
     run({&join}, 3000);   // the joiner starts first: it waits for code.txt
     CHECK(!join.flow && !join.ap.done() && join.log.empty(), "joiner waits quietly for the code");
-    run({&host, &join}, 20000);
+    run({&host, &join}, 40000);
     CHECK(has(host.log, "step 1: Create Room (code only, \"autotest\")"), "host: Create Room");
     CHECK(has(host.log, "privacy: only with the code"), "host: code-only room");
     CHECK(host.flow && host.flow->room().name == "autotest", "the room is named autotest");
     CHECK(g_code_file && g_code_file->substr(0, 6) == host.ap.code() && host.ap.code().size() == 6, "code.txt holds the room code");
     CHECK(has(join.log, "step 1: code " + host.ap.code() + " read"), "joiner read the code");
     CHECK(has(host.log, "Ready") && has(join.log, "Ready"), "both pressed Ready");
+    CHECK(host.shots.size() == 1 && host.shots[0] == "room_two" && join.shots.size() == 1 && join.shots[0] == "room_two",
+          "one room-page shot each with both players in (no ping without the Worker's rtt field)");
+    CHECK(has(host.log, "shot room_two (room page)") && has(host.log, "no room ping within 14 s"), "shot and ping wait logged");
     CHECK(host.handoffs.size() == 1 && join.handoffs.size() == 1, "both got the hand-off");
     CHECK(host.ap.done() && join.ap.done() && !host.ap.failed() && !join.ap.failed(), "step 1 done on both");
     CHECK(has(host.log, "session start (host)") && has(join.log, "session start (join)"), "session start logged with roles");
@@ -256,7 +268,7 @@ int main()
         Game h2(pa, "A", config_of(eh)), j2(pb, "B", config_of(ej));
         CHECK(h2.ap.config().step == 2 && j2.ap.config().sid == sid, "step 2 from the return's variables");
         run({&j2}, 1000);
-        run({&h2, &j2}, 20000);
+        run({&h2, &j2}, 40000);
         CHECK(has(h2.log, "step 2: Rematch") && has(j2.log, "step 2: Rematch"), "both pressed Rematch");
         CHECK(h2.flow && j2.flow && h2.flow->room().id == j2.flow->room().id, "rematch: one room");
         CHECK(h2.handoffs.size() == 1 && j2.handoffs.size() == 1 && h2.handoffs[0].sid == j2.handoffs[0].sid &&
@@ -313,7 +325,7 @@ int main()
         CHECK(config_of({{kEnvAutopilot, "quick"}, {kEnvAutopilotDir, "d"}}).role == ApRole::Host, "quick: no side = host");
         Game a("aaaa3333aaaa3333aaaa3333aaaa3333", "A", qa), b("bbbb4444bbbb4444bbbb4444bbbb4444", "B", qb);
         run({&a}, 2000);
-        run({&a, &b}, 30000);
+        run({&a, &b}, 45000);
         CHECK(has(a.log, "step 1: Quick Match (host side)") && has(b.log, "step 1: Quick Match (join side)"), "quick: both opened Quick Match");
         CHECK(has(a.log, "quick matched: room") && has(b.log, "quick matched: room"), "quick: paired (log line)");
         CHECK(a.flow && b.flow && a.flow->room().id == b.flow->room().id, "quick: one room");
@@ -362,10 +374,11 @@ int main()
         other.pump();
         CHECK(other.flow->in_room(), "list: a decoy public room exists");
         g_room_file.reset();
+        g_srv.room_rtt = true;   // a Worker with the room ping: the second shot shows "Ping about"
         Game a("aaaa6666aaaa6666aaaa6666aaaa6666", "A", la_), b("bbbb6666bbbb6666bbbb6666bbbb6666", "B", lb_);
         run({&b}, 3000);
         CHECK(!b.flow && !b.ap.done() && b.log.empty(), "list: the joiner waits quietly for room.txt");
-        run({&a, &b}, 30000);
+        run({&a, &b}, 45000);
         CHECK(has(a.log, "step 1: Create Room (anyone can join, \"autotest\")") && has(a.log, "privacy: anyone can join"),
               "list: host made a public room");
         CHECK(a.flow && g_room_file && g_room_file->find(a.flow->room().id) == 0, "list: room.txt holds the room id");
@@ -378,6 +391,10 @@ int main()
               "list: session start, host is host");
         CHECK(a.ap.done() && b.ap.done() && !a.ap.failed() && !b.ap.failed(), "list: done");
         CHECK(!has(a.log, "code.txt") && !has(b.log, "Join by Code"), "list: no code used");
+        CHECK(a.shots == std::vector<std::string>({"room_two", "room_ping"}) &&
+                  b.shots == std::vector<std::string>({"room_two", "room_ping"}),
+              "room page shots: both players in, then with the ping");
+        g_srv.room_rtt = false;
 
         // the room shows up late: the joiner refreshes until it is listed
         g_room_file = std::string("0123456789ab\n");

@@ -608,7 +608,7 @@ inline void Flow::tick(int64_t now_ms)
             error_text("The other player is not coming back to this match. You are in the lobby.", AfterOk::Close, "Play again");
         } else if (now_ >= rm_wait_peek_ && !waiting(Purpose::RematchPeek)) {
             rm_wait_peek_ = now_ + kRematchWaitPeekMs;
-            send(Purpose::RematchPeek, req_rematch_peek(rm_sid_, cfg_.who));
+            send(Purpose::RematchPeek, req_rematch_peek(rm_sid_, cfg_.who, true));   // "I want a rematch": the host sees it
         }
     }
     if (screen_ == Screen::Rematch && rm_peek_ok_ && !rm_offered_ && now_ >= rm_next_peek_ && !waiting(Purpose::RematchPeek)) {
@@ -804,8 +804,11 @@ inline void Flow::reply(int id, const Reply& r)
         return;
     case Purpose::RematchPeek:
         if (rm_wait_ && screen_ == Screen::Room && !in_room()) {
-            if (r.ok() && !r.rematch_offered) return;                        // not yet: peek again
-            if (r.err == Err::Network || r.err == Err::RateLimited || r.err == Err::Busy) return;   // try again
+            // not yet: peek again. Only the host's room counts ("room_ready"; an older Worker's "offered" means just that)
+            if (r.ok() && !(r.has_rematch_room ? r.rematch_room : r.rematch_offered)) return;
+            if (r.err == Err::Network || r.err == Err::RateLimited || r.err == Err::Busy || r.err == Err::BadAnswer ||
+                r.err == Err::Unavailable)
+                return;   // try again (a passing fault never makes this side the room's maker)
             // the host's room exists: ask, which joins it. Any other answer (a Worker without the peek route, the
             // session gone): ask anyway, the rematch call itself answers (joins, or says the session is over)
             rm_wait_ = false;

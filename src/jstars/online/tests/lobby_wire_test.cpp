@@ -49,6 +49,16 @@ int main()
         CHECK(req_join("../x", who).path == "/v1/rooms/-/join");   // ids from the server never leave the path
         CHECK(req_heartbeat("ab", "t").body == "{\"token\":\"t\"}");
         CHECK(req_ready("ab", "t", true).body == "{\"token\":\"t\",\"ready\":true}");
+        // rematch peek: the joiner's "want", and the "room_ready" answer (proposed Worker fields; old answers still read)
+        {
+            const Who w{"aaaa0000aaaa0000aaaa0000aaaa0000", "A", Mode::Enhanced, "b1"};
+            CHECK(req_rematch_peek("0123456789abcdef0123456789abcdef", w).body.find("want") == std::string::npos);
+            CHECK(req_rematch_peek("0123456789abcdef0123456789abcdef", w, true).body.find(R"("want":true)") != std::string::npos);
+            Reply a = parse(200, R"({"offered":true,"name":"Sabo","room_ready":false})");
+            CHECK(a.ok() && a.rematch_offered && a.has_rematch_room && !a.rematch_room && !a.has_room);
+            Reply b = parse(200, R"({"offered":true,"name":"Ace"})");
+            CHECK(b.ok() && b.rematch_offered && !b.has_rematch_room);
+        }
         // the room ping: this client's round trip to the meeting server, only when measured, capped
         CHECK(req_heartbeat("ab", "t", 42).body == "{\"token\":\"t\",\"rtt_ms\":42}");
         CHECK(req_heartbeat("ab", "t", -1).body == "{\"token\":\"t\"}");

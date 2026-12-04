@@ -259,11 +259,15 @@ inline Request req_rematch(const std::string& sid, const Who& w)
     return {"POST", "/v1/rematch", Json::dump(b)};
 }
 // Has the other player of session `sid` asked for a rematch already? (UX review A2; a Worker without the route answers
-// not_found: the lobby then simply offers Rematch.) Answer: {"offered": bool, "name": the other player's name}.
-inline Request req_rematch_peek(const std::string& sid, const Who& w)
+// not_found: the lobby then simply offers Rematch.) Answer: {"offered": bool, "name": the other player's name} and, from a
+// Worker with the proposed rematch-want field, "room_ready": whether the other player's rematch room exists.
+// want: this player chose Rematch and waits for the previous host's room (the previous joiner never makes it); a Worker
+// with the field shows the host "<name> wants a rematch" from it. Older Workers ignore it.
+inline Request req_rematch_peek(const std::string& sid, const Who& w, bool want = false)
 {
     Json::Value b = detail::who_body(w);
     b.set("sid", Json::Value::string(sid));
+    if (want) b.set("want", Json::Value::boolean(true));
     return {"POST", "/v1/rematch/peek", Json::dump(b)};
 }
 inline Request req_quick(const Who& w) { return {"POST", "/v1/quick", Json::dump(detail::who_body(w))}; }
@@ -309,6 +313,8 @@ struct Reply {
     bool closed_today = false;    // the Worker's own "closed_today" (v1.3: from any endpoint, Room ones too), not a guess
     bool rematch_offered = false; // rematch peek: the other player already asked
     std::string rematch_name;     // rematch peek: the other player's name
+    bool has_rematch_room = false;   // rematch peek: the answer says whether the other player's room exists ("room_ready")
+    bool rematch_room = false;
     bool has_room_mode = false;   // an "incompatible" answer that names the room's mode ("room_mode"; a Worker that sends it)
     Mode room_mode = Mode::Base;
     bool ok() const { return err == Err::None; }
@@ -389,6 +395,7 @@ inline Reply parse(int status, const std::string& body)
     r.quick_waiting = j.get_str("state") == "waiting";
     r.rematch_offered = j.get_bool("offered");
     r.rematch_name = j.get_str("name");
+    if (const Json::Value* rm = j.find("room_ready"); rm && rm->is_bool()) r.has_rematch_room = true, r.rematch_room = rm->b;
     if (const Json::Value* room = j.find("room")) {
         if (!parse_room(*room, r.room)) { r.err = Err::BadAnswer; return r; }
         r.has_room = true;
