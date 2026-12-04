@@ -109,8 +109,9 @@ struct Options {
     // has not changed for this many first runs (the fight ended or paused; in 2P the battle object
     // outlives the fight, so the gate items alone never say so), and starts only while it runs.
     u64 clock_stop = 60;
-    // JSTARS_NETPLAY_RESIM_DIRTY=0: every save/load compares the whole region set (no dirty-page hint).
-    bool dirty = true;
+    // JSTARS_NETPLAY_RESIM_DIRTY=1: saves/loads compare only pages the dirty-page hint saw written. Off by default
+    // (every save/load compares the whole region set): pair 20261204-111645 crashed with it on.
+    bool dirty = false;
     // JSTARS_NETPLAY_RESIM_VERIFY=<n>: every n-th hinted save/load runs the full detection and counts what
     // the hint missed (must stay 0). 0 = never.
     u32 verify = 60;
@@ -248,6 +249,11 @@ bool EnvOff(const char* name) {
     return v != nullptr && v[0] == '0';
 }
 
+bool EnvOn(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
+
 Options ParseOptions() {
     Options o;
     o.park = !EnvOff("JSTARS_NETPLAY_RESIM_PARK");
@@ -257,7 +263,7 @@ Options ParseOptions() {
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_CLOCK_STOP"); v != nullptr && *v != '\0') {
         o.clock_stop = std::strtoull(v, nullptr, 10);
     }
-    o.dirty = !EnvOff("JSTARS_NETPLAY_RESIM_DIRTY");
+    o.dirty = EnvOn("JSTARS_NETPLAY_RESIM_DIRTY");
     o.settle_fast = !EnvOff("JSTARS_NETPLAY_RESIM_SETTLE_FAST");
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_VERIFY"); v != nullptr && *v != '\0') {
         o.verify = static_cast<u32>(std::strtoul(v, nullptr, 10));
@@ -501,7 +507,7 @@ bool Configure(State& s, u64 boundary_rsp) {
     // journal) and parking (guest mapping changes are counted only then).
     const char* dirty_off = nullptr;
     if (!s.opt.dirty) {
-        dirty_off = "off (JSTARS_NETPLAY_RESIM_DIRTY=0)";
+        dirty_off = "off (JSTARS_NETPLAY_RESIM_DIRTY=1 turns it on)";
     } else if (!s.opt.park) {
         dirty_off = "off (needs parking)";
     } else if (Snapshot::ActiveGuestArbiter() == nullptr) {
