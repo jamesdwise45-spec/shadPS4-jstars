@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <tuple>
 
 #include "jstars/net/fightstate_v102.h"
 #include "jstars/net/handshake.h"
@@ -77,6 +78,7 @@ int main(int argc, char** argv) {
         CHECK(Find(td, "JSTARS_FIGHTSTATE") == Profile::kBuiltinFightState, "tester list");
         CHECK(Find(td, "JSTARS_NETPLAY_END_EXIT_S") == "8", "tester close after end");
         CHECK(Find(td, "JSTARS_NETPLAY_DET_VOICE") == "1", "tester voice-line agreement");
+        CHECK(Find(td, "JSTARS_NETPLAY_DET_AUDIO") == "0", "tester frame-paced audio off");
         CHECK(Find(td, "JSTARS_NETPLAY_PROFILE") == "<unset>", "profile var itself not re-set");
         t.v["JSTARS_NETPLAY_WINDOW"] = "4";
         t.v["JSTARS_NETPLAY_DET_TIME"] = "0";
@@ -195,6 +197,18 @@ int main(int argc, char** argv) {
         CHECK(ConfigDifferenceText(base, Profile::ConfigText(e.Fn(), "base", "tb1-9999999", "builtin-v102-00000000"))
                       .find("build differs") != std::string::npos,
               "build named");
+        for (const auto& [k, v, label] : {std::tuple{"JSTARS_NETPLAY_DET_AUDIO", "1", "frame-paced audio"},
+                                          std::tuple{"JSTARS_NETPLAY_DET_CRI", "1", "CRI frame clock"},
+                                          std::tuple{"JSTARS_NETPLAY_DET_AUDIO_FREE_MS", "0", "audio free-run limit"}}) {
+            FakeEnv a = e;
+            a.v[k] = v;
+            const std::string why_a =
+                ConfigDifferenceText(base, Profile::ConfigText(a.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000"));
+            CHECK(why_a.find(label) != std::string::npos, "%s refuses the link: %s", k, why_a.c_str());
+        }
+        CHECK(base.find("audio=0") != std::string::npos && base.find("cri=0") != std::string::npos &&
+                  base.find("free_ms=2000") != std::string::npos,
+              "audio words: %s", base.c_str());
         CHECK(ConfigDifferenceText(base, base).empty() && ConfigDifferenceText("", base).empty(), "nothing to name");
         // unset DET_TIME reads as 0, unset LOAD_SYNC as 1 (their real defaults)
         FakeEnv bare;

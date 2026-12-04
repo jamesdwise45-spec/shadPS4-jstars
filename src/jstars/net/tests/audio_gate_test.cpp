@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
     // ---- switch
     CHECK(!AudioGate::ParseOn(nullptr, nullptr), "off without netplay");
     CHECK(!AudioGate::ParseOn("", nullptr) && !AudioGate::ParseOn("0", nullptr), "empty / 0 netplay: off");
-    CHECK(AudioGate::ParseOn("host", nullptr), "on under netplay");
+    CHECK(!AudioGate::ParseOn("host", nullptr) && !AudioGate::ParseOn("host", ""), "off by default under netplay");
     CHECK(AudioGate::ParseOn("join:ABCD", "1"), "on with =1");
     CHECK(!AudioGate::ParseOn("host", "0"), "=0 turns it off");
     CHECK(!AudioGate::On(), "process switch off until Configure");
@@ -307,7 +307,7 @@ int main(int argc, char** argv) {
         const auto t0 = RealNow();
         for (int f = 1; f <= 5; ++f) {
             const auto r = g.Step(f, false, 1);
-            CHECK(r.waited_us <= 20000 + 20000, "wait bounded (%lld us)", (long long)r.waited_us);
+            CHECK(r.waited_us <= 20000 + 35000, "wait bounded, Windows timer slack (%lld us)", (long long)r.waited_us);
         }
         const auto st = g.GetStats();
         CHECK(st.timeouts >= 3, "slow writer: timeouts counted (%llu)", (unsigned long long)st.timeouts);
@@ -384,6 +384,95 @@ int main(int argc, char** argv) {
         b.join();
         CHECK(done.load(), "released by the next boundary");
         g.Disengage();
+    }
+
+    // ---- paced free run (pair 094318/094325: a 440 ms GPU stall granted 363k buffers in a burst). Free-run buffers
+    //      are not counted against the budget (fix F): two copies that stall for different times count the same at
+    //      every boundary, and the first boundary after the stall plays its whole budget (no frozen window)
+    {
+        auto run = [](int stall_ms, unsigned seed, uint64_t& free_run, int64_t& stall_real_us) {
+            AudioGate::Config cfg;
+            cfg.max_wait_us = 200000;
+            cfg.free_run_us = 20000;
+            cfg.ticker_hold_us = 0;
+            Gate g(cfg);
+            Producer p(g, {0}, {256}, 30, seed); // a fast mixer: unpaced, it would run thousands of buffers
+            p.Start();
+            Prime(g, 1);
+            std::vector<uint64_t> seq;
+            int f = 1;
+            for (; f <= 20; ++f) {
+                g.Step(f, false, 1);
+                seq.push_back(g.Done(0));
+            }
+            const auto t0 = RealNow();
+            SpinUs(stall_ms * 1000); // the main thread is stuck outside a boundary
+            stall_real_us = RealNow() - t0;
+            free_run = g.GetStats().free_run;
+            for (; f <= 80; ++f) {
+                g.Step(f, false, 1);
+                seq.push_back(g.Done(0));
+            }
+            const bool converged = g.Done(0) == g.Allowed(0);
+            p.Stop();
+            return std::make_pair(seq, converged);
+        };
+        uint64_t fa = 0, fb = 0;
+        int64_t sa = 0, sb = 0;
+        const auto a = run(60, 21, fa, sa);
+        const auto b = run(160, 22, fb, sb);
+        // Paced: at most one buffer per 5.33 ms of the stall beyond the 20 ms threshold (+1 at the start, +2 slack).
+        const uint64_t cap_a = uint64_t(std::max<int64_t>(sa - 20000, 0)) * 48000 / (1000000ull * 256) + 3;
+        const uint64_t cap_b = uint64_t(std::max<int64_t>(sb - 20000, 0)) * 48000 / (1000000ull * 256) + 3;
+        CHECK(fa > 0 && fa <= cap_a, "free run paced: %llu buffers in a %lld us stall (cap %llu)",
+              (unsigned long long)fa, (long long)sa, (unsigned long long)cap_a);
+        CHECK(fb > fa && fb <= cap_b, "longer stall, more but paced: %llu buffers in %lld us (cap %llu)",
+              (unsigned long long)fb, (long long)sb, (unsigned long long)cap_b);
+        CHECK(a.second && b.second, "both copies back at the budget after the stall");
+        CHECK(a.first.back() == b.first.back(), "counts converge (%llu vs %llu)", (unsigned long long)a.first.back(),
+              (unsigned long long)b.first.back());
+        size_t first_equal = a.first.size();
+        for (size_t i = a.first.size(); i-- > 0;) {
+            if (a.first[i] != b.first[i]) {
+                break;
+            }
+            first_equal = i;
+        }
+        CHECK(first_equal == 0, "budget counts equal at every boundary (first difference before %zu)", first_equal + 1);
+        CHECK(a.first[20] - a.first[19] >= 6 && b.first[20] - b.first[19] >= 6,
+              "the boundary after the stall plays its budget (%llu / %llu buffers)",
+              (unsigned long long)(a.first[20] - a.first[19]), (unsigned long long)(b.first[20] - b.first[19]));
+        std::printf("RESULT audio_gate_free_run_paced %llu/%llu buffers, budget counts equal throughout\n",
+                    (unsigned long long)fa, (unsigned long long)fb);
+    }
+
+    // ---- CRI server hold: its timed sleeps outlast their timer until a boundary kick, unless the main thread has
+    //      been outside a boundary for ticker_hold_us (then the timer runs as before)
+    {
+        AudioGate::Config cfg;
+        cfg.ticker_hold_us = 30000;
+        Gate g(cfg);
+        CHECK(!g.HoldTicker(false), "not engaged: never held");
+        g.Step(1, false, 1);
+        CHECK(g.HoldTicker(false), "engaged, mid-frame: held");
+        CHECK(g.HoldTicker(true) && g.GetStats().ticker_held == 1, "a held sleep counts once");
+        SpinUs(40000);
+        CHECK(!g.HoldTicker(true), "main thread out for 40 ms: the valve lets the timer run");
+        CHECK(!g.HoldTicker(false) && g.GetStats().ticker_valve == 1, "valve counted once per stall");
+        g.EnterBoundary();
+        CHECK(g.HoldTicker(false), "main thread waiting inside a boundary: held again");
+        g.LeaveBoundary();
+        CHECK(g.HoldTicker(false), "frame starts: held");
+        g.Step(2, false, 1);
+        SpinUs(40000);
+        CHECK(!g.HoldTicker(false) && g.GetStats().ticker_valve == 2, "next stall: valve again");
+        g.Disengage();
+        CHECK(!g.HoldTicker(false), "disengaged: never held");
+        AudioGate::Config off = cfg;
+        off.ticker_hold_us = 0;
+        Gate g2(off);
+        g2.Step(1, false, 1);
+        CHECK(!g2.HoldTicker(false), "hold 0: off");
     }
 
     // ---- disengage, close, boundary-thread bypass

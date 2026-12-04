@@ -39,6 +39,7 @@ struct Settings {
     bool settle = true;                    // JSTARS_NETPLAY_RESIM_SETTLE
     bool gpu_journal = true;               // JSTARS_NETPLAY_RESIM_GPU: GPU-mapped memory rewound too
     bool det_voice = true;                 // JSTARS_NETPLAY_DET_VOICE: voice-line ends agreed by both PCs
+    bool det_audio = false;                // JSTARS_NETPLAY_DET_AUDIO: frame-paced guest audio (off until proven)
     int end_exit_s = 8;                    // JSTARS_NETPLAY_END_EXIT_S: the game closes this long after a match
                                            // ended (the end line stays on screen meanwhile); 0 = keeps running
     std::string fightstate = kBuiltinFightState; // JSTARS_FIGHTSTATE
