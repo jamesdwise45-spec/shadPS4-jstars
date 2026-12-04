@@ -17,6 +17,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cfloat>
@@ -58,6 +59,7 @@
 #include "jstars/launcher/launcher_model.h"
 #include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
+#include "jstars/net/netplay_profile.h"
 #include "jstars/mode/mode.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_painter.h"
@@ -944,10 +946,16 @@ void App::StartDoctor() {
 }
 
 Session::NetplayProfile App::NetplayProfileFor(Session::NetplayProfile::Role role) const {
-    // TODO(lane B, netplay-config): take the shipped defaults and the built-in region list from
-    // the function GameLink exposes; until then the settings of today's two-copy tests.
+    // The tester profile (netplay_profile.h): the same match settings on both PCs and the built-in fight-state
+    // list. A JSTARS_FIGHTSTATE the launcher itself was started with still wins (developer runs).
+    const JStars::Net::Profile::Settings t = JStars::Net::Profile::Tester();
     Session::NetplayProfile p = Session::TestNetplayDefaults();
     p.role = role;
+    p.window = t.window;
+    p.det_time = t.det_time;
+    p.load_sync = t.load_sync;
+    p.epoch_s = t.epoch_s;
+    p.fightstate = t.fightstate;
     if (const char* f = std::getenv("JSTARS_FIGHTSTATE"); f != nullptr && *f != '\0') {
         p.fightstate = f;
     }
@@ -1256,7 +1264,20 @@ void App::StartGame(Session::NetplayProfile::Role role) {
     SDL_SetEnvironmentVariable(env, "JSTARS_GAME_DIR", s.game_dir.c_str(), true);
     SDL_UnsetEnvironmentVariable(env, "JSTARS_LAUNCHER");
     // online 1v1: one place builds the netplay settings (Role::Off clears them all)
-    for (const auto& [key, value] : Session::NetplayEnv(profile)) {
+    auto netplay_env = Session::NetplayEnv(profile);
+    if (profile.role != Session::NetplayProfile::Role::Off) {
+        // JSTARS_NETPLAY_PROFILE=tester and the rest of the tester profile's variables NetplayEnv does not set.
+        for (auto& [key, value] : JStars::Net::Profile::TesterEnv()) {
+            const bool set = std::any_of(netplay_env.begin(), netplay_env.end(),
+                                         [&](const auto& kv) { return kv.first == key; });
+            if (!set) {
+                netplay_env.emplace_back(key, value);
+            }
+        }
+    } else {
+        netplay_env.emplace_back(JStars::Net::Profile::kProfileVar, std::string());
+    }
+    for (const auto& [key, value] : netplay_env) {
         if (value.empty()) {
             SDL_UnsetEnvironmentVariable(env, key.c_str());
         } else {
