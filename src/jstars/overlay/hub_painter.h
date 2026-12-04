@@ -127,6 +127,7 @@ struct PageView {
     std::vector<NetplayButton> dialog_buttons;
     std::string busy;   // non-empty: the busy box with the spinner and this text
     std::vector<PageGuide> guide;
+    bool overlay_only = false; // only the dialog and the busy box (over a page painted elsewhere)
 };
 
 /// Screen rectangles (x0, y0, x1, y1) of the rows and dialog buttons PaintPage drew, for the mouse.

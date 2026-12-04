@@ -553,6 +553,8 @@ Action Model::DialogPick(int b) {
         return b == 0 ? Action::PickFolder : Action::None;
     case DialogKind::Crashed:
         return b == 0 ? Action::MakeBundle : Action::None;
+    case DialogKind::BundleDone:
+        return b == 0 && !bundle_path_.empty() ? Action::ShowBundle : Action::None;
     case DialogKind::ConfirmThisPc:
         return b == 0 ? Action::HostStart : Action::None;
     case DialogKind::FirewallBlocked:
@@ -692,10 +694,11 @@ Action Model::FolderChecked(const std::string& dir, const GameCheck& check) {
     if (page_ == Page::Welcome) {
         Open(Page::Main);
     }
-    if (!check.warnings.empty()) {
-        OpenDialog(DialogKind::Note, "Game folder OK", check.warnings, {"OK"});
-    } else {
-        notice_ = "Game folder OK: " + check.title_id + " version " + check.app_ver + ".";
+    // one line in the help band: the warnings (trophies) are harmless and need no dialog
+    notice_ = "Game folder OK: " + check.title_id + " version " + check.app_ver +
+              (check.update_dir.empty() ? std::string() : " (with the update folder next to it)") + ".";
+    for (const auto& w : check.warnings) {
+        notice_ += " " + w;
     }
     return Action::SaveSettings;
 }
@@ -705,21 +708,25 @@ void Model::FolderCancelled() {
     notice_ = "No folder chosen.";
 }
 
-void Model::GameEnded(bool crashed, const std::string& exit_hex) {
+void Model::GameEnded(bool crashed, const std::string& exit_hex, const std::string& cause) {
     if (crashed) {
-        OpenDialog(DialogKind::Crashed, "The game closed unexpectedly",
-                   {"The game closed unexpectedly (code " + exit_hex + ").",
-                    "A support bundle tells the team what happened. Names and addresses inside "
-                    "are replaced."},
+        std::vector<std::string> text{"The game closed unexpectedly (code " + exit_hex + ")."};
+        if (!cause.empty()) {
+            text.push_back(cause);
+        }
+        text.push_back("A support bundle tells the team what happened. Names and addresses inside "
+                       "are replaced.");
+        OpenDialog(DialogKind::Crashed, "The game closed unexpectedly", std::move(text),
                    {"Make a support bundle", "Not now"});
     }
 }
 
 void Model::BundleMade(const std::string& path, const std::string& error) {
     busy_.clear();
+    bundle_path_ = path;
     if (!path.empty()) {
         OpenDialog(DialogKind::BundleDone, "Support bundle saved",
-                   {"Send this file to the team:", path}, {"OK"});
+                   {"Send this file to the team:", path}, {"Show in folder", "OK"});
     } else {
         OpenDialog(DialogKind::BundleFailed, "Couldn't make the support bundle",
                    {error.empty() ? std::string("The bundle tool did not finish.") : error},
@@ -885,7 +892,7 @@ View Model::BuildView() const {
         if (c_.ladder) {
             v.body = "Starts the game and makes a join code for your friend. The game finds the way to connect "
                      "by itself: the same home network, a VPN app, IPv6, a router port it opens automatically" +
-                     std::string(s_.signal_url.empty() ? "." : ", a direct route through both routers, or a relay server.");
+                     std::string(s_.signal_url.empty() ? "." : ", or a direct route through both routers.");
             break;
         }
         v.body = "Your friend connects to this PC. Choose the address they can reach: your "
@@ -1012,15 +1019,15 @@ View Model::BuildView() const {
             r.value = c_.online_available ? OnOff(s_.online) : "Not in this build";
             r.enabled = true;
             r.desc = !c_.online_available ? "Online play comes in a later test build."
-                     : s_.online ? "On: play online from the Online lobby. In the game, hold the touchpad (or press "
-                                   "F2) for the lobby."
+                     : s_.online ? "On: play online from the Online lobby."
                                  : "Off: the game opens no network ports. Online lobby turns it on.";
             break;
         case RowId::Enhanced:
             r.label = "Mode";
             r.value = enhanced ? "Enhanced" : "Base";
-            r.desc = enhanced ? "Enhanced: adds HD textures and the new fighter. Left / Right or Cross switches."
-                              : "Base: the original game. Left / Right or Cross switches.";
+            // owner 2026-12-04: say that both players need the same mode
+            r.desc = "Base is the original game. Enhanced adds every improvement. Both players need the same mode "
+                     "to play each other.";
             break;
         case RowId::GameFolder:
             r.label = "Game folder";

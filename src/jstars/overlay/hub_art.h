@@ -39,6 +39,18 @@ using ImageLoader = Image (*)(const std::filesystem::path& png);
 /// Without it the images go to the emulator's ImGui texture manager.
 void SetImageLoader(ImageLoader loader);
 
+/// For the launcher: PNGs decode on a worker thread and `uploader` turns each into a texture
+/// during Pump(), on the thread that draws. Set before the first Load(); it replaces the
+/// ImageLoader. A sprite whose image has not arrived yet counts as not ready (draws nothing).
+using PixelUploader = Image (*)(const unsigned char* rgba, int width, int height);
+void SetPixelUploader(PixelUploader uploader);
+/// Hands decoded images to the PixelUploader, at most `max_uploads` per call. Call every frame.
+void Pump(int max_uploads = 8);
+/// Images still being decoded or waiting for Pump().
+int ImagesPending();
+/// Also load the manifest's "launcher" sprites (ln_*). Set before the first Load().
+void SetLauncherArt(bool on);
+
 /// Loads the manifest and starts decoding its images (once; safe to call every frame).
 void Load();
 /// True once the manifest loaded (images may still be decoding).
@@ -51,6 +63,8 @@ const std::filesystem::path& Dir();
 bool Ready(const std::string& name);
 /// The sprite's size in source pixels (0,0 when unknown).
 ImVec2 Size(const std::string& name);
+/// True if every named sprite is ready.
+bool AllReady(const std::vector<std::string>& names);
 
 /// Design space (1920 x 1080, letterboxed) to screen.
 float Scale();

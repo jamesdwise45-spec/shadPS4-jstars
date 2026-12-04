@@ -74,6 +74,7 @@
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_controller.h"
 #include "jstars/overlay/hub_painter.h"
+#include "jstars/overlay/launcher_painter.h"
 #include "jstars/overlay/list_fit.h"
 #include "sdl_window.h"
 
@@ -84,6 +85,7 @@ namespace {
 namespace fs = std::filesystem;
 namespace Art = Overlay::Art;
 namespace HubPainter = Overlay::HubPainter;
+namespace LauncherPainter = Overlay::LauncherPainter;
 
 std::string Utf8(const fs::path& p) {
     return Common::FS::PathToUTF8String(p);
@@ -498,6 +500,44 @@ Art::Image LoadSdlImage(const fs::path& png) {
                       static_cast<unsigned>(h)};
 }
 
+// The launcher's way: PNGs decode on hub_art's worker, the texture is made here on the drawing
+// thread (Art::Pump), so a first start with a fresh art folder never stalls the window.
+Art::Image UploadSdlImage(const unsigned char* rgba, int w, int h) {
+    if (g_renderer == nullptr || rgba == nullptr || w <= 0 || h <= 0) {
+        return {};
+    }
+    SDL_Texture* t = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
+    if (t == nullptr) {
+        LOG_WARNING(Frontend, "jstars launcher: no texture for a {}x{} art image: {}", w, h, SDL_GetError());
+        return {};
+    }
+    SDL_UpdateTexture(t, nullptr, rgba, w * 4);
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
+    g_textures.push_back(t);
+    return Art::Image{reinterpret_cast<ImTextureID>(t), static_cast<unsigned>(w), static_cast<unsigned>(h)};
+}
+
+// The main page's rows and their art (LauncherLayout::kRowArt).
+const char* RowArtKey(RowId id) {
+    switch (id) {
+    case RowId::Play:
+        return "play";
+    case RowId::Enhanced:
+        return "mode";
+    case RowId::GameFolder:
+        return "folder";
+    case RowId::OpenSettings:
+        return "settings";
+    case RowId::Bundle:
+        return "bundle";
+    case RowId::Quit:
+        return "quit";
+    default:
+        return "";
+    }
+}
+
 // ---- the plain look (before the game's art and font exist) --------------------------------------
 
 constexpr ImU32 kBg = IM_COL32(10, 10, 14, 255);
@@ -575,6 +615,30 @@ std::string KeyName(const std::string& icon) {
 struct BundleResult {
     std::string path, error;
 };
+
+/// Opens Explorer on the file's folder with the file selected (the folder itself elsewhere).
+bool ShowInFolder(const fs::path& file) {
+    if (file.empty()) {
+        return false;
+    }
+#ifdef _WIN32
+    fs::path f = file;
+    f.make_preferred(); // Explorer's /select wants backslashes
+    std::wstring cmd = L"explorer.exe /select,\"" + f.wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#else
+    const std::string url = "file://" + Utf8(file.parent_path());
+    return SDL_OpenURL(url.c_str());
+#endif
+}
 
 class App {
 public:
@@ -756,6 +820,21 @@ void App::LoadState(const char* argv0) {
     }
     model_ = std::make_unique<Model>(s, c);
     online_available_ = c.online_available;
+    // test only (screenshots of each main-page state): JSTARS_TEST_LAUNCHER_FOCUS = a row's index
+    // (0-5) or art key (play, mode, folder, settings, bundle, quit) focuses that row at start
+    if (const char* f = std::getenv("JSTARS_TEST_LAUNCHER_FOCUS"); f != nullptr && *f != '\0') {
+        const View v = model_->BuildView();
+        int row = -1;
+        for (size_t i = 0; i < v.rows.size(); ++i) {
+            if (std::string_view(f) == RowArtKey(v.rows[i].id) || std::string_view(f) == std::to_string(i)) {
+                row = static_cast<int>(i);
+            }
+        }
+        if (v.page == Page::Main && row >= 0) {
+            model_->Point(row);
+        }
+        LOG_INFO(Frontend, "jstars launcher: test focus '{}' -> row {}", f, row);
+    }
     if (c.online_available && c.ladder) {
         firewall_check_ = std::async(std::launch::async, [] { return !Firewall::RuleExists(Firewall::SelfExe()); });
     }
@@ -787,7 +866,14 @@ void App::ClosePads() {
 }
 
 void App::Press(Input in, bool repeatable) {
-    Handle(model_->Feed(in));
+    // if (LauncherPainter::IntroPlaying()) { LauncherPainter::SkipIntro(); return; }: the press that ends the
+    // opening does nothing else (no row, no held repeat)
+    const auto a = FeedPastIntro(*model_, in, LauncherPainter::IntroPlaying(), [] { LauncherPainter::SkipIntro(); });
+    if (!a) {
+        held_.in.reset();
+        return;
+    }
+    Handle(*a);
     held_.in = repeatable ? std::optional<Input>(in) : std::nullopt;
     held_.next = Now() + 0.40;
 }
@@ -1061,6 +1147,11 @@ void App::Handle(Action a) {
         Save(); // online may just have been turned on
         StartLobbyFromMenu();
         break;
+    case Action::ShowBundle:
+        if (!ShowInFolder(FromUtf8(model_->BundlePath()))) {
+            model_->Notice("The folder could not be opened. The bundle is at " + model_->BundlePath());
+        }
+        break;
     case Action::AllowFirewall:
         if (!firewall_add_.valid()) {
             model_->SetBusy("Waiting for Windows to confirm...");
@@ -1265,7 +1356,40 @@ void App::Paint() {
         return;
     }
     const View v = model_->BuildView();
-    if (art_started_ && Art::HasManifest() && HubPainter::Ready() && Art::FontReady()) {
+    const bool hub = art_started_ && Art::HasManifest() && HubPainter::Ready() && Art::FontReady();
+    // the main page in the main menu's art; any piece missing (an older art folder, a damaged
+    // copy): the page below, as before
+    if (hub && v.page == Page::Main && LauncherPainter::Ready()) {
+        LauncherPainter::View lv;
+        for (const auto& r : v.rows) {
+            lv.rows.push_back(LauncherPainter::Row{r.label, r.value, RowArtKey(r.id), r.focused,
+                                                   r.id == RowId::GameFolder, r.toggle});
+            if (r.id == RowId::Enhanced) {
+                lv.chip = r.value;
+            }
+        }
+        lv.help = v.help;
+        lv.notice = v.notice;
+        for (const auto& g : v.guide) {
+            lv.guide.push_back(HubPainter::PageGuide{g.icons, g.label});
+        }
+        LauncherPainter::Paint(lv, ImGui::GetTime(), &hits_);
+        if (v.dialog != DialogKind::None || !v.busy.empty()) {
+            HubPainter::PageView pv;
+            pv.key = v.key;
+            pv.overlay_only = true;
+            pv.dialog = v.dialog != DialogKind::None;
+            pv.dialog_title = v.dialog_title;
+            pv.dialog_text = v.dialog_text;
+            for (const auto& b : v.buttons) {
+                pv.dialog_buttons.push_back(HubPainter::NetplayButton{b.label, b.focused});
+            }
+            pv.busy = v.busy;
+            HubPainter::PaintPage(pv, ImGui::GetTime(), &hits_);
+        }
+        return;
+    }
+    if (hub) {
         HubPainter::PageView pv;
         pv.key = v.key;
         pv.title = v.title;
@@ -1942,7 +2066,16 @@ void App::OnGameExit(int code) {
         model_->NetplayEnded(why, stopped);
     }
     if (!stopped) {
-        model_->GameEnded(session_.Crashed(), Session::ExitHex(session_.exit_code));
+        std::string cause;
+        if (session_.Crashed() && session_.ended - session_.started <= Session::kEarlyCrash) {
+            // a crash at start-up: the graphics driver is the usual cause (the log, then the PC check)
+            const std::string log = ReadText(session_dir_ / "shad_log.txt").value_or(std::string());
+            const bool vk_ok = Session::VulkanStartFailure(log) || CheckVulkan().ok;
+            cause = Session::CrashCause(session_, log, vk_ok);
+            LOG_INFO(Frontend, "jstars launcher: early crash, vulkan in log {}, cause given {}",
+                     Session::VulkanStartFailure(log), !cause.empty());
+        }
+        model_->GameEnded(session_.Crashed(), Session::ExitHex(session_.exit_code), cause);
     }
 }
 
@@ -2061,6 +2194,7 @@ int App::Run(const char* argv0, bool lobby) {
         return 1;
     }
     SDL_SetRenderVSync(renderer_, 1);
+    SDL_SetWindowMinimumSize(window_, 960, 540); // the main page's smallest layout (launcher_art_test)
     g_renderer = renderer_;
     OpenPads();
 
@@ -2076,6 +2210,8 @@ int App::Run(const char* argv0, bool lobby) {
     ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
     ImGui_ImplSDLRenderer3_Init(renderer_);
     Art::SetImageLoader(LoadSdlImage);
+    Art::SetPixelUploader(UploadSdlImage);
+    Art::SetLauncherArt(true);
     ClearStaleHandoffs();
     if (lobby_start_) {
         StartLobby();
@@ -2105,6 +2241,7 @@ int App::Run(const char* argv0, bool lobby) {
         PollFirewallPrime();
         PollJobs();
         EnsureArt();
+        Art::Pump();
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();

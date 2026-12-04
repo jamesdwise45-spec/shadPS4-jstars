@@ -93,6 +93,9 @@ Settings ParseSettings(std::string_view text, std::string* note_out) {
     if (const auto k = j.find("keep_sessions"); k != j.end() && k->is_number_integer()) {
         const auto n = k->get<long long>();
         s.keep_sessions = n < 1 ? 1 : n > 1000 ? 1000 : static_cast<int>(n);
+        if (n == 10) {
+            s.keep_sessions = Settings{}.keep_sessions; // 10 was the old default (no row sets it): now 30
+        }
     }
     s.online_name = Str(j, "online_name");
     s.signal_url = Str(j, "signal_url");

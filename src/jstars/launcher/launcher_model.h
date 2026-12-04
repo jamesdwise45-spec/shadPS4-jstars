@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,7 @@ enum class Action : std::uint8_t {
     LinkCheck,        // a lobby match waits: continue it through the fallback firewall checks (firewall_prime.h)
     LobbyStart,       // "Online lobby": save the settings (online may just have been turned on), then start the game
                       // into the in-game lobby (as --lobby does, without any test autopilot)
+    ShowBundle,       // BundleDone dialog: open the folder of BundlePath() with the zip selected
 };
 
 enum class Page : std::uint8_t { Welcome, Main, Settings, Host, Join, Hosting, Joining, Doctor };
@@ -182,10 +184,15 @@ public:
     Action FolderChecked(const std::string& dir_utf8, const GameCheck& check);
     /// The player closed the folder picker without choosing.
     void FolderCancelled();
-    /// The game exited; `crashed` offers a support bundle.
-    void GameEnded(bool crashed, const std::string& exit_hex);
+    /// The game exited; `crashed` offers a support bundle. `cause`: plain words for the likely cause
+    /// (Session::CrashCause), shown above the offer, or "".
+    void GameEnded(bool crashed, const std::string& exit_hex, const std::string& cause = {});
     /// The bundle tool finished: path of the zip, or "" and a reason.
     void BundleMade(const std::string& path, const std::string& error);
+    /// The last bundle made ("" before any).
+    const std::string& BundlePath() const {
+        return bundle_path_;
+    }
     void SetFullscreen(bool on) {
         fullscreen_ = on;
     }
@@ -292,6 +299,7 @@ private:
     bool fullscreen_ = false;
     std::string busy_;
     std::string notice_;
+    std::string bundle_path_;
     DialogKind dialog_ = DialogKind::None;
     std::string dialog_title_;
     std::vector<std::string> dialog_text_;
@@ -315,5 +323,17 @@ private:
     DoctorReport doctor_;
     bool doctor_running_ = false;
 };
+
+/// The launcher's opening swallows the press that ends it: while `intro_playing`, only `skip()` runs and the
+/// model never sees the press (nullopt), so mashing Cross through the opening cannot also start the game.
+/// Otherwise the model's action for the press.
+template <class Skip>
+std::optional<Action> FeedPastIntro(Model& m, Input in, bool intro_playing, Skip&& skip) {
+    if (intro_playing) {
+        skip();
+        return std::nullopt;
+    }
+    return m.Feed(in);
+}
 
 } // namespace JStars::Launcher

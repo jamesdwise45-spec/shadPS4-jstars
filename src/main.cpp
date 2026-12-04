@@ -127,14 +127,9 @@ int main(int argc, char* argv[]) {
     app.allow_extras();
 
     // ---- No-args behavior ----
-    if (argc == 1 && !JStars::Launcher::EnvRequested()) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "shadPS4",
-                                 "This is a CLI application. Please use the '-b' flag for Big "
-                                 "Picture mode, or QTLauncher for a standalone GUI:\n"
-                                 "https://github.com/shadps4-emu/shadps4-qtlauncher/releases",
-                                 nullptr);
-        std::cout << app.help();
-        return -1;
+    // J-Stars: a plain double-click (no arguments) opens the J-Stars launcher, exactly like --launcher.
+    if (argc == 1) {
+        jstarsLauncher = true;
     }
 
     try {
