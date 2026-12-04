@@ -142,6 +142,9 @@ inline constexpr int64_t kRematchWaitPeekTopMs = 8000;
 // The match-ended dialog keeps "<name> wants a rematch" this long after the last answer that said so: one answer that
 // misses the other's offer never hides it; an offer that is really gone (the other stopped waiting) goes away.
 inline constexpr int64_t kRematchOfferHoldMs = 12000;
+inline constexpr const char* kRematchRoomTwoText =
+    "Rematch: press Ready when you are set. The match starts when both players are Ready.";
+inline constexpr const char* kRematchRoomAloneText = "Rematch: waiting for the other player to come back.";
 inline constexpr const char* kQuickOneAddressText =
     "Quick Match can't pair two players on the same internet connection, and only one of you can search at a time. "
     "To play someone on your connection, use Create Room and Join by Code.";
@@ -455,6 +458,7 @@ private:
     bool rm_wait_ = false;           // the previous joiner waits for the previous host's rematch room (peeks)
     int64_t rm_wait_since_ = 0, rm_wait_peek_ = 0;
     bool rm_old_worker_ = false;     // the peek route is missing: the joiner asks kRematchJoinDelayMs after it opened
+    bool rm_room_ = false;           // the room this side is in came from a rematch
     int rm_misses_ = 0;              // failed wait peeks in a row
     int64_t rm_offer_since_ = 0;     // the match-ended dialog opened (-1: at the next tick)
     void rematch_ask_after_wait(const std::string& why)
@@ -612,7 +616,7 @@ inline void Flow::open_rematch(const std::string& sid, bool host)
     rm_wait_ = true;
     rm_wait_since_ = -1, rm_wait_peek_ = 0;   // the wait's clock starts at the next tick (a flow may open before its first)
     rm_old_worker_ = false, rm_misses_ = 0;
-    busy_ = "Waiting for the other player to choose Rematch...";
+    busy_ = "Waiting for the other player to accept the rematch...";
     log("rematch_wait", {{"role", "join"}, {"sid", sid.substr(0, 8)}});
     tick(now_);
 }
@@ -643,7 +647,7 @@ inline void Flow::tick(int64_t now_ms)
         const int64_t el = rm_wait_since_ < 0 ? 0 : now_ - rm_wait_since_;
         if (el >= kRematchWaitMs) {
             // the host declined, closed its game or never answered: the client cannot tell which
-            rematch_wait_end("The other player did not choose Rematch. You are back in the lobby.", "Rematch", "timeout");
+            rematch_wait_end("The other player did not accept the rematch. You are back in the lobby.", "Rematch", "timeout");
         } else if (rm_old_worker_) {
             if (rm_wait_since_ >= 0 && el >= kRematchJoinDelayMs) rematch_ask_after_wait("old_worker");
         } else if (now_ >= rm_wait_peek_ && !waiting(Purpose::RematchPeek)) {
@@ -757,6 +761,7 @@ inline void Flow::reply(int id, const Reply& r)
             return;
         }
         enter_room(r.room, r.token);
+        rm_room_ = p == Purpose::Rematch;   // the room page says "Rematch" and gives no code instruction
         return;
     case Purpose::Heartbeat:
         if (screen_ != Screen::Room || !in_room()) return;
@@ -1161,10 +1166,14 @@ inline FlowView Flow::view() const
         }
         v.title = display_name(room_.name, kRoomNameMax, "Room");
         const std::string code = code_valid(room_.code) ? room_.code : std::string();   // server text, checked (N3)
-        if (!code.empty())
+        if (!code.empty() && !rm_room_)
             v.status = "Code " + code + (copied_room_ == room_.id ? " (copied)" : "") + "   " + mode_name(room_.mode);
+        else if (rm_room_)
+            v.status = mode_name(room_.mode);
         const bool two = room_.players() == 2;
-        if (in_room())
+        if (in_room() && rm_room_)   // Ready is never automatic after a rematch: the text says to press it
+            v.body = two ? kRematchRoomTwoText : kRematchRoomAloneText;
+        else if (in_room())
             v.body = two ? "Both players press Ready to start. The game restarts into the online match."
                          : (code.empty() ? std::string("Waiting for a player.")
                                          : "Waiting for a player. Give your friend the code " + code + ".");

@@ -732,6 +732,7 @@ private:
     Firewall::Prime prime_;
     bool primed_run_ = false;
     bool link_blocked_ = false; // the running linked game started while a block rule existed
+    std::vector<std::string> rematch_offered_; // sessions whose rematch a return already offered (lobby_handoff.h)
     std::optional<JStars::Online::Lobby::Handoff> prime_handoff_;
     double prime_next_query_ = 0.0;
     std::shared_future<Firewall::Status> prime_query_; // the running rule query (Firewall::QueryAsync)
@@ -1893,6 +1894,9 @@ bool App::TakeLobbyHandoff() {
         return ContinueLink(h); // the firewall question was the game's (hub), never the launcher's here
     } else {
         LOG_INFO(Frontend, "jstars launcher: lobby hand-off: back to the lobby");
+        if (LB::rematch_once(h, rematch_offered_)) {
+            LOG_INFO(Frontend, "jstars launcher: lobby hand-off: this session's rematch was offered already: none now");
+        }
         if (link_blocked_ || Firewall::QueryWithin(exe_, 1500).blocked) {
             h.reason = Firewall::WithBlockHint(h.reason, true);
         }

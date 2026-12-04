@@ -939,7 +939,7 @@ int main()
             q.flow.open_rematch_offer(sid, false);
             pump(p), pump(q);
             press(q, In::Cross);
-            CHECK(!q.flow.in_room() && q.flow.view().busy == "Waiting for the other player to choose Rematch...");
+            CHECK(!q.flow.in_room() && q.flow.view().busy == "Waiting for the other player to accept the rematch...");
             advance({&p, &q}, 20000);
             CHECK(!q.flow.in_room());                                   // never makes the room itself
             FlowView pv = p.flow.view();
@@ -985,8 +985,14 @@ int main()
             p.flow.open_rematch(sid, true);
             pump(p);
             CHECK(p.flow.in_room() && p.flow.room().you == 0);
+            // the rematch room: no code instruction, Ready is the players' own (tester walkthrough item 9)
+            CHECK(p.flow.view().body == kRematchRoomAloneText && p.flow.view().status.find("Code") == std::string::npos);
             advance({&p, &q}, 2500);
             CHECK(q.flow.in_room() && q.flow.room().you == 1 && q.flow.room().id == p.flow.room().id);
+            advance({&p, &q}, 10000);   // the host hears of the joiner with its next heartbeat
+            CHECK(p.flow.view().body == kRematchRoomTwoText && q.flow.view().body == kRematchRoomTwoText &&
+                  q.flow.view().status.find("Code") == std::string::npos);
+            CHECK(!p.flow.room().slots[0].ready && !q.flow.room().slots[1].ready);   // nobody is Ready by itself
             press(q, In::Cross);
             press(p, In::Cross);
             advance({&p, &q}, 7000);
@@ -1002,7 +1008,7 @@ int main()
             advance({&q}, 4000);
             FlowView qv = q.flow.view();
             CHECK(qv.title == "Rematch" && qv.rows.empty() && qv.help == "Circle: stop waiting." &&
-                  qv.busy == "Waiting for the other player to choose Rematch...");
+                  qv.busy == "Waiting for the other player to accept the rematch...");
             press(q, In::Circle);
             CHECK(q.flow.screen() == Screen::Closed && !q.flow.in_room() && g_srv.stubs[sid].room.empty());
             Client q2(cq);
@@ -1013,7 +1019,7 @@ int main()
             advance({&q2}, 3000);
             CHECK(!q2.flow.in_room() && q2.flow.view().dialog && q2.flow.view().dialog_title == "Rematch" &&
                   q2.flow.view().dialog_text.size() == 1 &&
-                  q2.flow.view().dialog_text[0] == "The other player did not choose Rematch. You are back in the lobby.");
+                  q2.flow.view().dialog_text[0] == "The other player did not accept the rematch. You are back in the lobby.");
             CHECK(g_srv.stubs[sid].room.empty());
         }
         // the host declines ("Back to the lobby") while the joiner waits: the host stops asking at once, the joiner
@@ -1034,7 +1040,7 @@ int main()
             advance({&p, &q}, kRematchWaitMs);
             CHECK(g_srv.peeks[cp.who.pid] == hp);   // the host asks nothing more
             CHECK(!q.flow.in_room() && g_srv.stubs[sid].room.empty() && q.flow.view().dialog &&
-                  q.flow.view().dialog_text[0].find("did not choose Rematch") != std::string::npos);
+                  q.flow.view().dialog_text[0].find("did not accept the rematch") != std::string::npos);
         }
         // the host's "<joiner> wants a rematch" never flickers for the whole wait (the joiner's want is refreshed within
         // its 10 s lifetime, and one missed answer never hides it); once the joiner gives up, it goes away
@@ -1076,7 +1082,7 @@ int main()
             advance({&q}, 2500);
             g_srv.down = false;
             advance({&q}, 4000);
-            CHECK(!q.flow.view().dialog && q.flow.view().busy == "Waiting for the other player to choose Rematch...");
+            CHECK(!q.flow.view().dialog && q.flow.view().busy == "Waiting for the other player to accept the rematch...");
             g_srv.down = true;
             advance({&q}, 10000);
             g_srv.down = false;

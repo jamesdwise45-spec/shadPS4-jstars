@@ -238,6 +238,21 @@ int main()
         for (const auto& kv : handoff_env(ret)) if (kv.first == kEnvKey) key_env = kv.second;
         CHECK(key_env.empty());   // a return clears it
     }
+    // a session's rematch is offered once per launcher run; a played rematch (a new sid) may be offered once in turn
+    {
+        std::vector<std::string> offered;
+        Handoff r1;
+        r1.kind = HandoffKind::Return, r1.rematch = true, r1.sid = kSid;
+        CHECK(!rematch_once(r1, offered) && r1.rematch && env_of(handoff_env(r1), kEnvLobbyRematch) == kSid);
+        Handoff again = r1;
+        CHECK(rematch_once(again, offered) && !again.rematch && env_of(handoff_env(again), kEnvLobbyRematch).empty());
+        Handoff r2 = r1;
+        r2.sid = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
+        CHECK(!rematch_once(r2, offered) && r2.rematch);
+        Handoff none;
+        none.kind = HandoffKind::Return;
+        CHECK(!rematch_once(none, offered) && offered.size() == 2);
+    }
     std::printf("lobby_handoff_test: %d checks, %d failed\n", checks, fails);
     return fails || checks == 0 ? 1 : 0;
 }
