@@ -45,6 +45,8 @@ enum class Action : std::uint8_t {
     ShowGame,         // hide the launcher until the game ends
     StopGame,         // close the game (the player stopped hosting / joining)
     RunDoctor,        // run the PC checks, then call DoctorDone
+    LinkAnyway,       // FirewallBlocked dialog: start the linked match anyway
+    LinkBack,         // FirewallBlocked dialog: don't start it (back to the launcher)
 };
 
 enum class Page : std::uint8_t { Welcome, Main, Settings, Host, Join, Hosting, Joining, Doctor };
@@ -90,6 +92,7 @@ enum class DialogKind : std::uint8_t {
     BundleFailed,
     ConfirmThisPc, // hosting on 127.0.0.1: only this PC can join
     NetplayEnded,  // the online match ended or could not start: the reason
+    FirewallBlocked, // a lobby match is about to start and a firewall rule blocks the game
 };
 
 /// One line of the PC check ("" text = not checked yet).
@@ -214,6 +217,8 @@ public:
     void NetplayEnded(const std::string& text, bool stopped_by_player);
     /// The PC checks finished.
     void DoctorDone(const DoctorReport& r);
+    /// A lobby match is about to start but Windows Firewall blocks the game: one message, Try anyway / Back.
+    void FirewallBlocked();
 
     const Settings& GetSettings() const {
         return s_;

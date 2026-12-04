@@ -200,6 +200,48 @@ int main(int argc, char** argv) {
         CHECK(p.Step(110.0, true) && p.Answered() && !p.Active(), "answered: done at once");
         p.Start(200.0);
         CHECK(!p.Step(229.0, false) && p.Step(230.0, false) && !p.Answered(), "30 s cap");
+
+        // a block rule: one clear message, never "skip" and never a prompt
+        F::Status blocked = fresh_pc;
+        blocked.rule = blocked.blocked = true;
+        CHECK(F::Decide(true, blocked, false).decision == F::Decision::Blocked, "block rule: say so");
+        CHECK(F::Decide(true, blocked, true).decision == F::Decision::Blocked, "block rule: every time");
+        CHECK(F::Decide(false, blocked, false).decision == F::Decision::Skip, "online off: still never");
+        F::Status blocked_off = blocked;
+        blocked_off.enabled = false;
+        CHECK(F::Decide(true, blocked_off, false).decision == F::Decision::Skip, "firewall off: a block rule does nothing");
+        const std::string bt = F::BlockedText();
+        CHECK(bt.find("Allow an app through Windows Firewall") != std::string::npos &&
+                  bt.find("shadps4.exe") != std::string::npos && bt.find("Private and Public") != std::string::npos,
+              "blocked text names the steps");
+        // the "could not reach" text names the firewall when a block rule exists
+        const std::string reach = "Could not reach the other player. Check the join code. Over the internet the host "
+                                  "must forward the UDP port.";
+        CHECK(F::WithBlockHint(reach, false) == reach, "no block rule: unchanged");
+        const std::string hinted = F::WithBlockHint(reach, true);
+        CHECK(hinted.rfind("Could not reach the other player.", 0) == 0 &&
+                  hinted.find("Windows Firewall is blocking J-Stars") != std::string::npos &&
+                  hinted.find("join code") == std::string::npos,
+              "block rule: firewall named: %s", hinted.c_str());
+        CHECK(F::WithBlockHint("Match settings differ.", true) == "Match settings differ.", "other reasons unchanged");
+        CHECK(F::WithBlockHint("", true).empty(), "empty stays empty");
+
+        // the launcher page: Back is the default, Try anyway starts the match
+        Model fm(Settings{}, ModelConfig{true, false, "tb1-test"});
+        fm.SetBusy("Starting");
+        fm.FirewallBlocked();
+        View fv = fm.BuildView();
+        CHECK(fv.dialog == DialogKind::FirewallBlocked && fv.dialog_title == F::BlockedTitle() &&
+                  fv.dialog_text.size() == 1 && fv.buttons.size() == 2 && !fm.Busy(),
+              "blocked dialog");
+        CHECK(fv.buttons[0].label == "Try anyway" && fv.buttons[1].label == "Back" && fv.buttons[1].focused,
+              "Back focused");
+        CHECK(fm.Feed(Input::Confirm) == Action::LinkBack && fm.GetDialog() == DialogKind::None, "Back");
+        fm.FirewallBlocked();
+        CHECK(fm.Feed(Input::Back) == Action::LinkBack, "Circle / Esc = Back");
+        fm.FirewallBlocked();
+        fm.Feed(Input::Left);
+        CHECK(fm.Feed(Input::Confirm) == Action::LinkAnyway, "Try anyway");
         std::string t = F::PromptText();
         CHECK(t.find("Allow") != std::string::npos && t.find("ollback") == std::string::npos, "prompt text");
     }

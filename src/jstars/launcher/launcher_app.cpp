@@ -405,7 +405,7 @@ Firewall::Status QueryFirewall(const fs::path& exe) {
                     VARIANT v;
                     VariantInit(&v);
                     ULONG got = 0;
-                    while (!st.rule && en->Next(1, &v, &got) == S_OK && got == 1) {
+                    while (en->Next(1, &v, &got) == S_OK && got == 1) {
                         if (v.vt == VT_DISPATCH && v.pdispVal != nullptr) {
                             INetFwRule* r = nullptr;
                             if (SUCCEEDED(v.pdispVal->QueryInterface(__uuidof(INetFwRule),
@@ -413,7 +413,17 @@ Firewall::Status QueryFirewall(const fs::path& exe) {
                                 r != nullptr) {
                                 BSTR app = nullptr;
                                 if (SUCCEEDED(r->get_ApplicationName(&app)) && app != nullptr) {
-                                    st.rule = _wcsicmp(app, want.c_str()) == 0;
+                                    if (_wcsicmp(app, want.c_str()) == 0) {
+                                        st.rule = true;
+                                        VARIANT_BOOL on = VARIANT_FALSE;
+                                        NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_OUT;
+                                        NET_FW_ACTION act = NET_FW_ACTION_ALLOW;
+                                        if (SUCCEEDED(r->get_Enabled(&on)) && on == VARIANT_TRUE &&
+                                            SUCCEEDED(r->get_Direction(&dir)) && dir == NET_FW_RULE_DIR_IN &&
+                                            SUCCEEDED(r->get_Action(&act)) && act == NET_FW_ACTION_BLOCK) {
+                                            st.blocked = true;
+                                        }
+                                    }
                                     SysFreeString(app);
                                 }
                                 r->Release();
@@ -725,6 +735,7 @@ private:
     // the firewall prompt before a linked relaunch (LOBBY_REVIEW F10)
     Firewall::Prime prime_;
     bool primed_run_ = false;
+    bool link_blocked_ = false; // the running linked game started while a block rule existed
     std::optional<JStars::Online::Lobby::Handoff> prime_handoff_;
     double prime_next_query_ = 0.0;
 #ifdef _WIN32
@@ -1060,6 +1071,20 @@ void App::Handle(Action a) {
             stop_requested_ = true;
             SDL_KillProcess(game_, true);
         }
+        break;
+    case Action::LinkAnyway:
+        if (prime_handoff_) {
+            const JStars::Online::Lobby::Handoff h = *prime_handoff_;
+            prime_handoff_.reset();
+            LOG_INFO(Frontend, "jstars launcher: firewall block rule present; linked relaunch anyway");
+            link_blocked_ = true;
+            using Role = Session::NetplayProfile::Role;
+            StartGame(h.host ? Role::Host : Role::Join, &h);
+        }
+        break;
+    case Action::LinkBack:
+        prime_handoff_.reset();
+        LOG_INFO(Frontend, "jstars launcher: firewall block rule present; the player went back");
         break;
     case Action::RunDoctor:
         StartDoctor();
@@ -1636,6 +1661,16 @@ bool App::TakeLobbyHandoff() {
         const Firewall::Plan plan = Firewall::Decide(model_->GetSettings().online, QueryFirewall(exe_), primed_run_);
         LOG_INFO(Frontend, "jstars launcher: firewall before the linked relaunch: {} ({})",
                  plan.decision == Firewall::Decision::Prime ? "ask now" : "skip", plan.why);
+        if (plan.decision == Firewall::Decision::Blocked) {
+            // one clear message in the launcher's own page; the player decides, the rule is never touched
+            prime_handoff_ = h;
+            SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+            OpenPads();
+            SDL_ShowWindow(window_);
+            SDL_RaiseWindow(window_);
+            model_->FirewallBlocked();
+            return true; // Action::LinkAnyway / LinkBack decide
+        }
 #ifdef _WIN32
         if (plan.decision == Firewall::Decision::Prime) {
             prime_socket_ = OpenPrimeSocket();
@@ -1656,6 +1691,10 @@ bool App::TakeLobbyHandoff() {
         StartGame(h.host ? Role::Host : Role::Join, &h);
     } else {
         LOG_INFO(Frontend, "jstars launcher: lobby hand-off: back to the lobby");
+        if (link_blocked_ || QueryFirewall(exe_).blocked) {
+            h.reason = Firewall::WithBlockHint(h.reason, true);
+        }
+        link_blocked_ = false;
         StartGame(Role::Off, &h);
     }
     return game_ != nullptr;
@@ -1715,8 +1754,10 @@ void App::OnGameExit(int code) {
         if (const auto text = ReadText(session_dir_ / "shad_log.txt")) {
             MergeLog(link_, Session::ScanNetplayLog(*text));
         }
-        const std::string why =
-            Session::NetplayEndText(link_, Mode::Name(model_->GetSettings().mode));
+        const std::string why = Firewall::WithBlockHint(
+            Session::NetplayEndText(link_, Mode::Name(model_->GetSettings().mode)),
+            link_blocked_ || QueryFirewall(exe_).blocked);
+        link_blocked_ = false;
         LOG_INFO(Frontend, "jstars launcher: online session ended (linked {}, reason given {})",
                  link_.linked, !why.empty());
         model_->SetLink(link_);

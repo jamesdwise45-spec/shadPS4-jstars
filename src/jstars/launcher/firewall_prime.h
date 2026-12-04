@@ -22,9 +22,11 @@ struct Status {
     bool enabled = true;         // the firewall is on for a current profile
     bool notifications = true;   // Windows shows "allow this app?" prompts on a current profile
     bool rule = false;           // a rule (allow or block) names this exe: the question was answered before
+    bool blocked = false;        // an enabled inbound block rule names this exe (block wins over allow in Windows)
 };
 
-enum class Decision { Skip, Prime };
+// Blocked: a block rule exists. The launcher says so in one message (Back / Try anyway) and never changes the rule.
+enum class Decision { Skip, Prime, Blocked };
 
 struct Plan {
     Decision decision = Decision::Skip;
@@ -40,6 +42,7 @@ inline Plan Decide(bool online, const Status& s, bool primed_this_run)
         if (primed_this_run) return {Decision::Skip, "firewall unreadable, already primed in this run"};
         return {Decision::Prime, "firewall unreadable: open the port once with the launcher in front"};
     }
+    if (s.enabled && s.blocked) return {Decision::Blocked, "a firewall rule blocks this program"};
     if (s.rule) return {Decision::Skip, "a firewall rule for this program exists"};
     if (!s.enabled) return {Decision::Skip, "the firewall is off"};
     if (!s.notifications) return {Decision::Skip, "the firewall shows no prompts (blocked apps stay blocked)"};
@@ -76,6 +79,26 @@ inline const char* PromptText()
 {
     return "Windows may ask whether J-Stars can use the network. Choose Allow so the other player can reach you. "
            "The match starts right after.";
+}
+
+// What to do in Windows (the launcher never changes a rule itself).
+inline const char* kFixSteps = "Open 'Allow an app through Windows Firewall', find shadps4.exe and tick Private and "
+                               "Public, then try again.";
+
+// The one message before a linked relaunch when a block rule exists. Buttons: Try anyway, Back (default).
+inline const char* BlockedTitle() { return "Windows Firewall is blocking J-Stars"; }
+inline std::string BlockedText()
+{
+    return std::string("Windows Firewall is blocking J-Stars, so the other player probably can't reach you. ") + kFixSteps;
+}
+
+// A link that failed with "Could not reach the other player" while a block rule exists: name the firewall as the
+// likely cause instead of the join-code / router advice. Other texts are left alone.
+inline std::string WithBlockHint(const std::string& text, bool blocked)
+{
+    static const std::string kReach = "Could not reach the other player.";
+    if (!blocked || text.compare(0, kReach.size(), kReach) != 0) return text;
+    return kReach + " Windows Firewall is blocking J-Stars on this PC, the likely cause. " + kFixSteps;
 }
 
 } // namespace JStars::Launcher::Firewall

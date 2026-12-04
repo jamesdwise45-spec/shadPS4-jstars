@@ -5,6 +5,7 @@
 #include <cctype>
 
 #include "jstars/launcher/launcher_model.h"
+#include "jstars/launcher/firewall_prime.h"
 
 namespace JStars::Launcher {
 
@@ -446,6 +447,12 @@ Action Model::Activate(RowId id, int dir) {
     return Action::None;
 }
 
+void Model::FirewallBlocked() {
+    busy_.clear();
+    OpenDialog(DialogKind::FirewallBlocked, Firewall::BlockedTitle(), {Firewall::BlockedText()},
+               {"Try anyway", "Back"}, 1);
+}
+
 Action Model::DialogPick(int b) {
     const DialogKind k = dialog_;
     dialog_ = DialogKind::None;
@@ -468,6 +475,8 @@ Action Model::DialogPick(int b) {
         return b == 0 ? Action::MakeBundle : Action::None;
     case DialogKind::ConfirmThisPc:
         return b == 0 ? Action::HostStart : Action::None;
+    case DialogKind::FirewallBlocked:
+        return b == 0 ? Action::LinkAnyway : Action::LinkBack;
     default:
         return Action::None;
     }
