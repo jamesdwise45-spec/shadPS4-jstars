@@ -6,6 +6,7 @@
 #include <atomic>
 #include <bitset>
 #include <climits>
+#include <immintrin.h>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -3324,6 +3325,39 @@ void PrePatchInstructions(u64 segment_addr, u64 segment_size) {
         TryPatchAot(reinterpret_cast<void*>(segment_addr), segment_size);
     }
 #endif
+}
+
+void AmdReciprocalEstimate(const float in[4], float rcp_out[4], float rsqrt_out[4]) {
+    // The same steps as the code GenerateReciprocalInstruction emits for the guest: native
+    // estimate, then on Intel XOR with the table entry picked by the input's top 21 bits; NaN
+    // inputs come back unchanged.
+    static const bool patch = FilterIntelCPU(nullptr) && SelectiveReciprocalPatching() &&
+                              InitializeIndexTables();
+    const __m128 x = _mm_loadu_ps(in);
+    __m128 r = _mm_rcp_ps(x);
+    __m128 q = _mm_rsqrt_ps(x);
+    _mm_storeu_ps(rcp_out, r);
+    _mm_storeu_ps(rsqrt_out, q);
+    for (int i = 0; i < 4; ++i) {
+        u32 bits;
+        std::memcpy(&bits, &in[i], 4);
+        if (in[i] != in[i]) {
+            rcp_out[i] = in[i];
+            rsqrt_out[i] = in[i];
+            continue;
+        }
+        if (!patch) {
+            continue;
+        }
+        const u32 key = bits >> 11;
+        u32 a, b;
+        std::memcpy(&a, &rcp_out[i], 4);
+        std::memcpy(&b, &rsqrt_out[i], 4);
+        a ^= static_cast<u32>(rcp_xor_values[rcp_index_table[key]]);
+        b ^= static_cast<u32>(rsqrt_xor_values[rsqrt_index_table[key]]);
+        std::memcpy(&rcp_out[i], &a, 4);
+        std::memcpy(&rsqrt_out[i], &b, 4);
+    }
 }
 
 } // namespace Core

@@ -117,4 +117,8 @@ RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_
 RedZonePatchResult PatchCpuInstructionsStatically(u64 segment_addr, u64 segment_size,
                                                   std::span<const uintptr_t> function_starts);
 
+/// Host-side copy of the guest reciprocal estimates (RCPPS/RSQRTPS on four floats) exactly as
+/// patched guest code computes them on this PC. Used for the netplay CPU maths check.
+void AmdReciprocalEstimate(const float in[4], float rcp_out[4], float rsqrt_out[4]);
+
 } // namespace Core
