@@ -29,6 +29,7 @@
 #include "jstars/m0/m0_internal.h"
 #include "jstars/net/audio_gate.h"
 #include "jstars/net/audio_ring.h"
+#include "jstars/net/cri_clock.h"
 #include "jstars/net/det_time.h"
 #include "jstars/net/diverge.h"
 #include "jstars/net/fixed_layout.h"
@@ -81,7 +82,7 @@ struct Options {
     u64 test_seed = 0;
     bool test_lag_resim_only = false; // JSTARS_NETPLAY_TEST_LAG_WHEN=resim: impairment only while predicting
     int max_delay = 0; // JSTARS_NETPLAY_MAX_DELAY=<frames>: cap the adaptive input delay (0 = default)
-    // Frame-paced guest audio (audio_gate.h): JSTARS_NETPLAY_DET_AUDIO (on under netplay, =0 off).
+    // Frame-paced guest audio (audio_gate.h): JSTARS_NETPLAY_DET_AUDIO (=1 on; off by default, R-QA-02).
     bool det_audio = false;
     AudioGate::Config audio{};
     int audio_pass = 2;        // JSTARS_NETPLAY_DET_AUDIO_PASS: CRI server passes per boundary (0, 1 after, 2 both)
@@ -143,6 +144,14 @@ struct State {
     s64 load_gate_frame = -1;   // the frame the load gate ran for last (it already ran a CRI server pass)
     u64 audio_timeout_logs = 0;
     u64 audio_first_logged = 0;
+    // Free-run diagnostics (pairs 094318/094325 and 100504/100512: the join free-ran, the host did not).
+    u64 audio_free_episodes_seen = 0;
+    u64 audio_free_buffers_seen = 0;
+    u64 audio_free_logs = 0;
+    s64 audio_prev_step_us = 0;
+    u64 audio_prev_pushed = 0, audio_prev_popped = 0, audio_prev_overflows = 0;
+    s64 audio_engaged_us = 0;
+    u64 audio_engaged_popped = 0;
     // Session files (match_files.h) and the on-screen line.
     // rec is fed from the game thread and written by whichever thread ends the match first (game thread at the end of
     // the match, main thread when the window is closed); rec_mutex covers every use after Begin (taken after
@@ -948,6 +957,7 @@ void Finish(State& s) {
     }
     LOG_WARNING(Lib_Pad, "jstars netplay: match ended at frame {}: {}", e.frame, e.message);
     Voice::LogStats();
+    CriClock::LogStats();
     if (e.region >= 0 && s.opt.window > 0) {
         LOG_WARNING(Lib_Pad,
                     "jstars netplay: first differing checksum part {} = fight item(s) {} (here {:#018x}, other PC "
@@ -1011,6 +1021,15 @@ void Finish(State& s) {
                  a.ticker_held, a.ticker_valve, t.passes.load(),
                  t.blocked.load(), t.timeouts.load(), t.wait_us.load() / 1000, r.underruns.load(),
                  r.silent_frames.load(), r.overflows.load(), r.dropped_frames.load(), r.joins.load());
+        if (s.audio_engaged_us != 0) {
+            const s64 dt = std::max<s64>(NowUs() - s.audio_engaged_us, 1);
+            LOG_INFO(Lib_Pad,
+                     "jstars netplay: frame-paced audio: host device played {} frames in {} s ({} frames/s; 48000 per "
+                     "playing port = real time); free run: {} stalls, longest {} ms",
+                     r.popped_frames.load() - s.audio_engaged_popped, dt / 1'000'000,
+                     (r.popped_frames.load() - s.audio_engaged_popped) * 1'000'000 / u64(dt), a.free_episodes,
+                     a.free_max_gap_us / 1000);
+        }
     }
     {
         auto& fx = HostEffects::Global();
@@ -1393,18 +1412,49 @@ void AudioStep(State& s, s64 frame, bool rerun, int player) {
         return;
     }
     const u32 units = (s.opt.audio_all || player <= 0) ? 1u : 0u;
-    if (units != 0 && s.opt.audio_pass >= 2 && s.load_gate_frame != frame) {
+    // With the CRI frame clock the server runs only on kicks: always the same passes per boundary (the load gate's
+    // passes come on top; they all see the same clock, so a status flip needs no particular count).
+    if (units != 0 && s.opt.audio_pass >= 2 && (s.load_gate_frame != frame || CriClock::Installed())) {
         TickerPassFor(s, frame, "before"); // requests the frame queued (play / stop) reach the mixer first
     }
     const auto r = AudioGate::Global().Step(frame, rerun, units);
     if (units != 0 && s.opt.audio_pass >= 1) {
         TickerPassFor(s, frame, "after");
     }
+    const s64 now = NowUs();
+    const auto& rt = AudioRing::GlobalTotals();
+    const u64 pushed = rt.pushed_frames.load(), popped = rt.popped_frames.load(), over = rt.overflows.load();
     if (s.audio_first_logged == 0) {
         s.audio_first_logged = 1;
+        s.audio_engaged_us = now;
+        s.audio_engaged_popped = popped;
         LOG_INFO(Lib_Pad, "jstars netplay: frame-paced audio engaged at frame {} ({} live audio writer(s))", frame,
                  r.live);
     }
+    {
+        // A free-run episode: the main thread was outside a boundary for longer than free_run_us. Say how long, how
+        // many buffers it granted, and whether the host device drained the rings at real time meanwhile (48000
+        // frames per second per playing port) or at once.
+        const auto st = AudioGate::Global().GetStats();
+        if (st.free_episodes != s.audio_free_episodes_seen && ++s.audio_free_logs <= 20) {
+            const s64 dt = std::max<s64>(now - s.audio_prev_step_us, 1);
+            LOG_WARNING(Lib_Pad,
+                        "jstars netplay: frame {}: audio free run #{}: the main thread was outside a frame boundary "
+                        "{} ms (threshold {} ms; longest so far {} ms; port {} first); {} buffers granted since the "
+                        "last boundary ({} in all); since the last boundary ({} ms) the host rings took {} frames, "
+                        "played {} ({} frames/s; 48000 per playing port = real time), {} overflows",
+                        frame, st.free_episodes, st.free_last_gap_us / 1000, s.opt.audio.free_run_us / 1000,
+                        st.free_max_gap_us / 1000, st.free_last_port, st.free_run - s.audio_free_buffers_seen,
+                        st.free_run, dt / 1000, pushed - s.audio_prev_pushed, popped - s.audio_prev_popped,
+                        (popped - s.audio_prev_popped) * 1'000'000 / u64(dt), over - s.audio_prev_overflows);
+        }
+        s.audio_free_episodes_seen = st.free_episodes;
+        s.audio_free_buffers_seen = st.free_run;
+    }
+    s.audio_prev_step_us = now;
+    s.audio_prev_pushed = pushed;
+    s.audio_prev_popped = popped;
+    s.audio_prev_overflows = over;
     if (r.timed_out && ++s.audio_timeout_logs <= 10) {
         LOG_WARNING(Lib_Pad,
                     "jstars netplay: frame {}: an audio thread did not reach the frame budget in {} us ({} live)",
@@ -1439,6 +1489,7 @@ void Step(State& s) {
             s.current = r.inputs;
             s.have_frame = true;
             Voice::Install();
+            CriClock::Install();
             Voice::OnFrame(r.frame, r.inputs[0].aux, r.inputs[1].aux, s.opt.role == Role::Host ? 0 : 1);
             SetStatus(s, s.loop->StatusLine());
             RecordFrames(s);
@@ -1655,6 +1706,7 @@ void SetFrameInputs(const Netcore::InputFrame& inputs) {
     // prediction never runs more than the window ahead of the confirmed frame), so a predicted aux
     // byte never decides anything and an aux change never costs a re-run.
     Voice::Install();
+    CriClock::Install();
     {
         const Netcore::Frame lagged = Netcore::Frame(s.resim_run_frame) - Netcore::Frame(s.opt.window + 8);
         Netcore::Input8 a0, a1;

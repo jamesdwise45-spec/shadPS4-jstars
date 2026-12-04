@@ -25,7 +25,7 @@ std::atomic<uint32_t> g_latency{0};
 
 bool ParseOn(const char* netplay, const char* det_audio) {
     const bool netplay_on = netplay != nullptr && *netplay != '\0' && std::string_view(netplay) != "0";
-    return netplay_on && !(det_audio != nullptr && det_audio[0] == '0');
+    return netplay_on && det_audio != nullptr && det_audio[0] == '1'; // off by default (R-QA-02)
 }
 
 Gate::Gate(const Config& cfg, NowFn now) : cfg_(cfg), now_(now != nullptr ? now : &SteadyUs) {}
@@ -208,6 +208,9 @@ Take Gate::Acquire(int port, uint32_t buffer_frames, bool consume) {
             if (free_start_us_ == 0) {
                 free_start_us_ = now;
                 ++st_.free_episodes;
+                st_.free_last_gap_us = uint64_t(now - last_raise_us_);
+                st_.free_max_gap_us = std::max(st_.free_max_gap_us, st_.free_last_gap_us);
+                st_.free_last_port = port;
             }
             const uint64_t credit =
                 uint64_t(now - free_start_us_) * cfg_.sample_rate / (1'000'000ull * buffer_frames) + 1;
@@ -221,13 +224,16 @@ Take Gate::Acquire(int port, uint32_t buffer_frames, bool consume) {
             if (!consume) {
                 return Take::Play;
             }
-            ++p.done;
             if (free_run) {
+                // Not counted against the budget (REALTIME_SOURCES_AUDIT / CRI_VOICE_END_ANALYSIS fix F): a stall
+                // must not leave the port ahead of the budget, or its audio freezes afterwards for a time that
+                // depends on how long the stall lasted on this PC.
                 ++p.free_granted;
                 ++st_.free_run;
                 ++st_.played;
                 return Take::Play;
             }
+            ++p.done;
             if (mute_) {
                 ++st_.muted;
                 p.after_mute = true;

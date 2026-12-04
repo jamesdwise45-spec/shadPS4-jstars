@@ -206,6 +206,11 @@ std::string ConfigText(const GetEnvFn& get, const std::string& mode, const std::
     }
     add("movie", on_unless_0("JSTARS_NETPLAY_DET_MOVIE"));
     add("voice", on_unless_0("JSTARS_NETPLAY_DET_VOICE")); // voice-line agreement (Input8.aux) must match
+    const char* da = g("JSTARS_NETPLAY_DET_AUDIO");
+    add("audio", Set(da) && da[0] == '1' ? "1" : "0"); // frame-paced guest audio (audio_gate.h), off by default
+    const char* cri = g("JSTARS_NETPLAY_DET_CRI");
+    add("cri", Set(cri) && cri[0] == '1' ? "1" : "0"); // CRI server on the frame clock (cri_clock_hook.cpp)
+    add("free_ms", std::to_string(std::clamp<long>(ToLong(g("JSTARS_NETPLAY_DET_AUDIO_FREE_MS"), 2000), 0, 60000)));
     add("max_delay", Set(g("JSTARS_NETPLAY_MAX_DELAY")) ? Word(g("JSTARS_NETPLAY_MAX_DELAY")) : std::string("0"));
     if (window == 0) {
         add("state_sync", on_unless_0("JSTARS_NETPLAY_STATE_SYNC"));

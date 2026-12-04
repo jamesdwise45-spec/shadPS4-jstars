@@ -31,9 +31,9 @@
 //     free_run_us while the main thread is not inside a boundary (BoundaryScope), writers run free so a main thread
 //     that waits for the audio thread cannot deadlock. Free run is paced at real time (one buffer per buffer period
 //     since the episode began, never a burst: pair 094318/094325 granted 363k buffers in 440 ms of a GPU stall), and
-//     the counts converge again once the budget passes them (a free-run writer is ahead and waits). The boundary
-//     thread itself is never gated.
-// Netplay only: on when JSTARS_NETPLAY is set unless JSTARS_NETPLAY_DET_AUDIO=0; game_link Configures and the first
+//     free-run buffers do not count against the budget (no bank: the port is never left ahead, so audio does not
+//     freeze after a stall). The boundary thread itself is never gated.
+// Netplay only and off by default (R-QA-02): on with JSTARS_NETPLAY set and JSTARS_NETPLAY_DET_AUDIO=1; game_link Configures and the first
 // Step engages it. Not engaged, Acquire answers Off at once and the stock path runs unchanged.
 #pragma once
 
@@ -50,7 +50,7 @@ class Probe;
 
 namespace JStars::Net::AudioGate {
 
-// Pure parse (nullptr = unset): on with `netplay` set (not "0") unless `det_audio` starts with '0'.
+// Pure parse (nullptr = unset): on only with `netplay` set (not "0") and `det_audio` starting with '1'.
 bool ParseOn(const char* netplay, const char* det_audio);
 
 struct Config {
@@ -86,6 +86,9 @@ struct Stats {
     uint64_t muted = 0;         // buffers granted Mute
     uint64_t free_run = 0;      // buffers granted by the free-run valve
     uint64_t free_episodes = 0; // free-run episodes (stalls longer than free_run_us)
+    uint64_t free_last_gap_us = 0; // the newest episode: how long the main thread had been outside a boundary
+    uint64_t free_max_gap_us = 0;
+    int free_last_port = -1;       // the port whose writer started it
     uint64_t ticker_held = 0;   // CRI server sleeps held past their timer until a boundary kick
     uint64_t ticker_valve = 0;  // ... released by the valve instead (main thread out for ticker_hold_us)
     uint64_t bypassed = 0;      // calls from the boundary thread (never gated)

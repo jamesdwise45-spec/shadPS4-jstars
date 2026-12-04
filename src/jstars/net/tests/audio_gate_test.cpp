@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
     // ---- switch
     CHECK(!AudioGate::ParseOn(nullptr, nullptr), "off without netplay");
     CHECK(!AudioGate::ParseOn("", nullptr) && !AudioGate::ParseOn("0", nullptr), "empty / 0 netplay: off");
-    CHECK(AudioGate::ParseOn("host", nullptr), "on under netplay");
+    CHECK(!AudioGate::ParseOn("host", nullptr) && !AudioGate::ParseOn("host", ""), "off by default under netplay");
     CHECK(AudioGate::ParseOn("join:ABCD", "1"), "on with =1");
     CHECK(!AudioGate::ParseOn("host", "0"), "=0 turns it off");
     CHECK(!AudioGate::On(), "process switch off until Configure");
@@ -386,8 +386,9 @@ int main(int argc, char** argv) {
         g.Disengage();
     }
 
-    // ---- paced free run (pair 094318/094325: a 440 ms GPU stall granted 363k buffers in a burst) and convergence
-    //      afterwards: two copies stall for different times, then count the same again once the budget passes them
+    // ---- paced free run (pair 094318/094325: a 440 ms GPU stall granted 363k buffers in a burst). Free-run buffers
+    //      are not counted against the budget (fix F): two copies that stall for different times count the same at
+    //      every boundary, and the first boundary after the stall plays its whole budget (no frozen window)
     {
         auto run = [](int stall_ms, unsigned seed, uint64_t& free_run, int64_t& stall_real_us) {
             AudioGate::Config cfg;
@@ -437,9 +438,12 @@ int main(int argc, char** argv) {
             }
             first_equal = i;
         }
-        CHECK(first_equal <= 30, "equal again from boundary %zu (stall after 20)", first_equal + 1);
-        std::printf("RESULT audio_gate_free_run_paced %llu/%llu buffers, converged at boundary %zu\n",
-                    (unsigned long long)fa, (unsigned long long)fb, first_equal + 1);
+        CHECK(first_equal == 0, "budget counts equal at every boundary (first difference before %zu)", first_equal + 1);
+        CHECK(a.first[20] - a.first[19] >= 6 && b.first[20] - b.first[19] >= 6,
+              "the boundary after the stall plays its budget (%llu / %llu buffers)",
+              (unsigned long long)(a.first[20] - a.first[19]), (unsigned long long)(b.first[20] - b.first[19]));
+        std::printf("RESULT audio_gate_free_run_paced %llu/%llu buffers, budget counts equal throughout\n",
+                    (unsigned long long)fa, (unsigned long long)fb);
     }
 
     // ---- CRI server hold: its timed sleeps outlast their timer until a boundary kick, unless the main thread has
