@@ -73,10 +73,16 @@ static std::string ConfigLabel(const std::string& key) {
     return key;
 }
 
-std::string ConfigDifferenceText(const std::string& local_text, const std::string& remote_text) {
+std::string ConfigDifferenceText(const std::string& local_text, const std::string& remote_text, bool local_partial,
+                                 bool remote_partial) {
     if (local_text.empty() || remote_text.empty())
         return {};
-    const auto mine = ConfigWords(local_text), theirs = ConfigWords(remote_text);
+    auto mine = ConfigWords(local_text), theirs = ConfigWords(remote_text);
+    // a cut text: its last word may be cut too, and keys after it are unknown (not "not set")
+    if (local_partial && !mine.empty())
+        mine.pop_back();
+    if (remote_partial && !theirs.empty())
+        theirs.pop_back();
     const auto find = [](const std::vector<std::pair<std::string, std::string>>& v, const std::string& k) {
         for (const auto& kv : v)
             if (kv.first == k)
@@ -89,7 +95,12 @@ std::string ConfigDifferenceText(const std::string& local_text, const std::strin
     for (const auto& kv : theirs)
         if (std::find(keys.begin(), keys.end(), kv.first) == keys.end())
             keys.push_back(kv.first);
+    const auto has = [](const std::vector<std::pair<std::string, std::string>>& v, const std::string& k) {
+        return std::any_of(v.begin(), v.end(), [&](const auto& kv) { return kv.first == k; });
+    };
     for (const std::string& k : keys) {
+        if ((local_partial && !has(mine, k)) || (remote_partial && !has(theirs, k)))
+            continue;
         const std::string a = find(mine, k), b = find(theirs, k);
         if (a == b)
             continue;
@@ -100,7 +111,8 @@ std::string ConfigDifferenceText(const std::string& local_text, const std::strin
             return "the build differs" + both + " Both players need the same release.";
         if (k == "fightstate")
             return "the fight-state list differs" + both + " Both players need the same release, unzipped whole.";
-        return "the " + ConfigLabel(k) + " setting differs" + both +
+        const std::string label = ConfigLabel(k);
+        return "the " + label + (label == k ? std::string() : " (" + k + ")") + " setting differs" + both +
                " Start the match from the launcher on both PCs (no custom netplay switches).";
     }
     return {};
@@ -144,7 +156,8 @@ std::string RefusalText(Refusal r, const HandshakeInfo& local, const HandshakeIn
     case Refusal::Eboot:
         return "Game version differs: the two game dumps are not identical. Both players need the same game files.";
     case Refusal::Config: {
-        const std::string why = ConfigDifferenceText(local.config_text, remote.config_text);
+        const std::string why = ConfigDifferenceText(local.config_text, remote.config_text, local.config_text_partial,
+                                                     remote.config_text_partial);
         if (!why.empty())
             return "Match settings differ between the two PCs: " + why;
         return "Match settings differ between the two PCs. Both players need the same netplay settings.";
@@ -301,11 +314,26 @@ size_t EncodeHello(const HandshakeInfo& i, bool have_yours, uint8_t* buf, size_t
     w.U64(i.config_digest);
     w.U64(i.determinism_digest);
     w.U32(i.mxcsr);
-    // Optional trailing field (older Hellos end here): the readable config text.
-    const size_t cl = std::min(i.config_text.size(), kMaxConfigText);
-    if (cl > 0) {
+    // Optional trailing fields (older Hellos end here): the readable config text. First field: up to kLegacyConfigText
+    // bytes, cut after a whole word; extension: the rest (tag, u16 length), always present when the first field is full
+    // so the reader can tell a complete text from a cut one.
+    const std::string text = i.config_text.substr(0, std::min(i.config_text.size(), kMaxConfigText));
+    if (!text.empty()) {
+        size_t cl = text.size();
+        if (cl > kLegacyConfigText) {
+            cl = kLegacyConfigText;
+            const size_t sp = text.rfind(' ', kLegacyConfigText);
+            if (sp != std::string::npos && sp > 0)
+                cl = sp; // the extension starts with the space
+        }
         w.U8(uint8_t(cl));
-        w.Bytes(i.config_text.data(), cl);
+        w.Bytes(text.data(), cl);
+        if (cl < text.size() || cl == kLegacyConfigText) {
+            const size_t rest = text.size() - cl;
+            w.U8(kConfigExtTag);
+            w.U16(uint16_t(rest));
+            w.Bytes(text.data() + cl, rest);
+        }
     }
     return w.Ok() ? w.Size() : 0;
 }
@@ -346,8 +374,19 @@ bool DecodeHello(std::span<const uint8_t> data, HandshakeInfo& out, bool& have_y
         char text[kMaxConfigText];
         if (!r.Bytes(text, cl))
             return false;
-        for (int k = 0; k < cl; ++k) // printable ASCII only: shown in a sentence
+        size_t total = cl;
+        bool ext = false;
+        if (r.Remaining() >= 3 && data[data.size() - r.Remaining()] == kConfigExtTag) {
+            r.U8();
+            const uint16_t n = r.U16();
+            if (size_t(n) > kMaxConfigText - cl || !r.Bytes(text + cl, n))
+                return false;
+            total += n;
+            ext = true;
+        }
+        for (size_t k = 0; k < total; ++k) // printable ASCII only: shown in a sentence
             i.config_text.push_back((text[k] >= 0x20 && text[k] < 0x7F) ? text[k] : '?');
+        i.config_text_partial = cl == kLegacyConfigText && !ext;
     }
     i.role = Role(role);
     have_yours = hy != 0;

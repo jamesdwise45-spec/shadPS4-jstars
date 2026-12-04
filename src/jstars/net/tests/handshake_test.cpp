@@ -238,6 +238,95 @@ int main(int argc, char** argv) {
               "wrong session text");
     }
 
+    // ---- long config text (> 255 bytes): extension field, older readers, the named key
+    {
+        // a text like the tester profile's, grown past the first field: 25 more words "keyNN=vvv..."
+        std::string text = "mode=base build=tb1-aaaa";
+        for (int k = 0; k < 25; ++k) {
+            char w[48];
+            std::snprintf(w, sizeof w, " key%02d=%s", k, k == 20 ? "late" : "vvvvvvvvvvvvvvvvvvvvvvv");
+            text += w;
+        }
+        CHECK(text.size() > 600 && text.size() <= kMaxConfigText, "test text %zu bytes", text.size());
+        HandshakeInfo x = Base(Role::Host);
+        x.build_label = std::string(kMaxBuildLabel, 'b');
+        x.config_text = text;
+        uint8_t big[1500];
+        size_t n = EncodeHello(x, true, big, sizeof big);
+        HandshakeInfo back;
+        bool hy = false;
+        CHECK(n > 0 && DecodeHello({big, n}, back, hy), "long hello round trip");
+        CHECK(back.config_text == text && !back.config_text_partial, "full text back (%zu)", back.config_text.size());
+        // the largest Hello stays VPN-safe
+        x.config_text = std::string(kMaxConfigText + 50, 'z');
+        for (size_t k = 9; k < x.config_text.size(); k += 10)
+            x.config_text[k] = ' ';
+        n = EncodeHello(x, true, big, sizeof big);
+        CHECK(n > 0 && n <= 1200, "largest hello %zu bytes <= 1200", n);
+        CHECK(DecodeHello({big, n}, back, hy) && back.config_text.size() == kMaxConfigText, "cut at kMaxConfigText");
+        // a 1200-byte buffer (host_loop tx_) holds it
+        CHECK(EncodeHello(x, true, big, 1200) == n, "fits host_loop tx_");
+
+        // first field: whole words only, so a reader of an earlier build sees complete key=value pairs
+        x.config_text = text;
+        n = EncodeHello(x, false, big, sizeof big);
+        HandshakeInfo plain = x;
+        plain.config_text.clear();
+        const size_t fixed = EncodeHello(plain, false, big, sizeof big); // the fixed part alone
+        uint8_t again[1500];
+        n = EncodeHello(x, false, again, sizeof again);
+        CHECK(n > fixed + 3, "has trailing fields");
+        const uint8_t cl = again[fixed];
+        CHECK(cl <= kLegacyConfigText && cl > 200, "first field %u bytes", cl);
+        CHECK(text[cl] == ' ' && text[cl - 1] != ' ' && again[fixed + 1 + cl] == kConfigExtTag, "cut before a space");
+        // truncations: only the cuts at a field end (or within 2 bytes of the extension tag) still decode
+        for (size_t k = 0; k < n; ++k) {
+            const bool field_end = k == fixed || (k >= fixed + 1 + cl && k <= fixed + 1 + cl + 2);
+            CHECK(DecodeHello({again, k}, back, hy) == field_end, "truncation at %zu", k);
+        }
+        // an earlier build's reader: stops after the first field (simulate: drop the extension)
+        HandshakeInfo old;
+        CHECK(DecodeHello({again, fixed + 1 + cl}, old, hy) && old.config_text == text.substr(0, cl), "older-style hello");
+        CHECK(!old.config_text_partial, "a short first field is complete");
+        // an earlier build's writer: raw cut at 255, no extension -> partial
+        uint8_t raw[1500];
+        std::memcpy(raw, again, fixed);
+        raw[fixed] = 255;
+        std::memcpy(raw + fixed + 1, text.data(), 255);
+        CHECK(DecodeHello({raw, fixed + 256}, old, hy) && old.config_text_partial && old.config_text.size() == 255,
+              "raw 255 cut is partial");
+        // a bad extension length is refused
+        uint8_t bad[1500];
+        std::memcpy(bad, again, n);
+        bad[fixed + 1 + cl + 1] = 0xFF;
+        bad[fixed + 1 + cl + 2] = 0xFF;
+        CHECK(!DecodeHello({bad, n}, old, hy), "oversize extension refused");
+
+        // the refusal names the key that differs, even past the first 255 bytes
+        HandshakeInfo h1 = Base(Role::Host), j1 = Base(Role::Join);
+        h1.config_text = text;
+        std::string other = text;
+        other.replace(other.find("key20=late"), 10, "key20=soon");
+        j1.config_text = other;
+        j1.config_digest = 8;
+        uint8_t hb[1500];
+        const size_t hn = EncodeHello(j1, false, hb, sizeof hb);
+        HandshakeInfo jr;
+        CHECK(DecodeHello({hb, hn}, jr, hy), "join hello decodes");
+        const Verdict v = Compare(h1, jr);
+        CHECK(v.reason == Refusal::Config && v.message.find("key20 setting differs (theirs soon, yours late)") !=
+                                                 std::string::npos,
+              "key named: %s", v.message.c_str());
+        CHECK(Compare(jr, h1).reason == Refusal::Config, "symmetric");
+        // against a partial text, a key it never saw is not called "not set"
+        HandshakeInfo cut = jr;
+        cut.config_text = other.substr(0, 255);
+        cut.config_text_partial = true;
+        const Verdict vp = Compare(h1, cut);
+        CHECK(vp.reason == Refusal::Config && vp.message.find("not set") == std::string::npos, "partial: %s",
+              vp.message.c_str());
+    }
+
     // ---- CPU math digest
     {
         const uint64_t d1 = DeterminismDigest(), d2 = DeterminismDigest(IntrinsicRecip);

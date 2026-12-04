@@ -171,6 +171,7 @@ int main(int argc, char** argv) {
         const std::string base = Profile::ConfigText(e.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
         std::printf("  config text (%zu bytes): %s\n", base.size(), base.c_str());
         CHECK(base.size() <= kMaxConfigText, "fits the Hello field (%zu)", base.size());
+        CHECK(base.size() + 200 <= kMaxConfigText, "room to grow in the Hello (%zu of %zu)", base.size(), kMaxConfigText);
         for (const char* k : {"mode=base", "build=tb1-1a2b3c4", "window=8", "det_time=1", "load_sync=1",
                               "fightstate=builtin-v102-00000000", "epoch=1764800000"})
             CHECK(base.find(k) != std::string::npos, "has %s", k);
@@ -183,7 +184,7 @@ int main(int argc, char** argv) {
         FakeEnv w = e;
         w.v["JSTARS_NETPLAY_WINDOW"] = "4";
         const std::string w4 = Profile::ConfigText(w.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
-        CHECK(ConfigDifferenceText(base, w4).find("prediction window setting differs (theirs 4, yours 8)") !=
+        CHECK(ConfigDifferenceText(base, w4).find("prediction window (window) setting differs (theirs 4, yours 8)") !=
                   std::string::npos,
               "window text: %s", ConfigDifferenceText(base, w4).c_str());
         FakeEnv d = e;
@@ -236,7 +237,7 @@ int main(int argc, char** argv) {
                   v.message.find("Base or Enhanced") != std::string::npos,
               "refusal names the mode: %s", v.message.c_str());
         CHECK(Compare(b, a).reason == Refusal::Config, "symmetric");
-        uint8_t buf[600];
+        uint8_t buf[1500];
         const size_t n = EncodeHello(a, true, buf, sizeof buf);
         HandshakeInfo back;
         bool hy = false;
@@ -248,9 +249,13 @@ int main(int argc, char** argv) {
         CHECK(n0 > 0 && n0 < n && DecodeHello({buf, n0}, back, hy) && back.config_text.empty(),
               "Hello without the field still decodes");
         HandshakeInfo big = a;
-        big.config_text = std::string(400, 'k');
-        const size_t nb = EncodeHello(big, false, buf, sizeof buf);
-        CHECK(nb > 0 && DecodeHello({buf, nb}, back, hy) && back.config_text.size() == kMaxConfigText, "long text cut");
+        big.config_text = std::string(400, 'k');   // past the first field: the extension carries the rest
+        size_t nb = EncodeHello(big, false, buf, sizeof buf);
+        CHECK(nb > 0 && DecodeHello({buf, nb}, back, hy) && back.config_text == big.config_text, "400 bytes whole");
+        big.config_text = std::string(2000, 'k');
+        nb = EncodeHello(big, false, buf, sizeof buf);
+        CHECK(nb > 0 && nb <= 1200 && DecodeHello({buf, nb}, back, hy) && back.config_text.size() == kMaxConfigText,
+              "long text cut at kMaxConfigText");
         a.config_text = "mode=base x=\x01";
         const size_t nc = EncodeHello(a, false, buf, sizeof buf);
         CHECK(nc > 0 && DecodeHello({buf, nc}, back, hy) && back.config_text == "mode=base x=?", "text sanitized");

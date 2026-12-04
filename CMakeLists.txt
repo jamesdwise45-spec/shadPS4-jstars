@@ -713,6 +713,7 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/mode/mode.h
             src/jstars/mode/mode_runtime.cpp
             src/jstars/launcher/game_check.cpp
+            src/jstars/launcher/firewall_prime.h
             src/jstars/launcher/game_check.h
             src/jstars/launcher/join_check.h
             src/jstars/launcher/launcher.h

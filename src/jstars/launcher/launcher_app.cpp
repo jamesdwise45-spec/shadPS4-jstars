@@ -6,7 +6,10 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <netfw.h>
 #pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 #else
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -54,6 +57,7 @@
 #include "jstars/assets/hub_art_builder.h"
 #include "jstars/assets/hub_art_job.h"
 #include "jstars/online/lobby_handoff.h"
+#include "jstars/launcher/firewall_prime.h"
 #include "jstars/launcher/game_check.h"
 #include "jstars/launcher/join_check.h"
 #include "jstars/launcher/launcher.h"
@@ -358,6 +362,127 @@ DoctorLine CheckGameFiles(const std::string& dir_utf8) {
 }
 
 /// Reads what the game appended to its log since the last call (the log is shared for reading).
+// ---- the firewall prompt before a linked relaunch (firewall_prime.h, LOBBY_REVIEW F10) -----------------------------
+
+#ifdef _WIN32
+/// What Windows Firewall says about this program. Reading needs no admin rights; nothing is changed.
+Firewall::Status QueryFirewall(const fs::path& exe) {
+    Firewall::Status st;
+    const HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninit = SUCCEEDED(ci);
+    INetFwPolicy2* pol = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER,
+                                   __uuidof(INetFwPolicy2), reinterpret_cast<void**>(&pol))) &&
+        pol != nullptr) {
+        long types = 0;
+        pol->get_CurrentProfileTypes(&types);
+        bool any_on = false, any_notify = false;
+        for (const NET_FW_PROFILE_TYPE2 p :
+             {NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC}) {
+            if ((types & p) == 0) {
+                continue;
+            }
+            VARIANT_BOOL on = VARIANT_FALSE, off = VARIANT_TRUE;
+            if (SUCCEEDED(pol->get_FirewallEnabled(p, &on)) && on == VARIANT_TRUE) {
+                any_on = true;
+                if (SUCCEEDED(pol->get_NotificationsDisabled(p, &off)) && off == VARIANT_FALSE) {
+                    any_notify = true;
+                }
+            }
+        }
+        st.enabled = any_on;
+        st.notifications = any_notify;
+        std::error_code ec;
+        const std::wstring want = fs::weakly_canonical(exe, ec).wstring();
+        INetFwRules* rules = nullptr;
+        if (SUCCEEDED(pol->get_Rules(&rules)) && rules != nullptr) {
+            IUnknown* unk = nullptr;
+            if (SUCCEEDED(rules->get__NewEnum(&unk)) && unk != nullptr) {
+                IEnumVARIANT* en = nullptr;
+                if (SUCCEEDED(unk->QueryInterface(__uuidof(IEnumVARIANT), reinterpret_cast<void**>(&en))) &&
+                    en != nullptr) {
+                    st.known = true;
+                    VARIANT v;
+                    VariantInit(&v);
+                    ULONG got = 0;
+                    while (!st.rule && en->Next(1, &v, &got) == S_OK && got == 1) {
+                        if (v.vt == VT_DISPATCH && v.pdispVal != nullptr) {
+                            INetFwRule* r = nullptr;
+                            if (SUCCEEDED(v.pdispVal->QueryInterface(__uuidof(INetFwRule),
+                                                                     reinterpret_cast<void**>(&r))) &&
+                                r != nullptr) {
+                                BSTR app = nullptr;
+                                if (SUCCEEDED(r->get_ApplicationName(&app)) && app != nullptr) {
+                                    st.rule = _wcsicmp(app, want.c_str()) == 0;
+                                    SysFreeString(app);
+                                }
+                                r->Release();
+                            }
+                        }
+                        VariantClear(&v);
+                    }
+                    en->Release();
+                }
+                unk->Release();
+            }
+            rules->Release();
+        }
+        pol->Release();
+    }
+    if (uninit) {
+        CoUninitialize();
+    }
+    return st;
+}
+
+/// Opens the match's UDP port on every interface (the next free one if it is taken) and starts a receive, which is
+/// what makes Windows ask. Returns INVALID_SOCKET when it could not.
+SOCKET OpenPrimeSocket() {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return INVALID_SOCKET;
+    }
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        WSACleanup();
+        return INVALID_SOCKET;
+    }
+    BOOL excl = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons(Session::kNetplayPort);
+    if (::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        a.sin_port = 0;
+        if (::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+            closesocket(s);
+            WSACleanup();
+            return INVALID_SOCKET;
+        }
+    }
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    char b[16];
+    recv(s, b, sizeof(b), 0); // nothing arrives; the call is what counts
+    return s;
+}
+
+void ClosePrimeSocket(SOCKET s) {
+    if (s != INVALID_SOCKET) {
+        closesocket(s);
+        WSACleanup();
+    }
+}
+#else
+Firewall::Status QueryFirewall(const fs::path&) {
+    Firewall::Status st; // no firewall prompt outside Windows
+    st.known = true;
+    st.enabled = false;
+    return st;
+}
+#endif
+
 struct LogTail {
     fs::path path;
     std::uintmax_t offset = 0;
@@ -544,6 +669,7 @@ private:
     bool TakeLobbyHandoff(); // after a game exit: lobby_handoff.json -> relaunch (INGAME_LOBBY_DESIGN 1b)
     void WatchHandoff();     // a game that wrote its hand-off but does not end is ended by PID (LOBBY_REVIEW F9)
     void ClearStaleHandoffs();
+    void PollFirewallPrime(); // the firewall prompt before a linked relaunch (firewall_prime.h)
     Session::NetplayProfile NetplayProfileFor(Session::NetplayProfile::Role role) const;
     void WatchGame();
     void PollLink();
@@ -596,6 +722,14 @@ private:
     bool stop_requested_ = false;
     std::string launch_id_;     // JSTARS_LAUNCH_ID of the running game: its hand-off must name it (LOBBY_REVIEW F9)
     double handoff_seen_ = 0.0; // when the running game's hand-off file appeared (0 = not yet)
+    // the firewall prompt before a linked relaunch (LOBBY_REVIEW F10)
+    Firewall::Prime prime_;
+    bool primed_run_ = false;
+    std::optional<JStars::Online::Lobby::Handoff> prime_handoff_;
+    double prime_next_query_ = 0.0;
+#ifdef _WIN32
+    SOCKET prime_socket_ = INVALID_SOCKET;
+#endif
     fs::path code_file_;
     std::vector<LogTail> log_tails_;
     Session::NetplayLog link_;
@@ -1499,6 +1633,25 @@ bool App::TakeLobbyHandoff() {
     }
     using Role = Session::NetplayProfile::Role;
     if (h.kind == LB::HandoffKind::Link) {
+        const Firewall::Plan plan = Firewall::Decide(model_->GetSettings().online, QueryFirewall(exe_), primed_run_);
+        LOG_INFO(Frontend, "jstars launcher: firewall before the linked relaunch: {} ({})",
+                 plan.decision == Firewall::Decision::Prime ? "ask now" : "skip", plan.why);
+#ifdef _WIN32
+        if (plan.decision == Firewall::Decision::Prime) {
+            prime_socket_ = OpenPrimeSocket();
+            if (prime_socket_ != INVALID_SOCKET) {
+                // the launcher in front, the port open: Windows' own prompt shows over this window
+                prime_handoff_ = h;
+                prime_.Start(Now());
+                prime_next_query_ = Now() + 0.5;
+                model_->SetBusy(Firewall::PromptText());
+                SDL_ShowWindow(window_);
+                SDL_RaiseWindow(window_);
+                return true; // PollFirewallPrime relaunches
+            }
+            LOG_WARNING(Frontend, "jstars launcher: the port for the firewall prompt could not be opened");
+        }
+#endif
         LOG_INFO(Frontend, "jstars launcher: lobby hand-off: linked relaunch as {}", h.host ? "host" : "join");
         StartGame(h.host ? Role::Host : Role::Join, &h);
     } else {
@@ -1506,6 +1659,35 @@ bool App::TakeLobbyHandoff() {
         StartGame(Role::Off, &h);
     }
     return game_ != nullptr;
+}
+
+void App::PollFirewallPrime() {
+    if (!prime_.Active()) {
+        return;
+    }
+    bool rule = false;
+    if (Now() >= prime_next_query_) {
+        prime_next_query_ = Now() + 0.5;
+        rule = QueryFirewall(exe_).rule;
+    }
+    if (!prime_.Step(Now(), rule)) {
+        return;
+    }
+#ifdef _WIN32
+    ClosePrimeSocket(prime_socket_);
+    prime_socket_ = INVALID_SOCKET;
+#endif
+    primed_run_ = true;
+    model_->SetBusy("");
+    LOG_INFO(Frontend, "jstars launcher: firewall prompt {}; linked relaunch",
+             prime_.Answered() ? "answered" : "not answered in 30 s");
+    if (!prime_handoff_) {
+        return;
+    }
+    const JStars::Online::Lobby::Handoff h = *prime_handoff_;
+    prime_handoff_.reset();
+    using Role = Session::NetplayProfile::Role;
+    StartGame(h.host ? Role::Host : Role::Join, &h);
 }
 
 void App::OnGameExit(int code) {
@@ -1670,6 +1852,7 @@ int App::Run(const char* argv0) {
                 SDL_StopTextInput(window_);
             }
         }
+        PollFirewallPrime();
         PollJobs();
         EnsureArt();
         ImGui_ImplSDLRenderer3_NewFrame();

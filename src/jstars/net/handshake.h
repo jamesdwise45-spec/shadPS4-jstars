@@ -25,7 +25,12 @@ namespace JStars::Net {
 inline constexpr uint8_t kNetVersion = 1;    // this layer's packet format
 inline constexpr uint16_t kNetMagic = 0x484A; // bytes 'J','H'
 inline constexpr size_t kMaxBuildLabel = 31;
-inline constexpr size_t kMaxConfigText = 255;
+// The readable config text: up to kMaxConfigText bytes. The Hello's first config field holds at most kLegacyConfigText
+// (whole words); the rest goes in a tagged, length-prefixed extension (kConfigExtTag, u16 length) that Hellos of earlier
+// builds of this release ignore. With a 31-byte label the Hello stays under kVpnSafeDatagram (1200).
+inline constexpr size_t kMaxConfigText = 1024;
+inline constexpr size_t kLegacyConfigText = 255;
+inline constexpr uint8_t kConfigExtTag = 0xC7;
 
 enum class Role : uint8_t { Host = 0, Join = 1 };
 
@@ -45,8 +50,11 @@ struct HandshakeInfo {
     std::array<uint8_t, 32> eboot_sha256{}; // kEbootUnknown when this PC could not hash its eboot
     uint64_t config_digest = 0;         // settings that change the simulation
     // The same settings as "key=value" words separated by spaces (netplay_profile.h ConfigText), so a refusal can name
-    // the one that differs. Optional trailing field of the Hello (<= kMaxConfigText printable ASCII); "" = not sent.
+    // the one that differs. Optional trailing fields of the Hello (<= kMaxConfigText printable ASCII); "" = not sent.
     std::string config_text;
+    // Decoded from a Hello that cut its text at kLegacyConfigText with no extension (an earlier build): its last word
+    // and the keys after it are unknown, so a refusal never names them.
+    bool config_text_partial = false;
     uint64_t determinism_digest = 0;    // DeterminismDigest(...)
     uint32_t mxcsr = 0;                 // ReadMxcsr() on the gameplay thread
     uint8_t input_delay = 2;            // starting input delay, frames
@@ -82,7 +90,8 @@ std::string RefusalText(Refusal r, const HandshakeInfo& local, const HandshakeIn
 // Text for refusals known without the other side's details (Timeout, Session, NetVersion with only their version byte).
 std::string RefusalText(Refusal r, uint8_t their_net_version = 0);
 // The first setting that differs between two config texts, in plain words ("" when none can be named).
-std::string ConfigDifferenceText(const std::string& local_text, const std::string& remote_text);
+std::string ConfigDifferenceText(const std::string& local_text, const std::string& remote_text,
+                                 bool local_partial = false, bool remote_partial = false);
 
 // ---- CPU math digest ----
 // in: 4 floats; out: the reciprocal and reciprocal-square-root approximations of each, exactly as the game computes them.

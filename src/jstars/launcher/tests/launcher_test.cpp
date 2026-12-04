@@ -15,6 +15,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "jstars/launcher/firewall_prime.h"
 #include "jstars/launcher/game_check.h"
 #include "jstars/launcher/launcher_model.h"
 #include "jstars/launcher/launcher_session.h"
@@ -168,6 +169,39 @@ int main(int argc, char** argv) {
               "the local test Worker is kept");
         const Settings lob_back = ParseSettings(DumpSettings(lob, ps));
         CHECK(lob_back.signal_url == lob.signal_url && lob_back.install_id == lob.install_id, "lobby keys round trip");
+    }
+
+    // ---- the firewall prompt before a linked relaunch (LOBBY_REVIEW F10) -------------------------
+    {
+        namespace F = JStars::Launcher::Firewall;
+        F::Status fresh_pc;   // firewall on, prompts on, no rule yet
+        fresh_pc.known = true;
+        CHECK(F::Decide(true, fresh_pc, false).decision == F::Decision::Prime, "no rule yet: ask with the launcher in front");
+        CHECK(F::Decide(false, fresh_pc, false).decision == F::Decision::Skip, "online off: never");
+        F::Status ruled = fresh_pc;
+        ruled.rule = true;
+        CHECK(F::Decide(true, ruled, false).decision == F::Decision::Skip, "rule exists: skip");
+        F::Status off = fresh_pc;
+        off.enabled = false;
+        CHECK(F::Decide(true, off, false).decision == F::Decision::Skip, "firewall off: skip");
+        F::Status quiet = fresh_pc;
+        quiet.notifications = false;
+        CHECK(F::Decide(true, quiet, false).decision == F::Decision::Skip, "no prompts shown: skip");
+        F::Status unknown;
+        CHECK(F::Decide(true, unknown, false).decision == F::Decision::Prime &&
+                  F::Decide(true, unknown, true).decision == F::Decision::Skip,
+              "unreadable firewall: once per run");
+        CHECK(!F::Decide(true, fresh_pc, false).why.empty(), "a reason for the log");
+
+        F::Prime p;
+        CHECK(!p.Active() && p.Step(0.0, false), "idle prime is done");
+        p.Start(100.0);
+        CHECK(p.Active() && !p.Step(101.0, false) && !p.Step(129.9, false), "waits for an answer");
+        CHECK(p.Step(110.0, true) && p.Answered() && !p.Active(), "answered: done at once");
+        p.Start(200.0);
+        CHECK(!p.Step(229.0, false) && p.Step(230.0, false) && !p.Answered(), "30 s cap");
+        std::string t = F::PromptText();
+        CHECK(t.find("Allow") != std::string::npos && t.find("ollback") == std::string::npos, "prompt text");
     }
 
     // ---- the game folder check ----------------------------------------------------------------
