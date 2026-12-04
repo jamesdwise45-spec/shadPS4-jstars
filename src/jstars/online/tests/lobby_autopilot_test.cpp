@@ -82,7 +82,7 @@ struct Game {
             }
         }
     }
-    void open(Entry e, const std::string& sid = {})
+    void open(Entry e, const std::string& sid = {}, bool offer = false)
     {
         FlowConfig c;
         c.who = Who{pid, name, Mode::Enhanced, "b1"};
@@ -91,7 +91,8 @@ struct Game {
         flow = std::make_unique<Flow>(std::move(c));
         flow->tick(g_now);
         if (sid.empty()) flow->open(e);
-        else flow->open_rematch(sid);
+        else if (offer) flow->open_rematch_offer(sid, true);
+        else flow->open_rematch(sid, ap.config().role == ApRole::Host);   // as the glue does
         pump();
     }
     void frame()
@@ -101,6 +102,7 @@ struct Game {
         case ApDo::OpenCreate: open(Entry::CreateRoom); break;
         case ApDo::OpenJoin: open(Entry::JoinCode); break;
         case ApDo::OpenRematch: open(Entry::Recent, ap.config().sid); break;
+        case ApDo::OpenRematchOffer: open(Entry::Recent, ap.config().sid, true); break;
         case ApDo::OpenQuick: open(Entry::QuickMatch); break;
         case ApDo::OpenList: open(Entry::RoomList); break;
         default: break;
@@ -282,6 +284,48 @@ int main()
         Env e3;
         for (auto& kv : autopilot_env(lh, ApStart::Return, true)) e3[kv.first] = kv.second;
         CHECK(config_of(e3).role == ApRole::Off, "after the rematch the autopilot stops");
+    }
+
+    // ---- REMATCH=late: the joiner chooses Rematch first; the host sees "<name> wants a rematch", keeps seeing it,
+    //      and accepts after 15 s; one room, host slot 0, a new session with the same sides -----------------------------
+    {
+        const std::string sid2 = "c0ffee00c0ffee00c0ffee00c0ffee00";
+        g_srv.stubs[sid2] = MockWorker::Server::Stub{{pa, pb}, {}, {}};   // a finished session of A (host) and B
+        ApLauncher lh, lj;
+        lh.cfg = hc, lj.cfg = jc;
+        lh.cfg.rematch_late = lj.cfg.rematch_late = true;
+        lh.returns = lj.returns = 1;
+        lh.last_sid = lj.last_sid = sid2;
+        Env eh, ej;
+        for (auto& kv : autopilot_env(lh, ApStart::Return, true)) eh[kv.first] = kv.second;
+        for (auto& kv : autopilot_env(lj, ApStart::Return, false)) ej[kv.first] = kv.second;
+        CHECK(eh[kEnvAutopilotRematch] == "late" && config_of(eh).rematch_late && config_of(eh).rematch,
+              "launcher passes REMATCH=late on");
+        Game h3(pa, "A", config_of(eh)), j3(pb, "B", config_of(ej));
+        run({&h3, &j3}, 1000);
+        CHECK(h3.flow && h3.flow->screen() == Screen::Rematch && !j3.flow->in_room(), "late: host on the dialog, joiner waits");
+        run({&h3, &j3}, 13000);
+        CHECK(h3.flow->screen() == Screen::Rematch && has(h3.log, "rematch late: offer seen") &&
+                  !has(h3.log, "rematch late: Accept"),
+              "late: the host sees the offer and still waits");
+        run({&h3, &j3}, 45000);
+        CHECK(has(h3.log, "rematch late: Accept"), "late: the host accepts");
+        CHECK(h3.flow->in_room() && h3.flow->room().you == 0 && j3.flow->in_room() && j3.flow->room().you == 1 &&
+                  h3.flow->room().id == j3.flow->room().id,
+              "late: one room, the host in slot 0");
+        CHECK(h3.handoffs.size() == 1 && j3.handoffs.size() == 1 && h3.handoffs[0].host && !j3.handoffs[0].host,
+              "late: a new session, same sides");
+        CHECK(h3.ap.done() && j3.ap.done() && !h3.ap.failed() && !j3.ap.failed(), "late: step 2 done");
+        // no offer ever (the joiner never comes): the host fails after 60 s with a plain line
+        const std::string sid3 = "c0ffee11c0ffee11c0ffee11c0ffee11";
+        g_srv.stubs[sid3] = MockWorker::Server::Stub{{pa, pb}, {}, {}};
+        lh.last_sid = sid3;
+        Env e4;
+        for (auto& kv : autopilot_env(lh, ApStart::Return, true)) e4[kv.first] = kv.second;
+        Game h4(pa, "A", config_of(e4));
+        run({&h4}, kAutopilotLateOfferMs + 1000);
+        CHECK(h4.ap.failed() && has(h4.log, "FAILED: rematch late: no \"wants a rematch\" offer within 60 s"),
+              "late: no offer -> a clean failure");
     }
 
     // ---- step 2 without REMATCH=1, or without a session: stops / fails, sends nothing -------------------------------
