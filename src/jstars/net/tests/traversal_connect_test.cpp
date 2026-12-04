@@ -142,13 +142,16 @@ void TestLinkOverLoopback(const std::filesystem::path& dir) {
     ConnectPlan hp;
     std::thread host([&] { hp = Connect(h); });
 
-    std::string code;
-    for (int i = 0; i < 300 && code.empty(); ++i) {
+    // As the launcher does: wait for code_ready in the status file (written right after the code file), then read the
+    // code. Reading the status as soon as the code file appears raced under the sanitizer build.
+    bool ready = false;
+    for (int i = 0; i < 300 && !ready; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        code = ReadAll(h.code_file);
+        ready = ParseNetStatus(ReadAll(h.status_file)).code_ready;
     }
+    EXPECT(ready);
+    const std::string code = ReadAll(h.code_file);
     EXPECT(!code.empty());
-    EXPECT(ParseNetStatus(ReadAll(h.status_file)).code_ready);
     LadderCode lc;
     EXPECT(DecodeLadderCode(code, lc) == JoinCodeError::Ok);
     EXPECT(lc.nonce == h.nonce && lc.cands.size() == 1);
