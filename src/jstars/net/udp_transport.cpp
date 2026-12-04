@@ -18,14 +18,19 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mstcpip.h>
+#include <windows.h>
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 #else
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -71,6 +76,12 @@ using SockLen = socklen_t;
 #endif
 
 Sock S(uint64_t v) { return Sock(v); }
+
+int64_t SteadyUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 // Fill a sockaddr for `a` as seen from a socket of family v6sock.
 SockLen ToSockaddr(const NetAddress& a0, bool v6sock, sockaddr_storage& ss) {
@@ -209,13 +220,29 @@ bool UdpTransport::Open(const UdpConfig& cfg, std::string* error) {
     if (::getsockname(S(sock_), reinterpret_cast<sockaddr*>(&bound), &blen) != 0)
         return fail("The netplay socket could not be set up.");
     port_ = FromSockaddr(bound).port;
+#ifdef _WIN32
+    // WaitReadable: the socket sets this event when a datagram arrives (the socket stays non-blocking).
+    if (WSAEVENT ev = WSACreateEvent(); ev != WSA_INVALID_EVENT) {
+        if (WSAEventSelect(S(sock_), ev, FD_READ) == 0)
+            read_event_ = ev;
+        else
+            WSACloseEvent(ev);
+    }
+#endif
     open_ = true;
     return true;
 }
 
 void UdpTransport::Close() {
+    StopReceiveThread();
     if (S(sock_) != kBad)
         CloseSock(S(sock_));
+#ifdef _WIN32
+    if (read_event_ != nullptr) {
+        WSACloseEvent(static_cast<WSAEVENT>(read_event_));
+        read_event_ = nullptr;
+    }
+#endif
     sock_ = ~uint64_t(0); // INVALID_SOCKET on Windows, -1 elsewhere
     open_ = false;
     port_ = 0;
@@ -302,6 +329,201 @@ void UdpTransport::Send(int to, std::span<const uint8_t> data) {
     }
 }
 
+#ifdef _WIN32
+namespace {
+// One high-resolution waitable timer per waiting thread (falls back to a plain one before Windows 10 1803).
+HANDLE WaitTimer() {
+    struct Holder {
+        HANDLE h = nullptr;
+        ~Holder() {
+            if (h != nullptr)
+                CloseHandle(h);
+        }
+    };
+    thread_local Holder t;
+    if (t.h == nullptr) {
+        t.h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (t.h == nullptr)
+            t.h = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }
+    return t.h;
+}
+} // namespace
+#endif
+
+bool UdpTransport::WaitReadable(int64_t timeout_us) {
+    if (!open_)
+        return false;
+    if (timeout_us < 0)
+        timeout_us = 0;
+    if (rx_thread_.joinable()) {
+        {
+            std::lock_guard lk(q_mutex_);
+            if (!q_.empty())
+                return true;
+        }
+#ifdef _WIN32
+        const HANDLE ev = static_cast<HANDLE>(q_event_);
+        HANDLE timer = WaitTimer();
+        DWORD r;
+        if (timer != nullptr) {
+            LARGE_INTEGER due;
+            due.QuadPart = -std::max<int64_t>(timeout_us * 10, 1);
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            const HANDLE hs[2] = {ev, timer};
+            r = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+            if (r != WAIT_OBJECT_0 + 1)
+                CancelWaitableTimer(timer);
+        } else {
+            r = WaitForSingleObject(ev, DWORD((timeout_us + 999) / 1000));
+        }
+        return r == WAIT_OBJECT_0;
+#else
+        std::unique_lock lk(q_mutex_);
+        return q_cv_.wait_for(lk, std::chrono::microseconds(timeout_us), [this] { return !q_.empty(); });
+#endif
+    }
+#ifdef _WIN32
+    if (read_event_ == nullptr) {
+        // No event (should not happen): a short plain wait, as before.
+        SleepEx(DWORD((timeout_us + 999) / 1000), FALSE);
+        return false;
+    }
+    const HANDLE ev = static_cast<HANDLE>(read_event_);
+    HANDLE timer = WaitTimer();
+    DWORD r;
+    if (timer != nullptr) {
+        LARGE_INTEGER due;
+        due.QuadPart = -std::max<int64_t>(timeout_us * 10, 1); // relative, 100 ns units
+        SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+        const HANDLE hs[2] = {ev, timer};
+        r = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+        if (r != WAIT_OBJECT_0 + 1)
+            CancelWaitableTimer(timer);
+    } else {
+        r = WaitForSingleObject(ev, DWORD((timeout_us + 999) / 1000));
+    }
+    if (r == WAIT_OBJECT_0) {
+        // Reset only after waking: a datagram that arrives later re-signals (the receive that follows re-arms
+        // FD_READ), one that arrived before the wait woke it at once. Never a lost wake-up.
+        WSAResetEvent(ev);
+        return true;
+    }
+    return false;
+#else
+    pollfd p{};
+    p.fd = S(sock_);
+    p.events = POLLIN;
+    const int ms = int(std::min<int64_t>((timeout_us + 999) / 1000, 1000000));
+    return ::poll(&p, 1, ms) > 0 && (p.revents & POLLIN) != 0;
+#endif
+}
+
+bool UdpTransport::StartReceiveThread() {
+    if (!open_ || rx_thread_.joinable())
+        return rx_thread_.joinable();
+#ifdef _WIN32
+    if (read_event_ == nullptr)
+        return false;
+    if (q_event_ == nullptr)
+        q_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr); // auto-reset
+    if (q_event_ == nullptr)
+        return false;
+#endif
+    rx_stop_.store(false);
+    rx_thread_ = std::thread([this] { ReceiveThreadMain(); });
+    return true;
+}
+
+void UdpTransport::StopReceiveThread() {
+    if (!rx_thread_.joinable())
+        return;
+    rx_stop_.store(true);
+#ifdef _WIN32
+    if (read_event_ != nullptr)
+        WSASetEvent(static_cast<WSAEVENT>(read_event_));
+#endif
+    rx_thread_.join();
+    std::lock_guard lk(q_mutex_);
+    q_.clear();
+#ifdef _WIN32
+    if (q_event_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(q_event_));
+        q_event_ = nullptr;
+    }
+#endif
+}
+
+void UdpTransport::ReceiveThreadMain() {
+    static_assert(sizeof(sockaddr_storage) <= 128);
+    std::array<uint8_t, 2048> buf{};
+    while (!rx_stop_.load(std::memory_order_relaxed)) {
+        // Block until the socket has data (or 50 ms, to notice a stop).
+#ifdef _WIN32
+        const DWORD w = WaitForSingleObject(static_cast<HANDLE>(read_event_), 50);
+        if (rx_stop_.load(std::memory_order_relaxed))
+            break;
+        if (w == WAIT_OBJECT_0)
+            WSAResetEvent(static_cast<WSAEVENT>(read_event_)); // the drain below re-arms FD_READ
+#else
+        pollfd p{};
+        p.fd = S(sock_);
+        p.events = POLLIN;
+        if (::poll(&p, 1, 50) <= 0)
+            continue;
+#endif
+        bool any = false;
+        for (int guard = 0; guard < 256; ++guard) {
+            sockaddr_storage ss{};
+            SockLen len = SockLen(sizeof(ss));
+            const auto n = ::recvfrom(S(sock_), reinterpret_cast<char*>(buf.data()), int(buf.size()), 0,
+                                      reinterpret_cast<sockaddr*>(&ss), &len);
+            if (n < 0) {
+                const int e = LastErr();
+                if (WouldBlock(e))
+                    break;
+#ifdef _WIN32
+                if (e == WSAEMSGSIZE || e == WSAECONNRESET || e == WSAENETRESET)
+                    continue;
+#else
+                if (e == EINTR || e == ECONNREFUSED)
+                    continue;
+#endif
+                break;
+            }
+            Queued q;
+            q.at = SteadyUs();
+            std::memcpy(q.addr.data(), &ss, sizeof(ss));
+            q.bytes.assign(buf.begin(), buf.begin() + n);
+            {
+                std::lock_guard lk(q_mutex_);
+                if (q_.size() >= 4096) {
+                    q_.pop_front();
+                    ++q_dropped_;
+                }
+                q_.push_back(std::move(q));
+            }
+            any = true;
+        }
+        if (any) {
+#ifdef _WIN32
+            SetEvent(static_cast<HANDLE>(q_event_));
+#else
+            q_cv_.notify_all();
+#endif
+        }
+    }
+}
+
+int64_t UdpTransport::HeldDueInUs() const {
+    if (held_.empty())
+        return -1;
+    const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    return std::max<int64_t>(held_.front().due - now, 0);
+}
+
 void UdpTransport::SetTestImpairment(int64_t lag_us, double loss_pct, uint64_t seed) {
     lag_us_ = lag_us > 0 ? lag_us : 0;
     loss_ppm_ = loss_pct > 0 ? uint32_t(std::min(loss_pct, 100.0) * 10000.0) : 0u;
@@ -330,6 +552,7 @@ int UdpTransport::Receive(int& from, uint8_t* buf, size_t cap) {
         if (!h.bytes.empty())
             std::memcpy(buf, h.bytes.data(), h.bytes.size());
         from = h.from;
+        last_arrival_us_ = std::max(h.due, last_arrival_us_);
         return int(h.bytes.size());
     }
     return -1;
@@ -340,31 +563,48 @@ int UdpTransport::ReceiveRaw(int& from, uint8_t* buf, size_t cap) {
         return -1;
     for (int guard = 0; guard < 64; ++guard) {
         sockaddr_storage ss{};
-        SockLen len = SockLen(sizeof(ss));
-        const auto n = ::recvfrom(S(sock_), reinterpret_cast<char*>(rx_.data()), int(rx_.size()), 0,
-                                  reinterpret_cast<sockaddr*>(&ss), &len);
-        if (n < 0) {
-            const int e = LastErr();
-            if (WouldBlock(e))
+        size_t len_rx = 0;
+        int64_t at = 0;
+        if (rx_thread_.joinable()) {
+            std::lock_guard lk(q_mutex_);
+            if (q_.empty())
                 return -1;
+            Queued& q = q_.front();
+            std::memcpy(&ss, q.addr.data(), sizeof(ss));
+            len_rx = q.bytes.size();
+            if (len_rx <= rx_.size() && len_rx != 0)
+                std::memcpy(rx_.data(), q.bytes.data(), len_rx);
+            at = q.at;
+            q_.pop_front();
+        } else {
+            SockLen len = SockLen(sizeof(ss));
+            const auto n = ::recvfrom(S(sock_), reinterpret_cast<char*>(rx_.data()), int(rx_.size()), 0,
+                                      reinterpret_cast<sockaddr*>(&ss), &len);
+            if (n < 0) {
+                const int e = LastErr();
+                if (WouldBlock(e))
+                    return -1;
 #ifdef _WIN32
-            if (e == WSAEMSGSIZE) { // bigger than our buffer: never one of ours
-                ++stats_.dropped_oversize;
-                continue;
-            }
-            if (e == WSAECONNRESET || e == WSAENETRESET)
-                continue;
+                if (e == WSAEMSGSIZE) { // bigger than our buffer: never one of ours
+                    ++stats_.dropped_oversize;
+                    continue;
+                }
+                if (e == WSAECONNRESET || e == WSAENETRESET)
+                    continue;
 #else
-            if (e == EINTR || e == ECONNREFUSED)
-                continue;
+                if (e == EINTR || e == ECONNREFUSED)
+                    continue;
 #endif
-            return -1;
+                return -1;
+            }
+            len_rx = size_t(n);
+            at = SteadyUs();
         }
-        const size_t len_rx = size_t(n);
         if (len_rx > kMaxDatagram || len_rx > cap) {
             ++stats_.dropped_oversize; // truncated datagrams are dropped, never handed up
             continue;
         }
+        last_arrival_us_ = at;
         const NetAddress src = FromSockaddr(ss);
         int idx = -1;
         for (int i = 0; i < kSlots; ++i)

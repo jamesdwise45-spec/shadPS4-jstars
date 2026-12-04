@@ -73,6 +73,7 @@ struct RunResult {
     Frame spectator_reached = 0;
     int spectator_compared = 0;
     double seconds = 0;
+    LinkStats net{};               // all links: datagrams sent / lost / delivered
     void Fail(const std::string& w) {
         if (ok)
             why = w;
@@ -407,6 +408,7 @@ inline RunResult Run(const RunConfig& rc) {
         t = std::max(nt, t + 50);
     }
     res.mean_sync_diff = sync_n ? sync_sum / sync_n : 0;
+    res.net = net.Total();
     res.seconds = std::chrono::duration<double>(Clock::now() - t_begin).count();
 
     for (int i = 0; i < rc.peers; ++i) {

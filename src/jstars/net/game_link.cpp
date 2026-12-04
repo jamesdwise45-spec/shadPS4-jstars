@@ -25,6 +25,7 @@
 #include "core/libraries/pad/pad.h"
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/linker.h"
+#include "input/controller.h"
 #include "jstars/frame_clock.h"
 #include "jstars/m0/m0_internal.h"
 #include "jstars/net/audio_gate.h"
@@ -34,6 +35,7 @@
 #include "jstars/net/diverge.h"
 #include "jstars/net/fixed_layout.h"
 #include "jstars/net/media_gate.h"
+#include "jstars/net/pace.h"
 #include "jstars/net/voice_agree.h"
 #include "jstars/net/game_link.h"
 #include "jstars/pad_script.h"
@@ -99,7 +101,20 @@ struct Options {
     u64 session_nonce = 0;       // JSTARS_NETPLAY_SESSION=<16 hex>: the launcher's nonce (host), 0 = random
     int end_exit_s = 0;          // JSTARS_NETPLAY_END_EXIT_S: close the game this long after the match ended
     bool tester = false;         // JSTARS_NETPLAY_PROFILE=tester: in-match status line
+    // Latency switches (netplay only, all off by default; =1 / a value turns one on, the tester profile sets them):
+    bool pace = false;      // JSTARS_NETPLAY_PACE: time sync slews the vblank period (pace.h)
+    bool event_wait = false; // JSTARS_NETPLAY_EVENT_WAIT: waits for the other PC's input wake on the socket event
+    int resend_us = 0;      // JSTARS_NETPLAY_RESEND_US: mid-frame resend of unacknowledged inputs (0 = off; 8000)
+    bool fast_slew = false; // JSTARS_NETPLAY_FAST_SLEW=1: up to 4.5 % slew while >= 1 frame apart (default:
+                            // +1 % when behind, -0.5 % when ahead)
+    double hold_ahead = 0;  // JSTARS_NETPLAY_HOLD=<frames>: hold one boundary when this far ahead for 60 frames
+    bool keep_presses = false; // JSTARS_NETPLAY_KEEP_PRESSES: a delay drop moves a press one frame instead of eating it
+    int save_gap = 0;       // JSTARS_NETPLAY_SAVE_GAP: sparse_max_gap (0 = netcore 4; 1 = save every predicted frame)
+    bool rx_thread = false; // JSTARS_NETPLAY_RX_THREAD: receive thread stamps each packet on arrival
+    bool suggest = false;   // JSTARS_NETPLAY_SUGGEST: send new presses between boundaries as provisional input
 };
+
+constexpr s64 kWaitTimeoutUs = 2000; // event wait: wake at least this often (sends, timeouts, the load gate)
 
 enum class Phase { Setup, Linked, Ended, Off };
 
@@ -169,6 +184,12 @@ struct State {
     std::string fightstate_label;
     s64 last_overlay_us = 0;
     bool eboot_note_logged = false;
+    // Latency counters (LogLatency).
+    u64 waits = 0, waits_woken = 0; // waits for the other PC's input; woken by an arriving datagram
+    s64 wait_us = 0;
+    s64 wait_max_us = 0;
+    u64 latency_runs = 0;           // first runs since the last latency line
+    std::atomic<u64> local_bytes{0}; // s.local as 8 bytes, for the keep-alive thread (suggestions)
 };
 
 // How long the exit path waits for a session-file writer busy on the game thread.
@@ -324,6 +345,42 @@ Options ParseOptions() {
              o.det_audio ? "on" : "OFF", 48000 * o.audio.period_us / 1'000'000, o.audio.max_wait_us / 1000,
              o.audio.free_run_us / 1000, o.audio.ticker_hold_us / 1000, o.audio_pass, o.audio_all ? "every boundary" : "player 1's reads",
              o.audio_latency / 48);
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_PACE"); v2 != nullptr && *v2 != '\0') {
+        o.pace = v2[0] == '1';
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_EVENT_WAIT"); v2 != nullptr && *v2 != '\0') {
+        o.event_wait = v2[0] == '1';
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_RESEND_US"); v2 != nullptr && *v2 != '\0') {
+        o.resend_us = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 0, 50000);
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_FAST_SLEW"); v2 != nullptr && v2[0] == '1') {
+        o.fast_slew = true;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_HOLD"); v2 != nullptr && *v2 != '\0') {
+        o.hold_ahead = std::clamp(std::strtod(v2, nullptr), 0.0, 30.0);
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_KEEP_PRESSES"); v2 != nullptr && *v2 != '\0') {
+        o.keep_presses = v2[0] == '1';
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_SAVE_GAP"); v2 != nullptr && *v2 != '\0') {
+        o.save_gap = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 0, 16);
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_RX_THREAD"); v2 != nullptr && *v2 != '\0') {
+        o.rx_thread = v2[0] == '1';
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_SUGGEST"); v2 != nullptr && *v2 != '\0') {
+        o.suggest = v2[0] == '1';
+    }
+    LOG_INFO(Lib_Pad,
+             "jstars netplay: latency switches: vblank pacing by time sync {} (JSTARS_NETPLAY_PACE; slew {}, "
+             "JSTARS_NETPLAY_FAST_SLEW), hold when {:.0f}+ frames ahead (JSTARS_NETPLAY_HOLD, 0 = off), event wait {} "
+             "(JSTARS_NETPLAY_EVENT_WAIT), receive thread {} (JSTARS_NETPLAY_RX_THREAD), mid-frame resend {} "
+             "(JSTARS_NETPLAY_RESEND_US={}), input suggestions {} (JSTARS_NETPLAY_SUGGEST), keep presses on a delay "
+             "drop {} (JSTARS_NETPLAY_KEEP_PRESSES), save gap {} (JSTARS_NETPLAY_SAVE_GAP)",
+             o.pace ? "on" : "OFF", o.fast_slew ? "up to 4.5 %" : "+1 % / -0.5 %", o.hold_ahead,
+             o.event_wait ? "on" : "OFF", o.rx_thread ? "on" : "OFF", o.resend_us > 0 ? "on" : "OFF", o.resend_us,
+             o.suggest ? "on" : "OFF", o.keep_presses ? "on" : "OFF", o.save_gap);
     // Movie clock (media_gate.h): resim mode opens the movie window on first runs only (never on a re-run frame).
     MediaGate::SetFrame(JStars::FrameClock::Frame(), u64(o.det_period_us));
     {
@@ -739,6 +796,21 @@ void EndMatchFiles(State& s, const EndInfo& e) {
 }
 
 // Opens the socket and starts the handshake (game thread, first boundary).
+// Suggestions: the pad state of the newest boundary read (pad scripts included) plus any button the real pad has
+// pressed since. Only new presses are suggested early; releases and sticks wait for the next boundary.
+Netcore::Input8 LivePad(State& s) {
+    const u64 v = s.local_bytes.load(std::memory_order_relaxed);
+    u8 b[8];
+    std::memcpy(b, &v, 8);
+    Netcore::Input8 in = Netcore::Input8::FromBytes(b);
+    auto* pad = (*Common::Singleton<Input::GameControllers>::Instance())[0];
+    if (pad != nullptr) {
+        const u32 live = static_cast<u32>(pad->ReadState().buttonsState) & 0xFFFF;
+        in.buttons = static_cast<u16>(in.buttons | live);
+    }
+    return in;
+}
+
 bool SetupLink(State& s);
 
 // Setup, and when it fails: the reason on screen and (tester build) the game closes after a while.
@@ -826,6 +898,21 @@ bool SetupLink(State& s) {
     lc.process_nonce = Random64();
     lc.max_prediction = s.opt.window; // 0 = delay-based
     lc.pad_mask = s.opt.pad_mask;
+    lc.resend_unacked_us = s.opt.resend_us;
+    Pace::Global().SetEnabled(s.opt.pace);
+    lc.time_sync_max_fast = 0.01;  // behind: up to 1 % faster
+    lc.time_sync_max_slow = 0.005; // ahead: up to 0.5 % slower
+    lc.time_sync_far_max = s.opt.fast_slew ? 0.045 : 0.0;
+    lc.hold_ahead_frames = s.opt.hold_ahead;
+    lc.keep_dropped_presses = s.opt.keep_presses;
+    lc.sparse_max_gap = s.opt.save_gap;
+    lc.suggestions = s.opt.suggest;
+    if (s.opt.rx_thread) {
+        lc.arrival_time = s.udp.StartReceiveThread();
+        if (!lc.arrival_time) {
+            LOG_WARNING(Lib_Pad, "jstars netplay: the receive thread could not start; reading the socket at frames");
+        }
+    }
     if (s.opt.window > 0) {
         static constexpr const char* kMaskName[] = {"every byte", "deadzone + unread buttons",
                                                     "deadzone + unread buttons + left stick without direction"};
@@ -905,10 +992,29 @@ bool SetupLink(State& s) {
     s.loop_ready.store(true, std::memory_order_release);
     // Keeps answering the other PC while this game is not reading the pad (loading, saving),
     // so a long load is not mistaken for a lost connection.
+    // With the mid-frame resend on it also wakes every 4 ms (high-resolution timer) while the game runs and resends
+    // this PC's unacknowledged inputs once they are resend_us old, so one lost packet costs ~8 ms, not a whole frame.
     s.keepalive = std::thread([&s] {
+        const bool resend = s.opt.resend_us > 0;
+        Common::SetCurrentThreadName("jstars:NetKeepAlive");
         for (;;) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (resend || s.opt.suggest) {
+                Common::AccurateSleep(std::chrono::microseconds(4000), nullptr, false);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
             if (NowUs() - s.last_game_call_us.load(std::memory_order_relaxed) < 20000) {
+                if (resend || s.opt.suggest) {
+                    std::unique_lock lk(s.loop_mutex, std::try_to_lock); // never hold up the game thread
+                    if (lk.owns_lock() && s.loop) {
+                        if (s.opt.suggest) {
+                            s.loop->SuggestLocal(LivePad(s));
+                        }
+                        if (resend) {
+                            s.loop->ResendUnacked();
+                        }
+                    }
+                }
                 continue;
             }
             std::lock_guard lk(s.loop_mutex);
@@ -958,6 +1064,87 @@ void Apply(const Netcore::Input8& in, OrbisPadData* data, int count) {
     }
 }
 
+// After every Tick / TickRequests (caller holds loop_mutex): hand the session's time-sync rate to the present thread.
+void ApplyPace(State& s) {
+    Pace::Global().SetRate(s.loop->Ended() ? 1.0 : s.loop->RateMultiplier());
+}
+
+// The stats line of the latency switches: every 900 first runs, and at the end of the match.
+void LogLatency(State& s, bool force) {
+    ++s.latency_runs;
+    if (!force && s.latency_runs % 30 == 0 && s.latency_runs < 900 && s.loop) {
+        // About once a second: the time-sync offset and the applied rate (pair runs show it reaching 0).
+        double offset = 0, rate = 1.0;
+        {
+            std::lock_guard lk(s.loop_mutex);
+            offset = s.loop->FrameOffset();
+            rate = s.loop->RateMultiplier();
+        }
+        LOG_INFO(Lib_Pad, "jstars netplay: sync: ahead {:+.2f} frames, rate {:+.3f} % (vblank pacing {})", offset,
+                 (rate - 1.0) * 100.0, s.opt.pace ? "on" : "OFF");
+        return;
+    }
+    if (!force && s.latency_runs < 900) {
+        return;
+    }
+    s.latency_runs = 0;
+    if (!s.loop) {
+        return;
+    }
+    double offset = 0, rate = 1.0;
+    u64 resends = 0, suggested = 0, suggest_used = 0, carried = 0;
+    std::string line;
+    NetStats ns;
+    {
+        std::lock_guard lk(s.loop_mutex); // callers never hold it here
+        offset = s.loop->FrameOffset();
+        rate = s.loop->RateMultiplier();
+        if (const Netcore::Session* ses = s.loop->GetSession(); ses != nullptr) {
+            resends = ses->Stats().resends;
+            suggested = ses->Stats().suggestions_sent;
+            suggest_used = ses->Stats().suggested_predictions;
+            carried = ses->Stats().carried_presses;
+        }
+        ns = s.loop->GetNetStats();
+        line = s.loop->NetStatsLine();
+    }
+    const auto ps = Pace::Global().GetStats();
+    LOG_INFO(Lib_Pad,
+             "jstars netplay: latency: time sync offset {:+.2f} frames, rate {:+.3f} %, vblank pacing {} ({} vblanks "
+             "adjusted, {:.1f} ms added, {:.1f} ms removed); {} input waits ({} woken by a packet, {:.1f} ms total, "
+             "longest {:.1f} ms, {}); {} mid-frame resends",
+             offset, (rate - 1.0) * 100.0, s.opt.pace ? "on" : "OFF", ps.vblanks_adjusted, ps.slowed_ns / 1e6,
+             ps.hurried_ns / 1e6, s.waits, s.waits_woken, s.wait_us / 1000.0, s.wait_max_us / 1000.0,
+             s.opt.event_wait ? "event wait" : "1 ms sleeps", resends);
+    LOG_INFO(Lib_Pad,
+             "jstars netplay: latency: {} holds, {} suggestions sent, {} predictions from the other PC's suggestions, "
+             "{} presses kept on a delay drop ({} inputs dropped); stats: {}",
+             ns.holds, suggested, suggest_used, carried, ns.dropped_inputs, line);
+}
+
+// The frame waits for the other PC's input: sleep until a datagram arrives (or kWaitTimeoutUs passed).
+void WaitForRemoteInput(State& s) {
+    const s64 t0 = NowUs();
+    bool woken = false;
+    if (s.opt.event_wait && s.udp.IsOpen()) {
+        s64 timeout = kWaitTimeoutUs;
+        {
+            std::lock_guard lk(s.loop_mutex);
+            if (const s64 due = s.udp.HeldDueInUs(); due >= 0) {
+                timeout = std::min(timeout, due); // TEST lag: held datagrams do not signal the socket
+            }
+        }
+        woken = s.udp.WaitReadable(timeout);
+    } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const s64 waited = NowUs() - t0;
+    ++s.waits;
+    s.waits_woken += woken ? 1 : 0;
+    s.wait_us += waited;
+    s.wait_max_us = std::max(s.wait_max_us, waited);
+}
+
 void SetStatus(State& s, std::string text) {
     std::lock_guard lk(s.status_mutex);
     s.status = std::move(text);
@@ -970,6 +1157,8 @@ void Finish(State& s) {
         e = s.loop->End();
     }
     LOG_WARNING(Lib_Pad, "jstars netplay: match ended at frame {}: {}", e.frame, e.message);
+    Pace::Global().Clear();
+    LogLatency(s, true);
     Voice::LogStats();
     CriClock::LogStats();
     if (e.region >= 0 && s.opt.window > 0) {
@@ -1497,12 +1686,14 @@ void Step(State& s) {
         {
             std::lock_guard lk(s.loop_mutex);
             r = s.loop->Tick(WithAux(s.local));
+            ApplyPace(s);
         }
         s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
         switch (r.kind) {
         case TickKind::Run:
             s.current = r.inputs;
             s.have_frame = true;
+            LogLatency(s, false);
             Voice::Install();
             CriClock::Install();
             Voice::OnFrame(r.frame, r.inputs[0].aux, r.inputs[1].aux, s.opt.role == Role::Host ? 0 : 1);
@@ -1531,7 +1722,7 @@ void Step(State& s) {
                          r.kind == TickKind::Handshaking ? "waiting for the other player"
                                                          : "waiting for the other player's input");
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            WaitForRemoteInput(s);
             s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
             break;
         }
@@ -1560,6 +1751,11 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
     auto& s = Get();
     if (player == 0 && count > 0) {
         s.local = ToInput(data[count - 1]);
+        u8 b[8];
+        s.local.ToBytes(b);
+        u64 v = 0;
+        std::memcpy(&v, b, 8);
+        s.local_bytes.store(v, std::memory_order_relaxed);
     }
     if (boundary && s.opt.window == 0) {
         // Marks this (the main) thread for the frame-derived clock; no-op unless JSTARS_NETPLAY_DET_TIME=1.
@@ -1627,6 +1823,7 @@ public:
         {
             std::lock_guard lk(s.loop_mutex);
             k = s.loop->TickRequests(local, out);
+            ApplyPace(s);
         }
         s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
         switch (k) {
@@ -1813,6 +2010,7 @@ void OnResimRun(Netcore::Frame frame, bool resim, bool predicting) {
     if (resim) {
         return;
     }
+    LogLatency(s, false);
     if (!s.det_time_logged && DetTime::DeterministicReads() != 0) {
         s.det_time_logged = true;
         LOG_INFO(Lib_Pad, "jstars netplay: first frame-derived time read answered (frame {})", frame);
@@ -1871,6 +2069,32 @@ void OnExit() {
         LOG_WARNING(Lib_Pad, "jstars netplay: the match files were still being written after {} ms; closing anyway",
                     kExitFilesWait.count());
     }
+}
+
+bool GetNetStats(NetStats* out) {
+    auto& s = Get();
+    if (out == nullptr || !s.loop) {
+        return false;
+    }
+    std::lock_guard lk(s.loop_mutex);
+    *out = s.loop->GetNetStats();
+    return out->running;
+}
+
+std::string NetStatsLine() {
+    auto& s = Get();
+    if (!s.loop) {
+        return {};
+    }
+    std::lock_guard lk(s.loop_mutex);
+    return s.loop->NetStatsLine();
+}
+
+void WaitForRemote() {
+    auto& s = Get();
+    s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
+    WaitForRemoteInput(s);
+    s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
 }
 
 std::string StatusLine() {

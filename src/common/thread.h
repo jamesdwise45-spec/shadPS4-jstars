@@ -45,6 +45,11 @@ public:
     std::chrono::nanoseconds GetTotalWait() const {
         return total_wait;
     }
+
+    // Lengthens (positive) or shortens (negative) the next wait; used by netplay time sync.
+    void AddWait(std::chrono::nanoseconds delta) {
+        total_wait += delta;
+    }
 };
 
 std::string GetCurrentThreadName();

@@ -24,12 +24,15 @@ public:
                 std::memcpy(buf, p->data.data(), p->data.size());
             n = int(p->data.size());
             from = p->from;
+            last_due_ = p->due;
         }
         delete p;
         if (n < 0)
             return Receive(from, buf, cap); // truncated: dropped
         return n;
     }
+    // Delivery time on the network's virtual clock (a skewed peer maps it to its own clock).
+    int64_t LastArrivalUs() const override { return last_due_; }
     ~Ep() override {
         for (Packet* p : inbox)
             delete p;
@@ -39,6 +42,7 @@ public:
 private:
     SimNetwork* net_;
     int id_;
+    int64_t last_due_ = -1;
 };
 
 SimNetwork::SimNetwork(uint64_t seed)

@@ -999,7 +999,7 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                          r.kind == Driver::Kind::Handshaking ? "waiting for the other player"
                                                              : "waiting for the other player's input");
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Net::GameLink::WaitForRemote(); // wakes when the other PC's packet arrives
             break;
         }
         }

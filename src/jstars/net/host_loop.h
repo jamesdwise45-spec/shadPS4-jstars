@@ -64,6 +64,36 @@ struct HostLoopConfig {
     int disconnect_ms = 3000;
     int max_prediction = 0;           // 0 = delay-based (Tick); 1..24 = resim mode (TickRequests); both PCs must agree
     Netcore::PadMask pad_mask = Netcore::PadMask::Exact; // which prediction differences need a re-run (this PC only)
+    int resend_unacked_us = 0;        // Netcore::SessionConfig::resend_unacked_us (0 = off); per PC, not negotiated
+    // Latency options, all per PC (not negotiated); the defaults here are the netcore defaults (off), GameLink turns
+    // them on under netplay:
+    double time_sync_far_max = 0;     // two-speed slew (TimeSyncParams::far_max): up to this while >= 1 frame off
+    double time_sync_max_fast = 0;    // TimeSyncParams::max_fast / max_slow (0 = netcore default 1 %)
+    double time_sync_max_slow = 0;
+    bool suggestions = false;         // SessionConfig::suggestions (SuggestLocal)
+    bool arrival_time = false;        // SessionConfig::arrival_time (transport arrival stamps)
+    double hold_ahead_frames = 0;     // fallback hold (Netcore::HoldParams::ahead_frames); 0 = off
+    bool keep_dropped_presses = false; // SessionConfig::keep_dropped_presses
+    int sparse_max_gap = 0;           // SessionConfig::sparse_max_gap (0 = netcore default 4; 1 = save every predicted
+                                      // frame, so a rewind starts at the first wrong frame)
+};
+
+// Numbers for a tester panel / stats line (HostLoop::GetNetStats).
+struct NetStats {
+    bool running = false;
+    int window = 0, delay = 0;
+    double ping_ms = 0, jitter_ms = 0;
+    double frames_ahead = 0;          // time sync: frames this PC runs ahead (+) or behind (-) the other PC
+    double rate = 1.0;                // applied clock-rate multiplier
+    double rewinds_per_min = 0;       // over the last minute (or since the start)
+    double avg_depth = 0;             // re-run frames per rewind, whole match
+    int max_depth = 0;
+    uint64_t rewinds = 0;
+    uint64_t stalls = 0;              // boundaries that waited for the other PC's input
+    uint64_t holds = 0;               // boundaries held by the time-sync fallback
+    double kbps_out = 0, kbps_in = 0; // over the same window as rewinds_per_min
+    uint64_t resends = 0;             // mid-frame resends
+    uint64_t dropped_inputs = 0, carried_presses = 0;
 };
 
 struct HostLoopHooks {
@@ -146,6 +176,17 @@ public:
     bool Ended() const { return end_.kind != EndKind::None; }
     const EndInfo& End() const { return end_; }
     double RateMultiplier() const;
+    // Send-only, between ticks: resend this PC's unacknowledged inputs when due (resend_unacked_us). No receive, no
+    // events; safe to call every few ms from a helper thread (under the same lock as Tick / Poll).
+    void ResendUnacked();
+    // Between ticks: the local pad's newest state (Netcore::Session::SuggestLocalInput). Same lock as Tick.
+    void SuggestLocal(const Netcore::Input8& pad);
+    // Time sync: frames this PC runs ahead of the other PC (both sides' estimates combined; 0 until measured).
+    double FrameOffset() const;
+    // Tester stats (keeps a one-minute window of samples, so not const). StatsLine: the same in one line,
+    // "ahead +0.3 f | 4.1 rewinds/min | depth 1.4 avg 4 max | 2 stalls | 6.2/6.0 kbps | ping 61 ms jitter 3 ms".
+    NetStats GetNetStats();
+    std::string NetStatsLine();
     HostLoopStatus Status() const;
     // Overlay line: "Delay-based - delay 2 - 34 ms - sync OK" (resim mode: "Resim window 8 - delay 1 - ...").
     std::string StatusLine() const;
@@ -169,6 +210,8 @@ private:
     void SendHello();
     void Resend(int64_t now);
     void ProcessPeerEnd(int64_t now);
+    bool HoldNow(int64_t now);                          // time-sync fallback: this boundary is held
+    void NoteAdvance(const Netcore::Input8& local);     // one new frame ran with this local input
 
     HostLoopConfig cfg_;
     Netcore::Transport& tr_;
@@ -198,6 +241,15 @@ private:
     std::vector<Netcore::Request> reqs_;
     int limit_ = -1; // SetPredictionLimit before the session started (-1 = none)
     double sim_ms_ = 0, budget_ms_ = 0; // SetResimCost (0 = session default)
+    Netcore::HoldAdvisor hold_;
+    int64_t hold_until_us_ = INT64_MIN;
+    bool hold_next_ = false;
+    Netcore::Input8 last_local_{};
+    struct StatSample {
+        int64_t t;
+        uint64_t rewinds, bytes_out, bytes_in;
+    };
+    std::vector<StatSample> stat_samples_; // one per >= 1 s, last ~60 s
     std::array<uint8_t, 2048> rx_{};
     std::array<uint8_t, 512> tx_{}; // the largest: a Hello with its config text (< 400 bytes)
 };

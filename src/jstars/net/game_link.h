@@ -50,8 +50,22 @@ class RequestSource;
 //   JSTARS_NETPLAY_SYNC_EVERY=N    sync check every N frames (default 60, 0 = off)
 //   JSTARS_NETPLAY_DET_TIME=1      frame-derived process time / TSC on the main thread + pad timestamps
 //                                  (jstars/net/det_time.h); JSTARS_NETPLAY_DET_TIME_US = period (33333)
+//   Latency (netplay only, on by default; each =0 turns one off for A/B runs):
+//   JSTARS_NETPLAY_PACE=0          time sync does not slew the vblank period (jstars/net/pace.h)
+//   JSTARS_NETPLAY_FAST_SLEW=1     up to 4.5 % slew while the PCs are >= 1 frame apart (default +1 % / -0.5 %)
+//   JSTARS_NETPLAY_HOLD=<frames>   hold one boundary when this far ahead for 60 frames (default 3, 0 = off)
+//   JSTARS_NETPLAY_EVENT_WAIT=0    wait for the other PC's input with 1 ms sleeps instead of the socket event
+//   JSTARS_NETPLAY_RX_THREAD=0     no receive thread (packets read and timed at the frame boundary)
+//   JSTARS_NETPLAY_RESEND_US=<us>  mid-frame resend of unacknowledged inputs (default 8000, 0 = off)
+//   JSTARS_NETPLAY_SUGGEST=0       no provisional inputs (new presses sent between boundaries)
+//   JSTARS_NETPLAY_KEEP_PRESSES=0  a delay lowering drops the overlapped inputs (default: presses carried)
+//   JSTARS_NETPLAY_SAVE_GAP=<n>    resim saves: 1 = every predicted frame (default), 0 = netcore default 4
 // Turns on the frame clock. Every gameplay frame waits for both players'
 // inputs; this PC's pad 1 drives this player's fighter, the other PC's pad drives the other one.
+namespace JStars::Net {
+struct NetStats; // host_loop.h
+}
+
 namespace JStars::Net::GameLink {
 
 bool Enabled();
@@ -108,5 +122,13 @@ void OnResimRun(Netcore::Frame frame, bool resim, bool predicting);
 /// frame-paced audio step (audio_gate.h; re-runs consume their budget muted) and, on first runs, the host effects
 /// held during re-runs (host_effects.h).
 void OnResimAudio(Netcore::Frame frame, bool resim, bool predicting, int reader);
+/// Resim mode, while the driver answers Wait: sleeps until a datagram arrives from the other PC or ~2 ms passed
+/// (JSTARS_NETPLAY_EVENT_WAIT=0: a plain 1 ms sleep, the old behaviour). Counted in the latency stats line.
+void WaitForRemote();
+/// Tester stats while a match runs (frames ahead, rewinds per minute, depth, stalls, kbps, ping, jitter): for the
+/// overlay's netplay strip. False when no session runs. Any thread.
+bool GetNetStats(NetStats* out);
+/// The same as one short line ("ahead +0.3 f | 4.1 rewinds/min | ..."); empty when no session runs.
+std::string NetStatsLine();
 
 } // namespace JStars::Net::GameLink
