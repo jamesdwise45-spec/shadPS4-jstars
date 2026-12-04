@@ -11,8 +11,6 @@
 //   * nothing is pressed on a screen that is not ready, and no press of one screen lands on the next;
 //   * the joiner never navigates; masks stay on until Done / Failed; give-ups (timeout, stuck) unmask;
 //   * timeline mode (no probe) reaches character select on the same toy game;
-//   * no boot tap during the logos (a tap there keeps them up, as in the game) until the second HideSplashScreen, or
-//     `boot_quiet_cap` boundaries without one;
 //   * ParseTarget.
 
 #include <cstdio>
@@ -31,10 +29,12 @@ namespace {
 // ---- toy front end ---------------------------------------------------------------------------------------------
 
 struct ToyOptions {
-    int logos = 600;          // boundaries of logos (no skip)
-    bool press_holds_logos = true; // a Cross during the logos starts them over (the game: taps kept them up, 1155
-                                   // boundaries instead of ~600, pairs 20261204-133720 ff.)
-    bool splash_calls = true; // the game calls HideSplashScreen at boot and when the logos end (false: never)
+    // Logos: about 1640 boundaries on their own in a linked 2-player run (2 boundaries per game frame); a P1 Cross
+    // after `logos_skip_after` ends them (pairs 20261204-123010 ff.: host taps from b1, 2nd HideSplashScreen at b1155;
+    // no taps: b1500-1780; taps only from b901: b1635). A press does not hold them up.
+    int logos = 1640;
+    int logos_skip_after = 1140;
+    bool logos_skippable = true;
     int movie = 1000;         // opening movie; a P1 press skips it after `movie_skip_after`
     int movie_skip_after = 60;
     bool movie_skippable = true;
@@ -67,8 +67,6 @@ struct Toy {
     int save_prompts = 0;
     bool p2_joined = false;
     uint64_t reads = 0;
-    uint32_t splash_hides = 0;
-    int logo_presses = 0;     // Cross presses the logos saw
     uint16_t prev1 = 0, prev2 = 0;
     int dropped = 0;
     int dropped_join = 0;
@@ -118,15 +116,7 @@ struct Toy {
         switch (s) {
         case S::Logos:
             if (t % 8 == 0) ++reads;
-            if (t == 1 && o.splash_calls && splash_hides == 0) splash_hides = 1; // the copyright screen ends
-            if (e1 & kCross) {
-                ++logo_presses;
-                if (o.press_holds_logos) t = 0;
-            }
-            if (t >= o.logos) {
-                if (o.splash_calls) splash_hides = 2;
-                Go(S::Movie);
-            }
+            if (t >= o.logos || (o.logos_skippable && t >= o.logos_skip_after && (e1 & kCross))) Go(S::Movie);
             break;
         case S::Movie:
             if (t % 8 == 0) ++reads; // streaming
@@ -231,13 +221,12 @@ struct Result {
     bool host_done = false, join_done = false;
     bool host_failed = false, join_failed = false;
     uint64_t done_at = 0;
+    uint64_t logos_end = 0; // the boundary the toy left the logos
     bool joined = false;
     bool join_navigated = false;      // the joiner pressed anything before character select
     bool mask_dropped_early = false;  // a route unmasked while still running
     int presses_not_ready = 0;
     int other_visits = 0;
-    int logo_presses = 0;
-    int64_t first_tap = -1; // the host's first press
     std::string history, fail;
 };
 
@@ -255,16 +244,16 @@ Result Run(const ToyOptions& to, bool probe, bool cursor_probe, int delay = 4, i
         Observation ob;
         ob.boundary = static_cast<uint64_t>(b);
         ob.file_reads = g.reads;
-        ob.splash_hides = g.splash_hides;
         ob.reading = g.Probe(cursor_probe);
         const Output oh = host.Step(ob);
-        if (oh.buttons != 0 && r.first_tap < 0) r.first_tap = b;
         const Output oj = join.Step(ob);
         if (oj.buttons != 0 && g.s != Toy::S::Charsel) r.join_navigated = true;
         if ((!oh.mask && !host.Finished()) || (!oj.mask && !join.Finished())) r.mask_dropped_early = true;
         q1.push_back(oh.buttons);
         q2.push_back(oj.buttons);
+        const bool in_logos = g.s == Toy::S::Logos;
         g.Tick(q1.front(), q2.front());
+        if (in_logos && g.s != Toy::S::Logos) r.logos_end = static_cast<uint64_t>(b);
         q1.pop_front();
         q2.pop_front();
         if (host.Finished() && join.Finished()) {
@@ -280,7 +269,6 @@ Result Run(const ToyOptions& to, bool probe, bool cursor_probe, int delay = 4, i
     r.joined = g.p2_joined;
     r.presses_not_ready = g.presses_not_ready;
     r.other_visits = g.other_visits;
-    r.logo_presses = g.logo_presses;
     r.history = g.history;
     return r;
 }
@@ -326,6 +314,23 @@ void TestProbeSkipsMovie() {
     ExpectCharsel(noskip, "movie not skippable");
     CHECK(skip.done_at + 800 < noskip.done_at, "boot taps skip the movie (%llu vs %llu)",
           static_cast<unsigned long long>(skip.done_at), static_cast<unsigned long long>(noskip.done_at));
+}
+
+// The host taps from the first boundary, so a skippable logo phase ends at the first tap after it allows a skip, well
+// before it would end on its own; unskippable logos still end and the route still gets there.
+void TestProbeTapsEndLogos() {
+    ToyOptions o;
+    const Result skip = Run(o, true, true);
+    ExpectCharsel(skip, "logos skipped by a tap");
+    CHECK(skip.logos_end > 0 && skip.logos_end < static_cast<uint64_t>(o.logos_skip_after + 80),
+          "logos end at the first tap after the skip point (%llu)", static_cast<unsigned long long>(skip.logos_end));
+    o.logos_skippable = false;
+    const Result wait = Run(o, true, true);
+    ExpectCharsel(wait, "logos not skippable");
+    CHECK(wait.logos_end + 1 >= static_cast<uint64_t>(o.logos), "unskippable logos run their length (%llu)",
+          static_cast<unsigned long long>(wait.logos_end));
+    RESULT("logos skipped / not skippable", "%llu / %llu", static_cast<unsigned long long>(skip.done_at),
+           static_cast<unsigned long long>(wait.done_at));
 }
 
 void TestProbeLostPress() {
@@ -450,6 +455,7 @@ void TestNewSavePrompt() {
 void TestProbeTimeout() {
     ToyOptions o;
     o.logos = 100000; // never leaves the logos
+    o.logos_skippable = false;
     Tuning t;
     t.timeout = 3000;
     const Result r = Run(o, true, true, 4, 5000, t);
@@ -459,72 +465,12 @@ void TestProbeTimeout() {
 
 void TestTimeline() {
     for (int delay : {0, 4, 8}) {
-        // The timeline's two logo taps (frames 150 / 240) did not hold the game's logos up (pad-script runs end them
-        // at ~300 frames), so this toy lets the logos ignore presses.
-        ToyOptions o;
-        o.press_holds_logos = false;
-        const Result r = Run(o, false, false, delay, 30000);
+        const Result r = Run(ToyOptions{}, false, false, delay, 30000);
         char what[64];
         std::snprintf(what, sizeof(what), "timeline delay=%d", delay);
         ExpectCharsel(r, what);
         CHECK(r.other_visits == 0, "%s: never off the route (%s)", what, r.history.c_str());
         RESULT(what, "%llu", static_cast<unsigned long long>(r.done_at));
-    }
-}
-
-// The logo phase: no tap until the game has hidden its splash screen twice; else after boot_quiet_cap boundaries.
-void TestBootWaitsForLogos() {
-    {
-        const Result r = Run(ToyOptions{}, true, true);
-        ExpectCharsel(r, "logos held by taps");
-        CHECK(r.logo_presses == 0, "no tap during the logos (%d)", r.logo_presses);
-        CHECK(r.first_tap >= 600, "first tap after the logos: %lld", static_cast<long long>(r.first_tap));
-        CHECK(r.done_at < 2600, "character select soon after the logos: %llu",
-              static_cast<unsigned long long>(r.done_at));
-    }
-    {
-        // A game build that never calls HideSplashScreen twice: the taps start at boot_quiet_cap.
-        ToyOptions o;
-        o.splash_calls = false;
-        o.press_holds_logos = false;
-        const Result r = Run(o, true, true);
-        ExpectCharsel(r, "no splash calls");
-        CHECK(r.first_tap >= 900 && r.first_tap < 960, "first tap at the cap: %lld",
-              static_cast<long long>(r.first_tap));
-    }
-    {
-        // Route alone on an unknown screen: no tap while splash_hides < 2; then one tap, and the next after
-        // boot_tap_every.
-        MenuProbe::Config cfg;
-        Route rt(Role::Host, true, cfg);
-        Observation ob;
-        bool early = false;
-        for (uint64_t b = 0; b < 300; ++b) {
-            ob.boundary = b;
-            ob.splash_hides = b < 100 ? 0 : 1;
-            early = early || rt.Step(ob).buttons != 0;
-        }
-        CHECK(!early, "no tap with fewer than two splash hides");
-        ob.splash_hides = 2;
-        int64_t taps[2] = {-1, -1};
-        int n = 0;
-        uint16_t prev = 0;
-        for (uint64_t b = 300; b < 400 && n < 2; ++b) {
-            ob.boundary = b;
-            const uint16_t btn = rt.Step(ob).buttons;
-            if ((btn & kCross) && !(prev & kCross)) taps[n++] = static_cast<int64_t>(b);
-            prev = btn;
-        }
-        CHECK(taps[0] == 300 && taps[1] == 360, "taps once the logos are over: %lld, %lld",
-              static_cast<long long>(taps[0]), static_cast<long long>(taps[1]));
-        // The joiner never taps.
-        Route jr(Role::Join, true, cfg);
-        bool jtap = false;
-        for (uint64_t b = 0; b < 1200; ++b) {
-            ob.boundary = b;
-            jtap = jtap || jr.Step(ob).buttons != 0;
-        }
-        CHECK(!jtap, "the joiner never taps at boot");
     }
 }
 
@@ -553,6 +499,7 @@ int main(int argc, char** argv) {
     TestParseTarget();
     TestProbeBasic();
     TestProbeSkipsMovie();
+    TestProbeTapsEndLogos();
     TestProbeLostPress();
     TestProbeCursor();
     TestProbeJoin();
@@ -560,7 +507,6 @@ int main(int argc, char** argv) {
     TestNewSavePrompt();
     TestProbeTimeout();
     TestTimeline();
-    TestBootWaitsForLogos();
     TestFinishedIsQuiet();
     return Check::Finish("autostart_core_test");
 }
