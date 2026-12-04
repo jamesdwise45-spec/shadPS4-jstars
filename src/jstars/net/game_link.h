@@ -86,5 +86,9 @@ bool ResimNet(ResimNetInfo* out);
 /// Resim mode, every Run handed to the guest (after the driver's requests): the frame-derived clock follows the
 /// session frame; first runs also get the movie window, and in lockstep (no prediction) the load gate.
 void OnResimRun(Netcore::Frame frame, bool resim, bool predicting);
+/// Resim mode, right after OnResimRun once the frame's pad reader is known (`reader` 0/1 = player 1/2): the
+/// frame-paced audio step (audio_gate.h; re-runs consume their budget muted) and, on first runs, the host effects
+/// held during re-runs (host_effects.h).
+void OnResimAudio(Netcore::Frame frame, bool resim, bool predicting, int reader);
 
 } // namespace JStars::Net::GameLink

@@ -27,6 +27,8 @@
 #include "core/linker.h"
 #include "jstars/frame_clock.h"
 #include "jstars/m0/m0_internal.h"
+#include "jstars/net/audio_gate.h"
+#include "jstars/net/audio_ring.h"
 #include "jstars/net/det_time.h"
 #include "jstars/net/diverge.h"
 #include "jstars/net/fixed_layout.h"
@@ -35,6 +37,7 @@
 #include "jstars/net/game_link.h"
 #include "jstars/pad_script.h"
 #include "jstars/net/handshake.h"
+#include "jstars/net/host_effects.h"
 #include "jstars/net/host_loop.h"
 #include "jstars/net/join_code.h"
 #include "jstars/net/load_sync.h"
@@ -75,6 +78,12 @@ struct Options {
     u64 test_seed = 0;
     bool test_lag_resim_only = false; // JSTARS_NETPLAY_TEST_LAG_WHEN=resim: impairment only while predicting
     int max_delay = 0; // JSTARS_NETPLAY_MAX_DELAY=<frames>: cap the adaptive input delay (0 = default)
+    // Frame-paced guest audio (audio_gate.h): JSTARS_NETPLAY_DET_AUDIO (on under netplay, =0 off).
+    bool det_audio = false;
+    AudioGate::Config audio{};
+    int audio_pass = 2;        // JSTARS_NETPLAY_DET_AUDIO_PASS: CRI server passes per boundary (0, 1 after, 2 both)
+    bool audio_all = false;    // JSTARS_NETPLAY_DET_AUDIO_ADVANCE=all: every boundary is a game frame of audio
+    u32 audio_latency = 2400;  // JSTARS_NETPLAY_DET_AUDIO_LATENCY_MS (default 50) in 48 kHz frames
 };
 
 enum class Phase { Setup, Linked, Ended, Off };
@@ -118,6 +127,11 @@ struct State {
     std::vector<uint32_t> diverge_dumps;
     u64 diverge_from = 0, diverge_to = UINT64_MAX;
     u64 media_windows_logged = 0;
+    // Frame-paced audio (audio_gate.h).
+    int boundary_player = -1;   // delay-based: the pad of the boundary read being stepped
+    s64 load_gate_frame = -1;   // the frame the load gate ran for last (it already ran a CRI server pass)
+    u64 audio_timeout_logs = 0;
+    u64 audio_first_logged = 0;
 };
 
 thread_local bool tl_boundary = false;
@@ -210,6 +224,32 @@ Options ParseOptions() {
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_MAX_DELAY"); v2 != nullptr && *v2 != '\0') {
         o.max_delay = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 1, 8);
     }
+    // Frame-paced guest audio (audio_gate.h).
+    o.det_audio = AudioGate::ParseOn(v, std::getenv("JSTARS_NETPLAY_DET_AUDIO"));
+    o.audio.period_us = u64(o.det_period_us);
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_AUDIO_WAIT_MS"); v2 != nullptr && *v2 != '\0') {
+        o.audio.max_wait_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 1, 1000) * 1000;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_AUDIO_FREE_MS"); v2 != nullptr && *v2 != '\0') {
+        o.audio.free_run_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 0, 60000) * 1000;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_AUDIO_PASS"); v2 != nullptr && *v2 != '\0') {
+        o.audio_pass = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 0, 2);
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_AUDIO_ADVANCE"); v2 != nullptr && std::string_view(v2) == "all") {
+        o.audio_all = true;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_AUDIO_LATENCY_MS"); v2 != nullptr && *v2 != '\0') {
+        o.audio_latency = u32(std::clamp<s64>(std::strtoll(v2, nullptr, 10), 20, 500) * 48);
+    }
+    AudioGate::SetRingLatency(o.audio_latency);
+    AudioGate::Configure(o.det_audio, o.audio);
+    LOG_INFO(Lib_Pad,
+             "jstars netplay: frame-paced audio {} (JSTARS_NETPLAY_DET_AUDIO): {} samples per game frame per port, "
+             "wait cap {} ms, free run after {} ms, {} CRI server passes, advance on {}, host ring {} ms",
+             o.det_audio ? "on" : "OFF", 48000 * o.audio.period_us / 1'000'000, o.audio.max_wait_us / 1000,
+             o.audio.free_run_us / 1000, o.audio_pass, o.audio_all ? "every boundary" : "player 1's reads",
+             o.audio_latency / 48);
     // Movie clock (media_gate.h): resim mode opens the movie window on first runs only (never on a re-run frame).
     MediaGate::SetFrame(JStars::FrameClock::Frame(), u64(o.det_period_us));
     {
@@ -660,6 +700,31 @@ void Finish(State& s) {
         LOG_INFO(Lib_Pad, "jstars netplay: wall clock reads {} (epoch {} s)", DetTime::WallReads(),
                  DetTime::WallEpochUs() / 1'000'000);
     }
+    if (AudioGate::On()) {
+        AudioGate::Global().Disengage(); // back to the stock path once the rings play out
+        const auto a = AudioGate::Global().GetStats();
+        const auto& t = AudioGate::GlobalTickerStats();
+        const auto& r = AudioRing::GlobalTotals();
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: frame-paced audio: {} boundaries, {} game frames of budget, {} waits ({} ms, max {} "
+                 "ms), {} timeouts, {} idle writers, {} writers; rewinds {} ({} past the history); buffers played {} "
+                 "muted {} free-run {} bypassed {}; CRI server passes {} ({} blocked, {} timeouts, {} ms); host rings: "
+                 "{} underruns ({} silent frames), {} overflows ({} frames dropped), {} joins",
+                 a.steps, a.units, a.waits, a.wait_us / 1000, a.max_wait_us / 1000, a.timeouts, a.idle_marks,
+                 a.writers, a.rewinds, a.rewind_misses, a.played, a.muted, a.free_run, a.bypassed, t.passes.load(),
+                 t.blocked.load(), t.timeouts.load(), t.wait_us.load() / 1000, r.underruns.load(),
+                 r.silent_frames.load(), r.overflows.load(), r.dropped_frames.load(), r.joins.load());
+    }
+    {
+        auto& fx = HostEffects::Global();
+        fx.Flush();
+        if (fx.Held() != 0) {
+            LOG_INFO(Lib_Pad,
+                     "jstars netplay: host effects held during re-run frames: {} (pad vibration / light bar), {} "
+                     "replaced by a newer one, {} run at the next first-run frame",
+                     fx.Held(), fx.Replaced(), fx.Ran());
+        }
+    }
     if (MediaGate::On()) {
         const auto& m = MediaGate::GlobalStats();
         LOG_INFO(Lib_Pad,
@@ -809,6 +874,7 @@ void AgreeRelease(State& s, s32 frame, LoadSync::FrameReport rep) {
 // The load gate for `frame` (about to run): barrier, report, agreed release in mode 2.
 void LoadGate(State& s, s32 frame) {
     HoldForLoaders(s, frame);
+    s.load_gate_frame = frame;
     const LoadSync::Release& rel = s.load_barrier->Last();
     LoadSync::FrameReport rep;
     rep.frame = frame;
@@ -999,8 +1065,53 @@ void AfterBoundary(State& s, u64 frame, bool diverge = true) {
     }
 }
 
+// ---- frame-paced guest audio (audio_gate.h)
+
+void TickerPassFor(State& s, s64 frame, const char* when) {
+    LoadSync::Tracker* tracker = LoadSync::GlobalTracker();
+    if (tracker == nullptr) {
+        return;
+    }
+    AudioGate::TickerPassConfig tc;
+    const auto r = AudioGate::TickerPass(
+        *tracker, tc, [] { return NowUs(); },
+        [](int64_t us) { Common::AccurateSleep(std::chrono::microseconds(us), nullptr, false); });
+    if ((r.timed_out || r.blocked) && ++s.audio_timeout_logs <= 10) {
+        LOG_WARNING(Lib_Pad, "jstars netplay: frame {}: the CRI server pass {} the audio step {} after {} us", frame,
+                    when, r.blocked ? "was blocked mid-pass" : "timed out", r.waited_us);
+    }
+}
+
+// The boundary of `frame`, after the load gate and before the frame runs: raise the audio budget by the frame's
+// game frames (a read of player 2's pad is the second read of the same game frame in a 2P match), wait until the
+// guest's audio threads are parked at it, then let the CRI server publish the result (player status).
+void AudioStep(State& s, s64 frame, bool rerun, int player) {
+    if (!AudioGate::On()) {
+        return;
+    }
+    const u32 units = (s.opt.audio_all || player <= 0) ? 1u : 0u;
+    if (units != 0 && s.opt.audio_pass >= 2 && s.load_gate_frame != frame) {
+        TickerPassFor(s, frame, "before"); // requests the frame queued (play / stop) reach the mixer first
+    }
+    const auto r = AudioGate::Global().Step(frame, rerun, units);
+    if (units != 0 && s.opt.audio_pass >= 1) {
+        TickerPassFor(s, frame, "after");
+    }
+    if (s.audio_first_logged == 0) {
+        s.audio_first_logged = 1;
+        LOG_INFO(Lib_Pad, "jstars netplay: frame-paced audio engaged at frame {} ({} live audio writer(s))", frame,
+                 r.live);
+    }
+    if (r.timed_out && ++s.audio_timeout_logs <= 10) {
+        LOG_WARNING(Lib_Pad,
+                    "jstars netplay: frame {}: an audio thread did not reach the frame budget in {} us ({} live)",
+                    frame, r.waited_us, r.live);
+    }
+}
+
 // One gameplay frame: waits until both players' inputs for it are known.
 void Step(State& s) {
+    const AudioGate::BoundaryScope audio_boundary; // waiting here is not a stuck main thread: no audio free run
     const s64 step_start = NowUs();
     struct PauseScript {
         s64 start;
@@ -1031,6 +1142,7 @@ void Step(State& s) {
                 // Last thing before the game runs the frame: everything loaded so far is finished on both PCs.
                 LoadGate(s, static_cast<s32>(r.frame));
             }
+            AudioStep(s, static_cast<s64>(r.frame), false, s.boundary_player);
             if (!s.det_time_logged && DetTime::DeterministicReads() != 0) {
                 s.det_time_logged = true;
                 LOG_INFO(Lib_Pad, "jstars netplay: first frame-derived time read answered (frame {})",
@@ -1108,6 +1220,7 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
             s.phase = Setup(s) ? Phase::Linked : Phase::Off;
         }
         if (s.phase == Phase::Linked) {
+            s.boundary_player = player;
             Step(s);
         } else if (s.phase == Phase::Ended && s.loop) {
             std::lock_guard lk(s.loop_mutex);
@@ -1321,6 +1434,17 @@ void OnResimRun(Netcore::Frame frame, bool resim, bool predicting) {
         LoadGate(s, static_cast<s32>(frame));
     }
     AfterBoundary(s, static_cast<u64>(frame) + 1, !predicting);
+}
+
+void OnResimAudio(Netcore::Frame frame, bool resim, bool predicting, int reader) {
+    auto& s = Get();
+    if (s.phase != Phase::Linked) {
+        return;
+    }
+    if (!resim) {
+        HostEffects::Global().Flush(); // what re-run frames asked of the pad, once, with the newest values
+    }
+    AudioStep(s, static_cast<s64>(frame), resim, reader);
 }
 
 std::string StatusLine() {
