@@ -7,6 +7,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -26,6 +27,7 @@
 #include "jstars/mode/mode.h"
 #include "jstars/net/glue/match_glue.h"
 #include "jstars/online/hub_model.h"
+#include "jstars/online/lobby_autopilot.h"
 #include "jstars/online/lobby_flow.h"
 #include "jstars/overlay/hub_controller.h"
 #include "jstars/overlay/hub_painter.h"
@@ -152,6 +154,8 @@ struct State {
     std::string pending_blob;            // the session's shared save, stashed just before the hand-off
     int64_t pending_since = 0;
     int64_t closed_until = 0;            // the service said "unavailable": no requests until then (F2)
+    std::unique_ptr<L::Autopilot> ap;    // TEST ONLY (lobby_autopilot.h): null unless JSTARS_LOBBY_AUTOPILOT is set
+    bool ap_checked = false;
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 };
 
@@ -554,6 +558,9 @@ void Open(int entry, const Player& player) {
     c.save_blob = SaveBlob();
     c.save_digest = SaveDigest(c.save_blob);
     c.service_closed = NowMs() < s.closed_until;
+    if (s.ap != nullptr) {
+        c.room_name = L::kAutopilotRoomName; // the test autopilot's rooms
+    }
     if (!c.signal_url.empty() && !s.http) {
         s.http = std::make_unique<Http>(c.signal_url);
     }
@@ -576,6 +583,73 @@ void OpenRematch(const Player& player) {
     if (s.flow != nullptr) {
         s.flow->open_rematch(sid);
         Poll();
+    }
+}
+
+void AutopilotTick() {
+    auto& s = Get();
+    if (!s.ap_checked) {
+        s.ap_checked = true;
+        const L::ApConfig c = L::autopilot_config([](const char* k) { return Env(k); });
+        if (c.role != L::ApRole::Off) {
+            LOG_WARNING(Lib_Pad,
+                        "jstars lobby autopilot: TEST ONLY autopilot on: {} step {}, folder {}, rematch {}",
+                        L::ap_role_key(c.role), c.step, c.dir, c.rematch ? "yes" : "no");
+            const fs::path file =
+                fs::path(std::u8string(reinterpret_cast<const char8_t*>(c.dir.c_str()))) / L::kAutopilotCodeFile;
+            L::Autopilot::Files files;
+            files.write_code = [file](const std::string& code) {
+                std::error_code ec;
+                fs::create_directories(file.parent_path(), ec);
+                return Profile::WriteFileAtomic(file, code + "\n");
+            };
+            files.read_code = [file]() -> std::optional<std::string> {
+                std::ifstream in(file, std::ios::binary);
+                if (!in) {
+                    return std::nullopt;
+                }
+                std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                return text;
+            };
+            s.ap = std::make_unique<L::Autopilot>(c, std::move(files));
+        } else if (Env(L::kEnvAutopilot) != nullptr) {
+            LOG_WARNING(Lib_Pad, "jstars lobby autopilot: {} is set but unusable (host or join, and {} needed); off",
+                        L::kEnvAutopilot, L::kEnvAutopilotDir);
+        }
+    }
+    if (s.ap == nullptr || s.ap->done()) {
+        return;
+    }
+    if (!s.notice.empty()) {
+        // the return's "The online match ended" notice: read into the log, then closed as a player would
+        LOG_INFO(Lib_Pad, "jstars lobby autopilot: notice \"{}\" closed", s.notice);
+        s.notice.clear();
+    }
+    const Player player{std::string("autotest-") + L::ap_role_key(s.ap->config().role)};
+    switch (s.ap->tick(NowMs(), s.flow.get())) {
+    case L::ApDo::OpenCreate:
+        Open(static_cast<int>(L::Entry::CreateRoom), player);
+        break;
+    case L::ApDo::OpenJoin:
+        Open(static_cast<int>(L::Entry::JoinCode), player);
+        break;
+    case L::ApDo::OpenRematch:
+        s.rematch_tried = true; // the hub's own JSTARS_LOBBY_REMATCH path stays out of the way
+        Open(static_cast<int>(L::Entry::Recent), player);
+        if (s.flow != nullptr) {
+            s.flow->open_rematch(s.ap->config().sid);
+            Poll();
+        }
+        break;
+    default:
+        break;
+    }
+    for (const auto& line : s.ap->take_log()) {
+        if (line.rfind("FAILED", 0) == 0) {
+            LOG_ERROR(Lib_Pad, "jstars lobby autopilot: {}", line);
+        } else {
+            LOG_INFO(Lib_Pad, "jstars lobby autopilot: {}", line);
+        }
     }
 }
 

@@ -88,6 +88,8 @@ struct FlowConfig {
     // The service answered "unavailable" (the platform's own 429 / 5xx page: the daily free quota) a short while ago: the
     // online items say so at once instead of asking again (LOBBY_REVIEW F2; the glue keeps a 5 minute back-off).
     bool service_closed = false;
+    // The room's name ("" = "<name>'s room"). The test autopilot (lobby_autopilot.h) names its rooms "autotest".
+    std::string room_name;
 };
 
 // Timings (ms). Heartbeat (LOBBY_ROOMS_API v1.1): 10 s alone, 3-5 s with two members (the server refuses < 5 s / < 3 s).
@@ -172,6 +174,8 @@ public:
     // After a "return" relaunch whose session may be played again (LOBBY_REVIEW F11): back into a room with the same player.
     void open_rematch(const std::string& sid);
     void input(In in);
+    // Join by Code with a whole code at once (the code page's Done with `code` typed). Ignored off that page or while busy.
+    void submit_code(const std::string& code);
     void tick(int64_t now_ms);
     // The answer to Http out `id`: HTTP status (0 = no answer) and body.
     void reply(int id, int status, const std::string& body);
@@ -302,7 +306,7 @@ private:
     {
         busy_ = "Making your room...";
         std::string name = cfg_.who.name.empty() ? std::string("Player") : cfg_.who.name;
-        name = utf8_truncate(name + "'s room", kRoomNameMax);
+        name = utf8_truncate(cfg_.room_name.empty() ? name + "'s room" : cfg_.room_name, kRoomNameMax);
         send(Purpose::Create, req_create(cfg_.who, name, p));
         log("room_create", {{"privacy", p == Privacy::Code ? "code" : "open"}});
     }
@@ -684,6 +688,14 @@ inline void Flow::code_input(In in)
     }
     default: return;
     }
+}
+
+inline void Flow::submit_code(const std::string& code)
+{
+    if (screen_ != Screen::JoinCode || dlg_ != Dlg::None || !busy_.empty()) return;
+    code_ = code.substr(0, kCodeLen);
+    key_row_ = static_cast<int>(code_keys().size()) - 1, key_col_ = 1;   // on Done, as after typing
+    code_input(In::Cross);
 }
 
 inline void Flow::input(In in)

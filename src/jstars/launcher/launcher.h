@@ -13,8 +13,8 @@ namespace JStars::Launcher {
 /// True when JSTARS_LAUNCHER=1.
 bool EnvRequested();
 
-/// Shows the launcher until the player quits. `argv0` is main()'s argv[0]. Returns main()'s exit
-/// code.
-int Run(const char* argv0);
+/// Shows the launcher until the player quits. `argv0` is main()'s argv[0]. `lobby` (--lobby): no pages, the game
+/// starts unlinked into the in-game lobby (online must be on in launcher.json). Returns main()'s exit code.
+int Run(const char* argv0, bool lobby = false);
 
 } // namespace JStars::Launcher

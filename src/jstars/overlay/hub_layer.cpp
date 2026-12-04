@@ -171,6 +171,7 @@ void HubLayer::Draw() {
         }
     }
     HubController::Poll();
+    LobbyController::AutopilotTick(); // TEST ONLY: nothing unless JSTARS_LOBBY_AUTOPILOT is set
     LobbyController::Poll();
 
     namespace H = Online::Hub;
