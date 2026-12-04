@@ -185,7 +185,8 @@ void Liverpool::Process(std::stop_token stoken) {
     }
 }
 
-Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb,
+                                           std::shared_ptr<const void> keep_alive) {
     FIBER_ENTER(ccb_task_name);
 
     while (!ccb.empty()) {
@@ -272,7 +273,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
-Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
+Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb,
+                                           std::shared_ptr<const void> keep_alive) {
     FIBER_ENTER(dcb_task_name);
 
     auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
@@ -944,10 +946,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 if (cond_exec->command.Value() != 0) {
                     LOG_WARNING(Render, "IT_COND_EXEC used a reserved command");
                 }
+                // Read the packet fields once, before anything else: like the common path below,
+                // the skip must not re-read a header the guest may already have reused.
+                const u32 exec_count = cond_exec->exec_count.Value();
                 const auto skip = *cond_exec->Address() == false;
                 if (skip) {
-                    dcb = NextPacket(dcb,
-                                     header->type3.NumWords() + 1 + cond_exec->exec_count.Value());
+                    dcb = NextPacket(dcb, count + 1 + exec_count);
                     continue;
                 }
                 break;
@@ -1257,51 +1261,33 @@ void Liverpool::HandleGetLodStats(const PM4CmdGetLodStats* get_lod) {
               get_lod->DataOffset());
 }
 
-Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb) {
-    auto& queue = mapped_queues[GfxQueueId];
-    ASSERT_MSG(queue.dcb_buffer.capacity() >= queue.dcb_buffer_offset + dcb.size(),
-               "dcb copy buffer out of reserved space");
-    ASSERT_MSG(queue.ccb_buffer.capacity() >= queue.ccb_buffer_offset + ccb.size(),
-               "ccb copy buffer out of reserved space");
-
-    queue.dcb_buffer.resize(
-        std::max(queue.dcb_buffer.size(), queue.dcb_buffer_offset + dcb.size()));
-    queue.ccb_buffer.resize(
-        std::max(queue.ccb_buffer.size(), queue.ccb_buffer_offset + ccb.size()));
-
-    const u32 prev_dcb_buffer_offset = queue.dcb_buffer_offset;
-    const u32 prev_ccb_buffer_offset = queue.ccb_buffer_offset;
-    if (!dcb.empty()) {
-        std::memcpy(queue.dcb_buffer.data() + queue.dcb_buffer_offset, dcb.data(),
-                    dcb.size_bytes());
-        queue.dcb_buffer_offset += dcb.size();
-        dcb = std::span<const u32>{queue.dcb_buffer.begin() + prev_dcb_buffer_offset,
-                                   queue.dcb_buffer.begin() + queue.dcb_buffer_offset};
+// copy_gpu_buffers: the game may reuse a command buffer as soon as it is submitted, so each
+// submit gets its own copy, freed when the task that parses it is destroyed. (A shared buffer
+// rewound every SubmitDone could be overwritten while earlier submits were still being parsed,
+// and asserted once a frame needed more than its fixed reserve.)
+std::shared_ptr<const std::vector<u32>> Liverpool::CopyCmdBuffer(std::span<const u32>& cb) {
+    if (cb.empty()) {
+        return {};
     }
-
-    if (!ccb.empty()) {
-        std::memcpy(queue.ccb_buffer.data() + queue.ccb_buffer_offset, ccb.data(),
-                    ccb.size_bytes());
-        queue.ccb_buffer_offset += ccb.size();
-        ccb = std::span<const u32>{queue.ccb_buffer.begin() + prev_ccb_buffer_offset,
-                                   queue.ccb_buffer.begin() + queue.ccb_buffer_offset};
-    }
-
-    return std::make_pair(dcb, ccb);
+    auto copy = std::make_shared<const std::vector<u32>>(cb.begin(), cb.end());
+    cb = std::span<const u32>{copy->data(), copy->size()};
+    return copy;
 }
 
 void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     auto& queue = mapped_queues[GfxQueueId];
 
+    std::shared_ptr<const std::vector<u32>> dcb_copy, ccb_copy;
     if (EmulatorSettings.IsCopyGpuBuffers()) {
-        std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
+        dcb_copy = CopyCmdBuffer(dcb);
+        ccb_copy = CopyCmdBuffer(ccb);
     }
 
-    auto task = ProcessGraphics(dcb);
+    auto task = ProcessGraphics(dcb, std::move(dcb_copy));
     {
         std::scoped_lock lock{submit_mutex, queue.m_access};
         if (!ccb.empty()) {
-            ce_submits.emplace(ProcessCeUpdate(ccb).handle);
+            ce_submits.emplace(ProcessCeUpdate(ccb, std::move(ccb_copy)).handle);
             ++num_submits;
         }
         queue.submits.emplace(task.handle);
