@@ -19,6 +19,10 @@
 //                       join: waits for <dir>/room.txt, opens Room List, refreshes until that room is listed (up to
 //                       120 s), joins it, Ready.
 //             step 2  (JSTARS_LOBBY_AUTOPILOT_REMATCH=1) Rematch once with the last session, Ready; then it stops.
+//                     JSTARS_LOBBY_AUTOPILOT_REMATCH=late: the same, but the session's host opens the match-ended
+//                     dialog instead, waits there until it shows "<name> wants a rematch" (the joiner chose Rematch
+//                     first) and at least 15 s have passed, logs "rematch late: offer seen" and "rematch late: Accept",
+//                     and presses Accept. The offer must stay up until then. The joiner's side runs as with 1.
 // Room-page shots: once both players are in the room the autopilot asks the glue for one shot with the overlays drawn
 // ("room_two"), waits up to 14 s for the room ping ("Ping about N ms", a Worker with the rtt field) and asks for another
 // ("room_ping"), then presses Ready.
@@ -39,7 +43,7 @@ namespace JStars::Online::Lobby {
 inline constexpr const char* kEnvAutopilot = "JSTARS_LOBBY_AUTOPILOT";                  // host | join | quick | list
 inline constexpr const char* kEnvAutopilotSide = "JSTARS_LOBBY_AUTOPILOT_SIDE";         // quick / list: host | join
 inline constexpr const char* kEnvAutopilotDir = "JSTARS_LOBBY_AUTOPILOT_DIR";           // the shared folder (code.txt)
-inline constexpr const char* kEnvAutopilotRematch = "JSTARS_LOBBY_AUTOPILOT_REMATCH";   // 1: step 2 presses Rematch once
+inline constexpr const char* kEnvAutopilotRematch = "JSTARS_LOBBY_AUTOPILOT_REMATCH";   // 1: step 2 presses Rematch once; late: the host waits on the offer
 inline constexpr const char* kEnvAutopilotStep = "JSTARS_LOBBY_AUTOPILOT_STEP";         // launcher: 1 first lobby, 2 after the return
 inline constexpr const char* kEnvAutopilotSid = "JSTARS_LOBBY_AUTOPILOT_SID";           // launcher: the session to rematch (step 2)
 inline constexpr const char* kEnvAutopilotLeaveS = "JSTARS_LOBBY_AUTOPILOT_LEAVE_S";    // launcher -> linked host: leave N s after charsel
@@ -51,6 +55,8 @@ inline constexpr const char* kAutopilotRoomFile = "room.txt";   // list: the hos
 inline constexpr int64_t kAutopilotListWaitMs = 120000;       // list: room.txt, then the room in the list
 inline constexpr int64_t kAutopilotListRefreshMs = 5000;      // list: Triangle (refresh) while the room is not listed
 inline constexpr int64_t kAutopilotQuickWaitMs = 180000;      // quick: paired within
+inline constexpr int64_t kAutopilotLateMs = 15000;           // rematch late: the host waits this long on the match-ended dialog
+inline constexpr int64_t kAutopilotLateOfferMs = 60000;      // ... and fails if no "wants a rematch" offer came by then
 inline constexpr int64_t kAutopilotPingWaitMs = 14000;        // two in the room: wait this long for "Ping about" before Ready (two heartbeats)
 inline constexpr int64_t kAutopilotCodeWaitMs = 120000;
 inline constexpr int64_t kAutopilotStartWaitMs = 180000;   // Ready -> session start
@@ -75,6 +81,7 @@ struct ApConfig {
     ApEntry entry = ApEntry::Code;
     std::string dir;
     bool rematch = false;
+    bool rematch_late = false;   // REMATCH=late: the host lets the joiner choose Rematch first, then accepts its offer
     int step = 1;
     std::string sid;   // step 2: the session to rematch
 };
@@ -103,7 +110,9 @@ inline ApConfig autopilot_config(const EnvGet& get)
     }
     c.dir = str(kEnvAutopilotDir);
     if (c.dir.empty()) c.role = ApRole::Off;
-    c.rematch = str(kEnvAutopilotRematch) == "1";
+    const std::string rm = str(kEnvAutopilotRematch);
+    c.rematch = rm == "1" || rm == "late";
+    c.rematch_late = rm == "late";
     const std::string step = str(kEnvAutopilotStep);
     c.step = step == "2" ? 2 : step.empty() || step == "1" ? 1 : 3;   // anything else: nothing left to do
     c.sid = str(kEnvAutopilotSid);
@@ -111,7 +120,7 @@ inline ApConfig autopilot_config(const EnvGet& get)
 }
 
 // ---- the game side ------------------------------------------------------------------------------------------------------
-enum class ApDo : uint8_t { None, OpenCreate, OpenJoin, OpenRematch, OpenQuick, OpenList };
+enum class ApDo : uint8_t { None, OpenCreate, OpenJoin, OpenRematch, OpenQuick, OpenList, OpenRematchOffer };
 
 class Autopilot {
 public:
@@ -136,7 +145,7 @@ public:
     std::vector<std::string> take_shots() { std::vector<std::string> l; l.swap(shots_); return l; }
 
 private:
-    enum class St : uint8_t { Start, Opening, InRoom, Readied, Done };
+    enum class St : uint8_t { Start, Offer, Opening, InRoom, Readied, Done };
     void say(const std::string& s) { log_.push_back(s); }
     void press_ready(Flow* flow, int64_t now)
     {
@@ -168,6 +177,7 @@ private:
     std::string code_;
     std::string room_id_;           // list (join): the host's room, from room.txt
     int64_t list_since_ = 0, next_refresh_ = 0, open_at_ = 0;
+    bool offer_seen_ = false;       // rematch late: the host's dialog said "<name> wants a rematch"
     static std::string trimmed(std::string t)   // a file written by hand or by PowerShell: spaces, line ends, a BOM
     {
         if (t.compare(0, 3, "\xEF\xBB\xBF") == 0) t.erase(0, 3);
@@ -198,6 +208,13 @@ inline ApDo Autopilot::tick(int64_t now, Flow* flow)
     case St::Start: {
         if (cfg_.step == 2) {
             if (!is_hex(cfg_.sid, 32)) { fail("step 2: no session to rematch"); return ApDo::None; }
+            if (cfg_.rematch_late && host) {
+                say("step 2: Rematch late: the match-ended dialog, waiting for the joiner's offer (session " +
+                    cfg_.sid.substr(0, 8) + ")");
+                st_ = St::Offer;
+                open_at_ = now;
+                return ApDo::OpenRematchOffer;
+            }
             say("step 2: Rematch (session " + cfg_.sid.substr(0, 8) + ")");
             st_ = St::Opening;
             return ApDo::OpenRematch;
@@ -233,6 +250,31 @@ inline ApDo Autopilot::tick(int64_t now, Flow* flow)
             return ApDo::OpenJoin;
         }
         if (now - t0_ >= kAutopilotCodeWaitMs) fail("no code in code.txt after 120 s");
+        return ApDo::None;
+    }
+    case St::Offer: {
+        if (flow == nullptr) return ApDo::None;
+        if (flow->screen() != Screen::Rematch) { fail("rematch late: the match-ended dialog closed"); return ApDo::None; }
+        const FlowView v = flow->view();
+        const std::string tail = " wants a rematch";
+        const bool offered = v.dialog_title.size() > tail.size() &&
+                             v.dialog_title.compare(v.dialog_title.size() - tail.size(), tail.size(), tail) == 0;
+        const int64_t s_in = (now - open_at_) / 1000;
+        if (offered && !offer_seen_) {
+            offer_seen_ = true;
+            say("rematch late: offer seen (\"wants a rematch\") after " + std::to_string(s_in) + " s");
+        }
+        if (offer_seen_ && !offered) { fail("rematch late: the offer went away before Accept"); return ApDo::None; }
+        if (!offer_seen_) {
+            if (now - open_at_ >= kAutopilotLateOfferMs) fail("rematch late: no \"wants a rematch\" offer within 60 s");
+            return ApDo::None;
+        }
+        if (now - open_at_ < kAutopilotLateMs) return ApDo::None;
+        if (v.buttons.empty() || v.buttons[0].label != "Accept") { fail("rematch late: no Accept button"); return ApDo::None; }
+        for (int g = 0; g < 4 && !flow->view().buttons[0].focused; g++) flow->input(In::Left);
+        flow->input(In::Cross);
+        say("rematch late: Accept after " + std::to_string(s_in) + " s");
+        st_ = St::Opening;
         return ApDo::None;
     }
     case St::Opening: {
@@ -432,7 +474,7 @@ inline std::vector<std::pair<std::string, std::string>> autopilot_env(const ApLa
             set(kEnvAutopilotSide, ap_role_key(a.cfg.role));
         }
         set(kEnvAutopilotDir, a.cfg.dir);
-        set(kEnvAutopilotRematch, a.cfg.rematch ? "1" : "");
+        set(kEnvAutopilotRematch, a.cfg.rematch_late ? "late" : a.cfg.rematch ? "1" : "");
         set(kEnvAutopilotStep, std::to_string(step));
     };
     switch (k) {

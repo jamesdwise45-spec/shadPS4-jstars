@@ -784,6 +784,15 @@ void AutopilotTick() {
             Poll();
         }
         break;
+    case L::ApDo::OpenRematchOffer:
+        s.rematch_tried = true;
+        Open(static_cast<int>(L::Entry::Recent), player);
+        if (s.flow != nullptr) {
+            // rematch late (host): the match-ended dialog, as a player sees it after a match
+            s.flow->open_rematch_offer(s.ap->config().sid, true);
+            Poll();
+        }
+        break;
     default:
         break;
     }
