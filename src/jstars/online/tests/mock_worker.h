@@ -30,6 +30,7 @@ struct Member {
     std::string save;
     double rt = 4;          // ready-change tokens (worker.js readyLimit: burst 4, one per 3 s)
     int64_t ra = -1;
+    int rtt = -1;           // the member's reported round trip ("rtt_ms", room_rtt Workers only)
 };
 struct Room {
     std::string id, code, name, mode, build, privacy, region;
@@ -60,6 +61,7 @@ public:
     struct Stub { std::string pid[2]; std::string room; };
     std::map<std::string, Stub> stubs;   // rematch stubs by sid (requested API, LOBBY_REVIEW F11)
     std::string region = "FRA";
+    bool room_rtt = false;      // the proposed room ping: heartbeat / ready keep "rtt_ms", member views show it per slot
 
     std::pair<int, std::string> handle(const std::string& method, const std::string& path, const std::string& body)
     {
@@ -130,6 +132,11 @@ public:
             int you = -1;
             for (int s = 0; s < 2; s++) if (r.slot[s] && r.slot[s]->token == j.get_str("token")) you = s;
             if (you < 0) return err(403, "bad_token");
+            if (room_rtt && (verb == "heartbeat" || verb == "ready")) {
+                const Value* t = j.find("rtt_ms");
+                if (t && t->is_number() && t->num >= 0 && t->num <= 5000 && t->num == static_cast<int>(t->num))
+                    r.slot[you]->rtt = static_cast<int>(t->num);
+            }
             if (verb == "leave") { leave(r, you); return {200, "{}"}; }
             if (verb == "heartbeat") return {200, "{\"room\":" + room_json(r, you) + "}"};
             if (verb == "ready") {
@@ -222,6 +229,7 @@ public:
             Value x = Value::object();
             x.set("name", Value::string(r.slot[s]->name));
             if (!list) x.set("ready", Value::boolean(r.slot[s]->ready));   // v1.3: the list has no ready flags
+            if (!list && room_rtt && r.slot[s]->rtt >= 0) x.set("rtt_ms", Value::number(r.slot[s]->rtt));
             slots.push(x);
         }
         o.set("slots", slots);

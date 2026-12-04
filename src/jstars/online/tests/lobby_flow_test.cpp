@@ -987,6 +987,120 @@ int main()
         g_srv.inject.clear();
     }
 
+    // ---- room ping: each member's round trip to the meeting server, summed, "about" (client half; the Worker field) ----
+    {
+        CHECK(rtt_median({}) == -1);
+        CHECK(rtt_median({40}) == 40);
+        CHECK(rtt_median({50, 10, 30}) == 30);
+        CHECK(rtt_median({10, 31}) == 21);
+        CHECK(rtt_median({30, 900, 32}) == 32);   // one slow answer does not move it
+        Room r;
+        r.slots[0].present = r.slots[1].present = true;
+        CHECK(room_ping_about(r) == -1);          // nobody reported
+        r.slots[0].rtt_ms = 30;
+        CHECK(room_ping_about(r) == -1);          // one value only: nothing shown
+        r.slots[1].rtt_ms = 50;
+        CHECK(room_ping_about(r) == 80);
+        r.slots[1].present = false;
+        CHECK(room_ping_about(r) == -1);          // alone in the room
+        CHECK(room_ping_text(80) == "Ping about 80 ms.");
+        CHECK(room_ping_text(4000) == "Ping about 999 ms.");
+
+        // Requests answered later than sent: the flow measures the wait (the glue ticks before it hands answers in).
+        const auto delayed_round = [](Client& c, int64_t delay, std::vector<std::string>* bodies) {
+            std::vector<Out> held;
+            for (int guard = 0; guard < 100 && held.empty(); guard++) {
+                g_now += 500;
+                c.flow.tick(g_now);
+                for (auto& o : c.flow.take()) if (o.kind == OutKind::Http) held.push_back(o);
+            }
+            for (int64_t w = 0; w < delay; w += 500) {
+                g_now += 500;
+                c.flow.tick(g_now);
+                for (auto& o : c.flow.take()) if (o.kind == OutKind::Http) held.push_back(o);
+            }
+            for (auto& o : held) {
+                if (bodies) bodies->push_back(o.req.body);
+                g_srv.now_ms = g_now;
+                const auto a = g_srv.handle(o.req.method, o.req.path, o.req.body);
+                c.flow.reply(o.id, a.first, a.second);
+            }
+            pump(c);
+        };
+
+        // joins the listed room named `name` (earlier tests' rooms may still be listed)
+        const auto join_named = [](Client& c, const std::string& name) {
+            c.flow.open(Entry::RoomList);
+            pump(c);
+            for (int guard = 0; guard < 20; guard++) {
+                const FlowView v = c.flow.view();
+                bool on = false, any = false;
+                for (const auto& row : v.rows) if (row.label == name) { any = true; on = row.focused; }
+                if (!any || on) break;
+                press(c, In::Down);
+            }
+            press(c, In::Cross);
+        };
+
+        // a Worker with the field
+        g_srv.room_rtt = true;
+        Client a(cfg("aaaa7777aaaa7777aaaa7777aaaa7777", "Luffy")), b(cfg("bbbb7777bbbb7777bbbb7777bbbb7777", "Naruto"));
+        g_now += 500;
+        a.flow.tick(g_now);
+        b.flow.tick(g_now);
+        a.flow.open(Entry::CreateRoom);
+        pump(a);
+        press(a, In::Cross);
+        CHECK(a.flow.screen() == Screen::Room && a.flow.own_rtt() == 0);   // the mock answers at once
+        join_named(b, "Luffy's room");
+        CHECK(b.flow.room().players() == 2);
+        CHECK(b.flow.view().body.find("Ping about") == std::string::npos);   // nobody has reported yet
+        advance({&a, &b}, 25000);
+        CHECK(a.flow.room().slots[0].rtt_ms == 0 && a.flow.room().slots[1].rtt_ms == 0);
+        CHECK(a.flow.view().body.find("Ping about 0 ms.") != std::string::npos);
+        CHECK(b.flow.view().body.find("Ping about 0 ms.") != std::string::npos);
+        CHECK(a.flow.view().body.find("Both players") == 0);
+
+        // A's answers now take 1.5 s: after two of them the median is 1500 and A reports it; B sees the sum
+        delayed_round(a, 1500, nullptr);
+        delayed_round(a, 1500, nullptr);
+        CHECK(a.flow.own_rtt() == 1500);
+        std::vector<std::string> sent;
+        delayed_round(a, 1500, &sent);
+        bool carried = false;
+        for (const auto& s : sent) carried = carried || s.find("\"rtt_ms\":1500") != std::string::npos;
+        CHECK(carried);
+        advance({&b}, 25000);
+        CHECK(b.flow.room().slots[0].rtt_ms == 1500);
+        CHECK(b.flow.view().body.find("Ping about 999 ms.") != std::string::npos);   // 1500 + 0, shown capped
+        // ready carries it too
+        press(b, In::Cross);
+        CHECK(b.flow.room().slots[1].ready);
+
+        // an older Worker (no field): rtt_ms is still sent (ignored there) and no ping is shown
+        g_srv.room_rtt = false;
+        Client c(cfg("cccc7777cccc7777cccc7777cccc7777", "Goku")), d(cfg("dddd7777dddd7777dddd7777dddd7777", "Ichigo"));
+        c.flow.tick(g_now);
+        d.flow.tick(g_now);
+        c.flow.open(Entry::CreateRoom);
+        pump(c);
+        press(c, In::Cross);
+        CHECK(c.flow.own_rtt() == 0);
+        join_named(d, "Goku's room");
+        CHECK(d.flow.room().players() == 2);
+        std::vector<std::string> sent2;
+        delayed_round(c, 0, &sent2);
+        bool has_field = false;
+        for (const auto& s : sent2) has_field = has_field || s.find("\"rtt_ms\":") != std::string::npos;
+        CHECK(has_field);
+        advance({&c, &d}, 25000);
+        CHECK(c.flow.room().slots[0].rtt_ms == -1 && c.flow.room().slots[1].rtt_ms == -1);
+        CHECK(c.flow.view().body.find("Ping") == std::string::npos);
+        CHECK(d.flow.view().body.find("Ping") == std::string::npos);
+        press(a, In::Circle);
+        press(c, In::Circle);
+    }
+
     std::printf("lobby_flow_test: %d checks, %d failed\n", checks, fails);
     return fails || checks == 0 ? 1 : 0;
 }

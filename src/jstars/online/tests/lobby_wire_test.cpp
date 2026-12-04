@@ -49,6 +49,19 @@ int main()
         CHECK(req_join("../x", who).path == "/v1/rooms/-/join");   // ids from the server never leave the path
         CHECK(req_heartbeat("ab", "t").body == "{\"token\":\"t\"}");
         CHECK(req_ready("ab", "t", true).body == "{\"token\":\"t\",\"ready\":true}");
+        // the room ping: this client's round trip to the meeting server, only when measured, capped
+        CHECK(req_heartbeat("ab", "t", 42).body == "{\"token\":\"t\",\"rtt_ms\":42}");
+        CHECK(req_heartbeat("ab", "t", -1).body == "{\"token\":\"t\"}");
+        CHECK(req_heartbeat("ab", "t", 99999).body == "{\"token\":\"t\",\"rtt_ms\":5000}");
+        CHECK(req_ready("ab", "t", true, "", "", 17).body == "{\"token\":\"t\",\"ready\":true,\"rtt_ms\":17}");
+        {
+            Reply pr = parse(200, R"({"room":{"id":"a","mode":"enhanced","slots":[{"name":"A","ready":false,"rtt_ms":31.6},{"name":"B","ready":false}],"you":0}})");
+            CHECK(pr.ok() && pr.room.slots[0].rtt_ms == 32 && pr.room.slots[1].rtt_ms == -1);
+            Reply bad = parse(200, R"({"room":{"id":"a","mode":"enhanced","slots":[{"name":"A","rtt_ms":-4},{"name":"B","rtt_ms":"40"}],"you":0}})");
+            CHECK(bad.ok() && bad.room.slots[0].rtt_ms == -1 && bad.room.slots[1].rtt_ms == -1);
+            Reply big = parse(200, R"({"room":{"id":"a","mode":"enhanced","slots":[{"name":"A","rtt_ms":9000},null],"you":0}})");
+            CHECK(big.ok() && big.room.slots[0].rtt_ms == -1);
+        }
         CHECK(req_quick_poll("tk", "t").path == "/v1/quick/tk/poll" && req_quick_cancel("tk", "t").path == "/v1/quick/tk/cancel");
         Json::Value jc;
         CHECK(Json::parse(req_join_code("K7Q2MX", who).body, jc) && jc.get_str("code") == "K7Q2MX");
