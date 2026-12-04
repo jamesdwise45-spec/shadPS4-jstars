@@ -36,7 +36,7 @@
 namespace JStars::Online::Hub {
 
 // ---- all on-screen text (English), keyed by id ------------------------------------------------------------------------------------
-// No string names another game, mentions AI, or says "rollback" (the netcode is the game's own, delay-based, until R-NET-02 passes).
+// No string names another game, mentions AI, or names the netcode technique (the netcode is the game's own, delay-based, until R-NET-02 passes).
 #define JSTARS_HUB_TEXTS(X)                                                                                                            \
     X(None, "")                                                                                                                        \
     X(HubTitle, "J-Stars Online")                                                                                                      \

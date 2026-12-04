@@ -3,7 +3,7 @@
 //
 // Ported unchanged in logic from the project's earlier port (see THIRD_PARTY_CODE.md). Its comments describe that port's room
 // server (re-psn) and glue files; on PS4 the glue feeds it from our lobby server's SearchRoom reply (research ONLINE_MENUS_SPEC, OM2).
-// online_recent.h -- ENHANCEMENT (online menus, Recent opponents; written after each finished rollback match since test14, MatchWatch): the last opponents of this PC, kept in a small local file.
+// online_recent.h -- ENHANCEMENT (online menus, Recent opponents; written after each finished resim match since test14, MatchWatch): the last opponents of this PC, kept in a small local file.
 // Header only: src/jstars/online/tests/online_recent_test.cpp runs it on the host.
 //
 // Privacy: OPT-IN (JSTARS_ONLINE_RECENT=1; unset or anything else = nothing is recorded, and the menu should offer the switch). Each entry holds
@@ -22,7 +22,7 @@
 //
 // "Invite back": re-psn has no direct messages, so an invite is a meeting place both players pick: invite_key(a, b, server) is the same on both PCs
 // (order of the names does not matter; it uses the live server string, never the salted tag) and can key a private rendezvous room, as the
-// native-room pair key does for rollback (jsp_net_repsn.h).
+// native-room pair key does for resim (jsp_net_repsn.h).
 #ifndef JSTARS_ONLINE_RECENT_H
 #define JSTARS_ONLINE_RECENT_H
 
@@ -72,11 +72,11 @@ inline bool valid_name(const std::string& n)
     for (char c : n) if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
     return true;
 }
-// from_rollback: the name came from the rollback client (jsp_net_repsn.h rollback_name): "Bob-rb" is given back as "Bob", and the hashed form
+// from_resim: the name came from the resim client (jsp_net_repsn.h, its name form): "Bob-rb" is given back as "Bob", and the hashed form
 // of a long name (11 characters, '-', 4 lower hex digits) is refused (the real name is not known). Any other name is kept exactly as it is.
-inline std::string player_name(const std::string& n, bool from_rollback)
+inline std::string player_name(const std::string& n, bool from_resim)
 {
-    if (!from_rollback) return n;
+    if (!from_resim) return n;
     if (n.size() > 3 && n.compare(n.size() - 3, 3, "-rb") == 0) return n.substr(0, n.size() - 3);
     if (n.size() == 16 && n[11] == '-' && n.find_first_not_of("0123456789abcdef", 12) == std::string::npos) return std::string();
     return n;
@@ -172,10 +172,10 @@ public:
     const std::string& salt() const { return salt_; }
     std::string tag_of(const std::string& server) const { return server_tag(server, salt_, service_); }
     // Add (or refresh) one opponent met on `server`: newest first, one entry per name and server. false = refused (bad name, this player,
-    // no server). from_rollback: the name is the rollback client's (player_name).
-    bool add(const std::string& name_in, bool from_rollback, jor::Mode mode, int64_t when, const std::string& server, uint64_t room, const std::string& self)
+    // no server). from_resim: the name is the resim client's (player_name).
+    bool add(const std::string& name_in, bool from_resim, jor::Mode mode, int64_t when, const std::string& server, uint64_t room, const std::string& self)
     {
-        const std::string name = player_name(name_in, from_rollback), tag = tag_of(server);
+        const std::string name = player_name(name_in, from_resim), tag = tag_of(server);
         if (!valid_name(name) || tag.empty() || jor::lower(name) == jor::lower(self)) return false;
         Opponent o; o.name = name; o.mode = mode; o.when = when; o.server_tag = tag; o.server_label = server_label(server, service_); o.room = room;
         put(o);
@@ -286,7 +286,7 @@ private:
 };
 
 // FIX (test14 tester logs: Recent opponents stayed empty, nothing wrote the file): when to record an opponent. The glue (jsp_online_menu.cpp)
-// feeds the rollback phase (jsp_net_lobby_phase: 3 = a match runs) and, while a match runs, the game's room view (ps3_np_matching2_room: the
+// feeds the resim phase (jsp_net_lobby_phase: 3 = a match runs) and, while a match runs, the game's room view (ps3_np_matching2_room: the
 // first other member's online name, the room id) and the mode the link plays. A match that ran at least kMinMatchMs and then left the running
 // phase (it ended: the match was over, or the link closed) gives one Record with the last name seen; a match without a name, or shorter (a
 // start that failed), gives none. Pure: src/jstars/online/tests/online_recent_test.cpp drives it.

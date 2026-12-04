@@ -67,11 +67,11 @@ std::vector<char16_t> Utf16(const std::string& s) {
 
 } // namespace
 
+// Adds (or replaces) only J-Stars' own Allow rule. The player's other rules, block rules included, are never touched
+// (the dialog says nothing else changes; a block rule gets its own message, Firewall::Decide).
 std::string RuleScript(const std::string& exe_utf8) {
     const std::string p = PsQuote(exe_utf8), n = PsQuote(kRuleName);
     return "$ErrorActionPreference = 'Stop'; $p = " + p + "; $n = " + n + "; "
-           "Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | Get-NetFirewallRule | "
-           "Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule; "
            "Get-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue | Remove-NetFirewallRule; "
            "New-NetFirewallRule -DisplayName $n -Direction Inbound -Action Allow -Protocol UDP -Program $p "
            "-Profile Private,Public | Out-Null; exit 0";

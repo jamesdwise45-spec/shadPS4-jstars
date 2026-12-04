@@ -88,6 +88,8 @@ bool NetplayActive();
 void PaintNetplay(double now);
 /// Paints the in-match status line (top right), if set to show.
 void PaintStatus(double now);
+/// Paints a one-line hint in the game's gold strip (bottom right): the main menu's "Online lobby" hint.
+void PaintHint(const std::string& text, double now);
 
 // ---- plain pages (the launcher, drawn in the same art) -------------------------------------------
 // Every string is plain, player-facing English chosen by the caller.

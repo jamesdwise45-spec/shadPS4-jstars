@@ -62,12 +62,14 @@ std::string CollectFiles(const fs::path& base, const std::string& top, std::vect
         if (e2)
             return "cannot read the save folder";
         std::replace(rel.begin(), rel.end(), '\\', '/');
-        if (!Travels(rel))
-            continue;
+        if (!Travels(rel) || !ExpectedFile(rel, 0))
+            continue; // only the game's own save files travel
         File f;
         f.path = rel;
         if (!ReadFile(it->path(), kMaxRawBytes, &f.bytes))
             return "cannot read " + rel;
+        if (!ExpectedFile(rel, f.bytes.size()))
+            return "save too large";
         total += f.bytes.size();
         if (total > kMaxRawBytes || out->size() >= kMaxFiles)
             return "save too large";
@@ -159,13 +161,17 @@ std::string MakeBlob(const fs::path& savedata_dir, const std::string& serial, st
     return blob;
 }
 
-bool StashBlob(const fs::path& session_dir, const std::string& blob) {
-    if (blob.empty() || blob.size() > kMaxBlobChars)
+bool IsSid(const std::string& sid) {
+    return sid.size() == 32 && sid.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+bool StashBlob(const fs::path& session_dir, const std::string& sid, const std::string& blob) {
+    if (blob.empty() || blob.size() > kMaxBlobChars || !IsSid(sid))
         return false;
     std::error_code ec;
     fs::create_directories(session_dir, ec);
     const fs::path tmp = session_dir / (std::string(kStashFile) + ".tmp");
-    if (!WriteFile(tmp, blob))
+    if (!WriteFile(tmp, sid + "\n" + blob))
         return false;
     fs::rename(tmp, session_dir / kStashFile, ec);
     if (ec) {
@@ -187,17 +193,35 @@ std::string WriteRoot(const std::string& blob, const fs::path& root) {
     return WriteFiles(files, root);
 }
 
-fs::path PrepareRoot(const fs::path& prev_session_dir, const fs::path& work, const fs::path& minimal, bool linked,
-                     std::string* note) {
+void DropStash(const fs::path& session_dir) {
+    std::error_code ec;
+    if (session_dir.empty())
+        return;
+    fs::remove(session_dir / kStashFile, ec);
+    fs::remove(session_dir / (std::string(kStashFile) + ".tmp"), ec);
+}
+
+fs::path PrepareRoot(const fs::path& prev_session_dir, const std::string& sid, const fs::path& work,
+                     const fs::path& minimal, bool linked, std::string* note) {
     std::error_code ec;
     const fs::path root = work / "root";
-    std::string blob;
+    std::string text, blob;
     const fs::path stash = prev_session_dir.empty() ? fs::path() : prev_session_dir / kStashFile;
-    // only a linked start takes it: an offline start after a refused hand-off never runs on the session copy
-    const bool have_stash = linked && !stash.empty() && ReadFile(stash, kMaxBlobChars + 16, &blob);
-    if (!stash.empty())
-        fs::remove(stash, ec); // used once
-    std::string n;
+    // only a linked start of the session the stash names takes it: an offline start, or another session after a refused
+    // hand-off, never runs on it
+    bool have_stash = false;
+    bool other_session = false;
+    if (!stash.empty() && ReadFile(stash, kMaxBlobChars + 64, &text)) {
+        const size_t nl = text.find('\n');
+        if (nl != std::string::npos && IsSid(sid) && text.compare(0, nl, sid) == 0) {
+            blob = text.substr(nl + 1);
+            have_stash = linked;
+        } else {
+            other_session = true;
+        }
+    }
+    DropStash(prev_session_dir); // used once
+    std::string n = other_session ? "a stale shared save (another session) was dropped" : "";
     fs::path out;
     if (have_stash) {
         if (std::string why = WriteRoot(blob, root); why.empty()) {
@@ -205,6 +229,7 @@ fs::path PrepareRoot(const fs::path& prev_session_dir, const fs::path& work, con
             out = root;
         } else {
             n = "the session's save was refused (" + why + ")";
+            fs::remove_all(root, ec);
         }
     }
     if (out.empty() && linked && !minimal.empty()) {
@@ -223,11 +248,21 @@ fs::path PrepareRoot(const fs::path& prev_session_dir, const fs::path& work, con
             out = root;
         }
     }
+    if (out.empty() && linked) {
+        // no host save: an EMPTY session save folder (the game makes a fresh save there); never the players' own saves
+        fs::remove_all(root, ec);
+        fs::create_directories(root, ec);
+        if (!ec && fs::is_directory(root, ec)) {
+            n += std::string(n.empty() ? "" : "; ") + "an empty session save (the game makes a fresh one)";
+            out = root;
+        } else {
+            n += std::string(n.empty() ? "" : "; ") + "the session save folder could not be made";
+        }
+    }
     if (out.empty()) {
         fs::remove_all(work, ec);
         if (n.empty())
-            n = linked ? "no shared save (no minimal save shipped): the players' own saves are used"
-                       : "no session save";
+            n = "no session save";
     }
     if (note)
         *note = n;

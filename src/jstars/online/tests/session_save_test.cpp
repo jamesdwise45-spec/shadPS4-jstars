@@ -106,16 +106,27 @@ int main(int argc, char** argv) {
         CHECK(!Unpack(Pack({{"a", "1"}, {"a", "2"}}), &out).empty()); // same path twice
         CHECK(!Unpack(Pack({{"a", "1"}, {"A", "2"}}), &out).empty()); // same file on Windows
         CHECK(!Unpack(Pack({{"CUSA01593/SaveData/x.DAT", "1"}, {"cusa01593/savedata/X.dat", "2"}}), &out).empty());
-        CHECK(Unpack(Pack({{"a", "1"}, {"ab", "2"}, {"b", "3"}}), &out).empty() && out.size() == 3);
+        // only the game's own two save files, at sane sizes (PRERELEASE S5)
+        const std::string dat = "CUSA01593/SYSTEM-DATA/SAVE-DATA.DAT", sfo = "CUSA01593/SYSTEM-DATA/sce_sys/param.sfo";
+        CHECK(Unpack(Pack({{dat, "1"}}), &out).empty() && out.size() == 1);
+        CHECK(Unpack(Pack({{"cusa01593/system-data/save-data.dat", "1"}}), &out).empty());   // Windows names
+        CHECK(!Unpack(Pack({{"a", "1"}, {"ab", "2"}, {"b", "3"}}), &out).empty());
+        CHECK(!Unpack(Pack({{dat, "1"}, {"CUSA01593/SYSTEM-DATA/evil.exe", "2"}}), &out).empty());
+        CHECK(!Unpack(Pack({{"CUSA01593/SYSTEM-DATA/sce_sys/keystone", "1"}}), &out).empty());
+        CHECK(!Unpack(Pack({{"OTHER0001/SYSTEM-DATA/SAVE-DATA.DAT", "1"}}), &out).empty());
+        CHECK(Unpack(Pack({{dat, std::string(kMaxSaveDat, 'a')}, {sfo, std::string(kMaxParamSfo, 'b')}}), &out).empty());
+        CHECK(!Unpack(Pack({{dat, std::string(kMaxSaveDat + 1, 'a')}}), &out).empty());
+        CHECK(!Unpack(Pack({{sfo, std::string(kMaxParamSfo + 1, 'b')}}), &out).empty());
+        CHECK(ExpectedFile(dat, 0) && ExpectedFile(sfo, 10) && !ExpectedFile("CUSA01593/SYSTEM-DATA/x", 1));
         std::vector<File> many(kMaxFiles + 1);
         for (size_t i = 0; i < many.size(); ++i)
             many[i].path = "f" + std::to_string(i);
         CHECK(!Unpack(Pack(many), &out).empty());
         CHECK(!Unpack(Pack({{"big", std::string(kMaxRawBytes + 1, 'a')}}), &out).empty());
-        CHECK(Unpack(Pack({{"big", std::string(kMaxRawBytes, 'a')}}), &out).empty());
+        CHECK(!Unpack(Pack({{"big", std::string(kMaxRawBytes, 'a')}}), &out).empty());   // not a save file
         // a size field that claims more than is there
-        std::string lie = Pack({{"a", "xyz"}});
-        lie[4 + 4 + 4 + 1] = static_cast<char>(0xFF);
+        std::string lie = Pack({{dat, "xyz"}});
+        lie[4 + 4 + 4 + dat.size() + 3] = static_cast<char>(0x7F);
         CHECK(!Unpack(lie, &out).empty());
     }
 
@@ -128,6 +139,7 @@ int main(int argc, char** argv) {
         Put(host_savedata / "CUSA01593" / "SYSTEM-DATA" / "SAVE-DATA.DAT", dat);
         Put(host_savedata / "CUSA01593" / "SYSTEM-DATA" / "sce_sys" / "param.sfo", std::string(1596, '\x07'));
         Put(host_savedata / "CUSA01593" / "SYSTEM-DATA" / "sce_sys" / "icon0.png", std::string(32214, '\x55'));
+        Put(host_savedata / "CUSA01593" / "SYSTEM-DATA" / "notes.txt", "not a save file");
         Put(host_savedata / "OTHER0001" / "X" / "a.dat", "other game");
         std::string why;
         const std::string blob = MakeBlob(host_savedata, "CUSA01593", &why);
@@ -139,41 +151,54 @@ int main(int argc, char** argv) {
         // lobby game stashes, launcher prepares a linked start
         const fs::path sessions = t / "user" / "jstars" / "sessions";
         const fs::path prev = sessions / "s1", work = t / "user" / "jstars" / "session_save";
-        CHECK(StashBlob(prev, blob) && fs::exists(prev / kStashFile));
+        const std::string sid = "0123456789abcdef0123456789abcdef", sid2 = "fedcba9876543210fedcba9876543210";
+        CHECK(!StashBlob(prev, "not-a-sid", blob) && !fs::exists(prev / kStashFile));
+        CHECK(StashBlob(prev, sid, blob) && fs::exists(prev / kStashFile));
         std::string note;
-        fs::path root = PrepareRoot(prev, work, t / "none", true, &note);
+        fs::path root = PrepareRoot(prev, sid, work, t / "none", true, &note);
         CHECK(root == work / "root" && !fs::exists(prev / kStashFile));
         CHECK(Get(root / "CUSA01593" / "SYSTEM-DATA" / "SAVE-DATA.DAT") == dat);
         CHECK(fs::file_size(root / "CUSA01593" / "SYSTEM-DATA" / "sce_sys" / "param.sfo") == 1596);
         CHECK(!fs::exists(root / "CUSA01593" / "SYSTEM-DATA" / "sce_sys" / "icon0.png"));
         CHECK(!fs::exists(root / "OTHER0001"));
+        CHECK(!fs::exists(root / "CUSA01593" / "SYSTEM-DATA" / "notes.txt"));   // only the expected files travel
         // the host's own save is untouched
         CHECK(Get(host_savedata / "CUSA01593" / "SYSTEM-DATA" / "SAVE-DATA.DAT") == dat);
 
         // return relaunch (offline, no stash): the copy goes, no redirect
-        root = PrepareRoot(sessions / "s2", work, t / "none", false, &note);
+        root = PrepareRoot(sessions / "s2", "", work, t / "none", false, &note);
         CHECK(root.empty() && !fs::exists(work));
         // an offline start never takes a stash left by a refused hand-off
-        CHECK(StashBlob(prev, blob));
-        root = PrepareRoot(prev, work, t / "none", false, &note);
+        CHECK(StashBlob(prev, sid, blob));
+        root = PrepareRoot(prev, "", work, t / "none", false, &note);
         CHECK(root.empty() && !fs::exists(prev / kStashFile) && !fs::exists(work));
-        // a refused blob: no copy without a minimal save
-        Put(prev / kStashFile, "not base64!");
-        root = PrepareRoot(prev, work, t / "none", true, &note);
-        CHECK(root.empty() && note.find("refused") != std::string::npos);
+        // another session's linked start never takes it either (PRERELEASE S3): an empty session save, not the stash
+        CHECK(StashBlob(prev, sid, blob));
+        root = PrepareRoot(prev, sid2, work, t / "none", true, &note);
+        CHECK(root == work / "root" && fs::is_empty(root) && !fs::exists(prev / kStashFile));
+        CHECK(note.find("stale") != std::string::npos);
+        // DropStash: a refused hand-off
+        CHECK(StashBlob(prev, sid, blob));
+        DropStash(prev);
+        CHECK(!fs::exists(prev / kStashFile));
+        // a refused blob: an empty session save (never the real one)
+        Put(prev / kStashFile, sid + "\nnot base64!");
+        root = PrepareRoot(prev, sid, work, t / "none", true, &note);
+        CHECK(root == work / "root" && fs::is_empty(root) && note.find("refused") != std::string::npos);
         // join-by-code with a minimal save shipped
         const fs::path minimal = t / "exe" / "user" / "minimal_save";
         Put(minimal / "CUSA01593" / "SYSTEM-DATA" / "SAVE-DATA.DAT", "minimal");
-        root = PrepareRoot(sessions / "s3", work, minimal, true, &note);
+        root = PrepareRoot(sessions / "s3", "", work, minimal, true, &note);
         CHECK(root == work / "root" && Get(root / "CUSA01593" / "SYSTEM-DATA" / "SAVE-DATA.DAT") == "minimal");
-        // join-by-code without one: no redirect (today's behaviour), noted
-        root = PrepareRoot(sessions / "s3", work, t / "none", true, &note);
-        CHECK(root.empty() && note.find("no minimal save") != std::string::npos);
+        // join-by-code without one: an EMPTY session save folder (the game makes a fresh save), never the real save
+        root = PrepareRoot(sessions / "s3", "", work, t / "none", true, &note);
+        CHECK(root == work / "root" && fs::is_directory(root) && fs::is_empty(root) &&
+              note.find("empty") != std::string::npos);
         // garbage that decodes but is not zlib
         CHECK(!WriteRoot("AAAA", work / "x").empty() && !fs::exists(work / "x"));
         // CleanUp: the copy and every stash
-        CHECK(StashBlob(sessions / "s4", blob));
-        PrepareRoot(sessions / "s3", work, minimal, true, &note);
+        CHECK(StashBlob(sessions / "s4", sid, blob));
+        PrepareRoot(sessions / "s3", "", work, minimal, true, &note);
         CleanUp(work, sessions);
         CHECK(!fs::exists(work) && !fs::exists(sessions / "s4" / kStashFile) && !fs::exists(prev / kStashFile));
         fs::remove_all(t);

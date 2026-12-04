@@ -238,6 +238,7 @@ int main(int argc, char** argv) {
         Model m(Ready(), Config());
         View v = m.BuildView();
         CHECK(!m.GetSettings().online, "fresh install: online off");
+        m.Feed(Input::Down); // Online lobby
         m.Feed(Input::Down);
         CHECK(Focused(m.BuildView()) == RowId::HostMatch, "host row");
         CHECK(m.Feed(Input::Confirm) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline,
@@ -335,6 +336,7 @@ int main(int argc, char** argv) {
         Settings s = Ready();
         s.online = true;
         Model m(s, Config());
+        m.Feed(Input::Down); // Online lobby
         m.Feed(Input::Down);
         m.Feed(Input::Down);
         CHECK(Focused(m.BuildView()) == RowId::JoinMatch, "join row");
@@ -420,7 +422,7 @@ int main(int argc, char** argv) {
     // ---- Check this PC ----------------------------------------------------------------------------
     {
         Model m(Ready(), Config());
-        for (int i = 0; i < 6; ++i) m.Feed(Input::Down);
+        for (int i = 0; i < 7; ++i) m.Feed(Input::Down); // past Online lobby, Host, Join, Online, Enhanced, folder
         CHECK(Focused(m.BuildView()) == RowId::OpenSettings, "settings row");
         m.Feed(Input::Confirm);
         m.Feed(Input::Down);

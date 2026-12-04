@@ -43,9 +43,8 @@ std::vector<RowId> Model::Rows() const {
         return {RowId::ChooseFolder, RowId::Quit};
     case Page::Main:
         if (c_.online_available) {
-            return {RowId::Play,     RowId::HostMatch,  RowId::JoinMatch,
-                    RowId::Online,   RowId::Enhanced,   RowId::GameFolder,
-                    RowId::OpenSettings, RowId::Bundle, RowId::Quit};
+            return {RowId::Play,     RowId::OnlineLobby, RowId::HostMatch,    RowId::JoinMatch, RowId::Online,
+                    RowId::Enhanced, RowId::GameFolder,  RowId::OpenSettings, RowId::Bundle,    RowId::Quit};
         }
         return {RowId::Play,         RowId::Online, RowId::Enhanced, RowId::GameFolder,
                 RowId::OpenSettings, RowId::Bundle, RowId::Quit};
@@ -79,6 +78,7 @@ std::vector<RowId> Model::Rows() const {
 bool Model::Enabled(RowId id) const {
     switch (id) {
     case RowId::Play:
+    case RowId::OnlineLobby: // without a lobby server: greyed, but it can be focused to read why
     case RowId::HostMatch:
     case RowId::JoinMatch:
         return !s_.game_dir.empty();
@@ -318,6 +318,10 @@ void Model::SetNetStatus(const Net::Traversal::NetStatus& st, int seconds) {
     net_seconds_ = seconds;
 }
 
+bool Model::LobbyServerSet() const {
+    return !EffectiveSignalUrl(s_).empty();
+}
+
 bool Model::Connected() const {
     return link_.linked || net_.state == "connected";
 }
@@ -367,6 +371,27 @@ Action Model::Activate(RowId id, int dir) {
     switch (id) {
     case RowId::Play:
         return dir == 0 && Enabled(id) ? Action::Play : Action::None;
+    case RowId::OnlineLobby:
+        if (dir != 0 || !Enabled(id)) {
+            return Action::None;
+        }
+        if (!c_.online_available) {
+            notice_ = "Online play comes in a later test build.";
+            return Action::None;
+        }
+        if (!LobbyServerSet()) {
+            notice_ = "No lobby server is set in this build.";
+            return Action::None;
+        }
+        if (!s_.online) {
+            online_target_ = Page::Main;
+            lobby_after_online_ = true;
+            OpenDialog(DialogKind::ConfirmOnline, "Turn online on?",
+                       {"The online lobby uses online play. While it is on, the game opens a network port."},
+                       {"Turn on", "Cancel"}, 1);
+            return Action::None;
+        }
+        return StartOnline(Action::LobbyStart);
     case RowId::HostMatch:
         return dir == 0 && Enabled(id) ? OpenOnline(Page::Host) : Action::None;
     case RowId::JoinMatch:
@@ -513,8 +538,13 @@ Action Model::DialogPick(int b) {
     case DialogKind::ConfirmOnline: {
         const Page target = online_target_;
         online_target_ = Page::Main;
+        const bool lobby = lobby_after_online_;
+        lobby_after_online_ = false;
         if (b == 0) {
             s_.online = true;
+            if (lobby) {
+                return StartOnline(Action::LobbyStart); // LobbyStart saves the settings first
+            }
             if (target == Page::Host || target == Page::Join) {
                 OpenOnlinePage(target);
             }
@@ -964,6 +994,15 @@ View Model::BuildView() const {
             r.desc = std::string("Start the game in ") + Mode::Name(s_.mode) + " mode" +
                      (s_.online ? ", online on." : ".");
             break;
+        case RowId::OnlineLobby:
+            r.label = "Online lobby";
+            if (!LobbyServerSet()) {
+                r.enabled = false; // greyed; still focusable so the reason shows
+                r.desc = "No lobby server is set in this build.";
+            } else {
+                r.desc = "Find a match: create a room, join by code, room list, quick match.";
+            }
+            break;
         case RowId::HostMatch:
             r.label = "Host a match";
             r.desc = "Play a friend online: you host, your friend joins with your code.";
@@ -977,9 +1016,9 @@ View Model::BuildView() const {
             r.value = c_.online_available ? OnOff(s_.online) : "Not in this build";
             r.enabled = true;
             r.desc = !c_.online_available ? "Online play comes in a later test build."
-                     : s_.online ? "On: host or join a match with a friend (Host a match, Join a "
-                                   "match)."
-                                 : "Off: the game opens no network ports.";
+                     : s_.online ? "On: play online from the Online lobby, or host or join a friend's match with a "
+                                   "code. In the game, hold the touchpad (or press F2) for the lobby."
+                                 : "Off: the game opens no network ports. Online lobby turns it on.";
             break;
         case RowId::Enhanced:
             r.label = "Enhanced mode";

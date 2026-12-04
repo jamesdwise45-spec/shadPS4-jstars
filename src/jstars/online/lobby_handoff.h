@@ -29,7 +29,7 @@ inline constexpr const char* kHandoffFile = "lobby_handoff.json";
 inline constexpr int kHandoffVersion = 1;
 inline constexpr int kHostPort = 31415;      // = launcher Session::kNetplayPort
 inline constexpr int64_t kMaxAgeMs = 30000;  // older files are refused (a launcher that died between write and read)
-inline constexpr int64_t kQuitGraceMs = 8000; // the launcher ends the game by PID this long after a hand-off file appeared
+inline constexpr int64_t kQuitGraceMs = 15000; // the launcher ends the game by PID this long after a hand-off file appeared (covers the close delay, the router mapping removal and the bye)
 
 // Environment names (INGAME_LOBBY_DESIGN 1b; LOBBY_ROOMS_API "The linked relaunch").
 inline constexpr const char* kEnvNonce = "JSTARS_NETPLAY_NONCE";
@@ -107,7 +107,7 @@ inline std::string parse_handoff(const std::string& text, const std::string& exp
 {
     Json::Value j;
     if (!Json::parse(text, j) || !j.is_object()) return "not JSON";
-    if (static_cast<int>(j.get_num("v")) != kHandoffVersion) return "unknown version";
+    if (j.get_num("v") != static_cast<double>(kHandoffVersion)) return "unknown version";
     Handoff h;
     const std::string kind = j.get_str("kind");
     if (kind == "link") h.kind = HandoffKind::Link;
@@ -128,7 +128,7 @@ inline std::string parse_handoff(const std::string& text, const std::string& exp
         h.room = j.get_str("room");
         if (!is_hex(h.nonce, 16)) return "bad nonce";
         if (!is_hex(h.sid, 32)) return "bad sid";
-        if (h.room.size() > 32) return "bad room";
+        if (h.room.size() > 32 || (!h.room.empty() && !room_id_ok(h.room))) return "bad room";
         h.key = j.get_str("key");
         if (!h.key.empty() && !is_hex(h.key, 32)) return "bad key";
     } else {
@@ -176,7 +176,7 @@ inline std::vector<std::pair<std::string, std::string>> handoff_env(const Handof
 // The handoff for a room whose session started (the lobby side). False when the room has no usable session.
 inline bool handoff_from_room(const Room& r, const std::string& build, Handoff* out)
 {
-    if (!r.session.present || r.you < 0 || !is_hex(r.session.sid, 32)) return false;
+    if (!r.session.present || r.you < 0 || !is_hex(r.session.sid, 32) || !room_id_ok(r.id)) return false;
     Handoff h;
     h.kind = HandoffKind::Link;
     h.host = r.session.host;
