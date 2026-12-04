@@ -10,6 +10,10 @@
 //   checksums.csv              frame,checksum,r0..r7 of every finalized frame kept (newest kMaxChecksums)
 //   inputs.bin                 the confirmed inputs of both players (newest kMaxInputFrames), format below
 //   handshake.log              what this PC and the other PC sent in the handshake, and the verdict
+//   fight_items.csv            ON A DESYNC ONLY, when SetItemRing() was given frames (tester profile:
+//                              JSTARS_NETPLAY_DESYNC_ITEMS): the per-item fight-state hashes of the newest frames run
+//                              ("frame,<item>,..."; a re-run frame overwrites its row), so the two PCs' files name the
+//                              first item and frame that differ. Hashes of game memory only, never the memory itself.
 //
 // inputs.bin: "JSIN" | u16 version (1) | u8 players | u8 bytes per input (8) | u32 frames | frames x (i32 frame,
 // players x 8 bytes Input8::ToBytes), little-endian. Under 1 MB (the bundle's cap for it).
@@ -35,6 +39,8 @@ namespace JStars::Net::MatchFiles {
 inline constexpr size_t kMaxInputFrames = 40000; // 22 minutes at 30 fps; 800 KB for 2 players
 inline constexpr size_t kMaxChecksums = 8000;    // about 1.3 MB of CSV
 inline constexpr size_t kReportCommits = 120;    // match report: the newest checksums with their inputs
+inline constexpr size_t kMaxItemFrames = 600;    // fight_items.csv: frames kept at most
+inline constexpr size_t kMaxItems = 128;         // fight_items.csv: items per frame at most
 
 struct Facts {
     std::string side;          // "host" / "join"
@@ -54,6 +60,7 @@ struct EndFacts {
     int part = -1;             // desync: first differing checksum part
     std::string part_names;    // its fight-state items
     uint64_t local_value = 0, remote_value = 0;
+    std::vector<std::string> item_names; // fight_items.csv header (item i = column i); "" = "item<i>"
 };
 
 class Recorder {
@@ -70,6 +77,15 @@ public:
     Netcore::Frame LastChecksum() const { return last_cs_; }
     size_t InputCount() const { return inputs_.size(); }
     size_t ChecksumCount() const { return checks_.size(); }
+
+    /// Keep the per-item fight-state hashes of the newest `frames` frames (0 = off, the default; at most
+    /// kMaxItemFrames), written as fight_items.csv when the match ends in a desync.
+    void SetItemRing(size_t frames);
+    size_t ItemRingFrames() const { return item_cap_; }
+    /// A run frame's per-item hashes (at most kMaxItems used). A frame run again (after a rewind) replaces its row;
+    /// a frame older than the ring's oldest is ignored.
+    void Items(Netcore::Frame frame, const uint64_t* hashes, size_t count);
+    size_t ItemFrames() const { return items_.size(); }
 
     /// Handshake facts (remote null = no answer yet).
     void Handshake(const HandshakeInfo& local, const HandshakeInfo* remote, const std::string& verdict);
@@ -90,6 +106,7 @@ public:
     std::string ChecksumsCsv() const;
     std::vector<uint8_t> InputsBin() const;
     std::string HandshakeLog() const;
+    std::string FightItemsCsv(const std::vector<std::string>& names) const;
     std::string ReportText(const EndFacts& end, int year, int month, int day, int hour, int min, int sec) const;
 
 private:
@@ -108,6 +125,8 @@ private:
     std::vector<std::string> notes_;
     std::vector<std::pair<std::string, std::string>> totals_;
     std::vector<std::string> files_;
+    size_t item_cap_ = 0;
+    std::deque<std::pair<Netcore::Frame, std::vector<uint64_t>>> items_;
 };
 
 /// Who writes the session files (once per process) and how the exit path waits for that writer. The game thread

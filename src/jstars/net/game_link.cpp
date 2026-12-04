@@ -17,6 +17,8 @@
 #include <thread>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include "common/logging/log.h"
 #include "common/scm_rev.h"
 #include "common/singleton.h"
@@ -112,6 +114,7 @@ struct Options {
     int save_gap = 0;       // JSTARS_NETPLAY_SAVE_GAP: sparse_max_gap (0 = netcore 4; 1 = save every predicted frame)
     bool rx_thread = false; // JSTARS_NETPLAY_RX_THREAD: receive thread stamps each packet on arrival
     bool suggest = false;   // JSTARS_NETPLAY_SUGGEST: send new presses between boundaries as provisional input
+    int desync_items = 0;        // JSTARS_NETPLAY_DESYNC_ITEMS: fight_items.csv ring (frames) for a desync; 0 = off
 };
 
 constexpr s64 kWaitTimeoutUs = 2000; // event wait: wake at least this often (sends, timeouts, the load gate)
@@ -231,6 +234,10 @@ void ParseTesterOptions(Options& o) {
         } else {
             LOG_ERROR(Lib_Pad, "jstars netplay: JSTARS_NETPLAY_SESSION must be 1-16 hex digits (not zero)");
         }
+    }
+    if (const char* v = std::getenv("JSTARS_NETPLAY_DESYNC_ITEMS"); v != nullptr && *v != '\0') {
+        o.desync_items = std::clamp(static_cast<int>(std::strtol(v, nullptr, 10)), 0,
+                                    static_cast<int>(MatchFiles::kMaxItemFrames));
     }
     if (const char* v = std::getenv("JSTARS_NETPLAY_END_EXIT_S"); v != nullptr && *v != '\0') {
         o.end_exit_s = std::clamp(static_cast<int>(std::strtol(v, nullptr, 10)), 0, 600);
@@ -649,8 +656,11 @@ void BeginMatchFiles(State& s, const HandshakeInfo& info) {
     f.config_text = info.config_text;
     f.window = s.opt.window;
     f.players = 2;
+    // Both PCs log the same session id: the support-bundle tools pair the host's and the joiner's bundles by it.
+    LOG_INFO(Lib_Pad, "jstars netplay: session {:016x}, side {}, build {}", f.session_id, f.side, f.build);
     std::lock_guard lk(s.rec_mutex);
     s.rec.Begin(f);
+    s.rec.SetItemRing(static_cast<size_t>(s.opt.window > 0 ? s.opt.desync_items : 0));
 }
 
 // Once, when the match runs: say so in the log when the game file check was skipped because a PC sent "unknown".
@@ -666,6 +676,17 @@ void LogEbootCheck(State& s) {
     if (!mine || !theirs) {
         LOG_WARNING(Lib_Pad, "jstars netplay: game file check skipped: the eboot hash is unknown on {}",
                     !mine && !theirs ? "both PCs" : !mine ? "this PC" : "the other PC");
+    }
+    // Both PCs' handshake words in the log too (handshake.log is written only when the match ends).
+    const auto words = [](const HandshakeInfo& i) {
+        return fmt::format("build {} word {:016x} game {} cpu_math {:016x} mxcsr {:08x} config {:016x} delay {}",
+                           i.build_label.empty() ? "-" : i.build_label, i.build_id, i.game_version,
+                           i.determinism_digest, i.mxcsr, i.config_digest, unsigned(i.input_delay));
+    };
+    LOG_INFO(Lib_Pad, "jstars netplay: handshake this PC: {}", words(hs.Local()));
+    if (hs.HaveRemote()) {
+        LOG_INFO(Lib_Pad, "jstars netplay: handshake other PC: {}; config: {}", words(hs.Remote()),
+                 hs.Remote().config_text.empty() ? "(not sent)" : hs.Remote().config_text);
     }
 }
 
@@ -777,6 +798,12 @@ void EndMatchFiles(State& s, const EndInfo& e) {
     }
     ef.local_value = e.local_value;
     ef.remote_value = e.remote_value;
+    if (e.kind == EndKind::Desync && s.opt.window > 0 && s.opt.desync_items > 0) {
+        const size_t n = Resim::Rewind::FightItemCount();
+        for (size_t i = 0; i < n; ++i) {
+            ef.item_names.push_back(Resim::Rewind::FightPartNames(static_cast<int>(i), 1 << 20));
+        }
+    }
     std::string err, names;
     bool ok;
     {
@@ -1971,6 +1998,17 @@ void SetPredictionLimit(int frames) {
         s.udp.SetTestImpairment(frames > 0 ? s.opt.test_lag_us : 0, frames > 0 ? s.opt.test_loss_pct : 0.0,
                                 seed + u64(frames));
         LOG_WARNING(Lib_Pad, "jstars netplay: TEST network impairment {}", frames > 0 ? "on" : "off");
+    }
+}
+
+void RecordFightItems(Netcore::Frame frame, const std::vector<u64>& hashes) {
+    auto& s = Get();
+    if (s.opt.desync_items <= 0 || hashes.empty()) {
+        return;
+    }
+    std::lock_guard rk(s.rec_mutex);
+    if (s.rec.Begun() && !s.files_gate.Claimed()) {
+        s.rec.Items(frame, hashes.data(), hashes.size());
     }
 }
 

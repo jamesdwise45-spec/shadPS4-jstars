@@ -1254,6 +1254,11 @@ void App::StartGame(Session::NetplayProfile::Role role) {
     } else {
         SDL_UnsetEnvironmentVariable(env, "JSTARS_PERF_FILE");
     }
+    // Support-bundle diagnostics of the tester profile (per-thread CPU with the perf file, crash report).
+    SDL_UnsetEnvironmentVariable(env, "JSTARS_PERF_THREADS_S");
+    for (const auto& [key, value] : JStars::Net::Profile::TesterSessionEnv(s.record_perf)) {
+        SDL_SetEnvironmentVariable(env, key.c_str(), value.c_str(), true);
+    }
     if (s.online) {
         SDL_SetEnvironmentVariable(env, "JSTARS_HUB", "1", true);
     } else {
@@ -1262,6 +1267,13 @@ void App::StartGame(Session::NetplayProfile::Role role) {
     SDL_SetEnvironmentVariable(env, "JSTARS_MODE", Mode::Key(s.mode), true);
     SDL_SetEnvironmentVariable(env, "JSTARS_GAME_DIR", s.game_dir.c_str(), true);
     SDL_UnsetEnvironmentVariable(env, "JSTARS_LAUNCHER");
+    // Release switches on in both modes (A/B 2026-12-04, runs 110258 and 110739): early present (presentation only)
+    // and late input (pad sampled at the game's read). A value the launcher itself was started with still wins.
+    for (const char* k : {"JSTARS_LOWLAT_EARLY", "JSTARS_LATE_INPUT"}) {
+        if (const char* v = std::getenv(k); v == nullptr || *v == '\0') {
+            SDL_SetEnvironmentVariable(env, k, "1", true);
+        }
+    }
     // online 1v1: one place builds the netplay settings (Role::Off clears them all)
     auto netplay_env = Session::NetplayEnv(profile);
     if (profile.role != Session::NetplayProfile::Role::Off) {

@@ -115,8 +115,9 @@ std::string RefusalText(Refusal r, uint8_t their_net_version) {
     case Refusal::Session:
         return "That join code is for an earlier session (the host may have restarted). Ask the host for the current code.";
     case Refusal::Timeout:
-        return "Could not reach the other player. Check the join code, and that the host's port is open (or that both "
-               "PCs are on the same VPN).";
+        return "Could not reach the other player. Check the join code. Over the internet the host must forward the UDP "
+               "port in the code on their router, or both PCs must be on the same VPN (Tailscale, ZeroTier). On the "
+               "host's PC, Windows Firewall must allow shadps4.exe.";
     default: break;
     }
     HandshakeInfo none;
