@@ -133,8 +133,8 @@ int main(int argc, char** argv) {
             "Game version differs");
     Refusal("config", [](Net::HandshakeInfo& i) { i.config_digest ^= 4; }, Net::Refusal::Config, "settings differ");
     Refusal("cpu_digest", [](Net::HandshakeInfo& i) { i.determinism_digest ^= 8; }, Net::Refusal::CpuMath,
-            "CPU math check differs: this pairing can't play yet");
-    Refusal("mxcsr", [](Net::HandshakeInfo& i) { i.mxcsr = 0x9FC0; }, Net::Refusal::CpuMath, "CPU math check differs");
+            "These two PCs can't play each other yet. Please send a support bundle from both PCs.");
+    Refusal("mxcsr", [](Net::HandshakeInfo& i) { i.mxcsr = 0x9FC0; }, Net::Refusal::CpuMath, "can't play each other yet");
     Refusal("delay", [](Net::HandshakeInfo& i) { i.input_delay = 3; }, Net::Refusal::Delay, "Input delay");
     Refusal("nonce", [](Net::HandshakeInfo& i) { i.session_nonce ^= 99; }, Net::Refusal::Session, "join code");
     Refusal("both_host", [](Net::HandshakeInfo& i) { i.role = Net::Role::Host; }, Net::Refusal::BothHost, "Both players");
