@@ -1,6 +1,22 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <windows.h>
+#pragma comment(lib, "iphlpapi.lib")
+#else
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include <array>
 #include <atomic>
 #include <cfloat>
@@ -26,6 +42,7 @@
 #include <imgui.h>
 #include <nlohmann/json.hpp>
 #include <stb_image.h>
+#include <vulkan/vulkan.h>
 
 #include "common/logging/log.h"
 #include "common/path_util.h"
@@ -36,6 +53,7 @@
 #include "jstars/assets/hub_art_builder.h"
 #include "jstars/assets/hub_art_job.h"
 #include "jstars/launcher/game_check.h"
+#include "jstars/launcher/join_check.h"
 #include "jstars/launcher/launcher.h"
 #include "jstars/launcher/launcher_model.h"
 #include "jstars/launcher/launcher_session.h"
@@ -116,6 +134,276 @@ std::string RandomId() {
 
 double Now() {
     return static_cast<double>(SDL_GetTicks()) / 1000.0;
+}
+
+// ---- online 1v1: this PC's addresses, the PC checks -----------------------------------------------
+
+#ifdef _WIN32
+std::string WideToUtf8(const wchar_t* w) {
+    if (w == nullptr || *w == 0) {
+        return {};
+    }
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(std::max(n, 1)), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    s.resize(std::strlen(s.c_str()));
+    return s;
+}
+#endif
+
+/// The IPv4 addresses of the adapters that are up (never logged: addresses stay on this PC).
+std::vector<Session::AdapterAddress> ListAdapters() {
+    std::vector<Session::AdapterAddress> out;
+#ifdef _WIN32
+    ULONG size = 16 * 1024;
+    std::vector<unsigned char> buf;
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+    for (int tries = 0; tries < 3 && rc == ERROR_BUFFER_OVERFLOW; ++tries) {
+        buf.resize(size);
+        rc = GetAdaptersAddresses(AF_INET,
+                                  GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                      GAA_FLAG_SKIP_DNS_SERVER,
+                                  nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &size);
+    }
+    if (rc != NO_ERROR) {
+        LOG_WARNING(Frontend, "jstars launcher: could not list the network adapters ({})", rc);
+        return out;
+    }
+    for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a != nullptr; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) {
+            continue;
+        }
+        const std::string name = WideToUtf8(a->FriendlyName) + " " + WideToUtf8(a->Description);
+        for (auto* u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
+            if (u->Address.lpSockaddr == nullptr || u->Address.lpSockaddr->sa_family != AF_INET) {
+                continue;
+            }
+            char text[INET_ADDRSTRLEN] = {};
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+            if (inet_ntop(AF_INET, &sin->sin_addr, text, sizeof(text)) != nullptr) {
+                out.push_back(Session::AdapterAddress{name, text});
+            }
+        }
+    }
+#else
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) == 0) {
+        for (ifaddrs* i = list; i != nullptr; i = i->ifa_next) {
+            if (i->ifa_addr == nullptr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP)) {
+                continue;
+            }
+            char text[INET_ADDRSTRLEN] = {};
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(i->ifa_addr);
+            if (inet_ntop(AF_INET, &sin->sin_addr, text, sizeof(text)) != nullptr) {
+                out.push_back(Session::AdapterAddress{i->ifa_name != nullptr ? i->ifa_name : "", text});
+            }
+        }
+        freeifaddrs(list);
+    }
+#endif
+    return out;
+}
+
+/// Vulkan: the loader, an instance, the GPUs and their Vulkan version (the game needs 1.3).
+DoctorLine CheckVulkan() {
+    DoctorLine d;
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryW(L"vulkan-1.dll");
+    const auto gipa = lib != nullptr ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                                           reinterpret_cast<void*>(GetProcAddress(lib, "vkGetInstanceProcAddr")))
+                                     : nullptr;
+#else
+    void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    const auto gipa = lib != nullptr ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                                           dlsym(lib, "vkGetInstanceProcAddr"))
+                                     : nullptr;
+#endif
+    if (gipa == nullptr) {
+        d.text = "No Vulkan driver found. Install the latest driver for your graphics card.";
+    } else {
+        const auto create =
+            reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.pApplicationName = "J-Stars launcher check";
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ci.pApplicationInfo = &app;
+        VkInstance inst = VK_NULL_HANDLE;
+        if (create == nullptr || create(&ci, nullptr, &inst) != VK_SUCCESS) {
+            d.text = "The Vulkan driver did not start. Update the driver for your graphics card.";
+        } else {
+            const auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+                gipa(inst, "vkEnumeratePhysicalDevices"));
+            const auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+                gipa(inst, "vkGetPhysicalDeviceProperties"));
+            const auto destroy =
+                reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
+            uint32_t n = 0;
+            std::vector<VkPhysicalDevice> gpus;
+            if (enumerate != nullptr && enumerate(inst, &n, nullptr) == VK_SUCCESS && n > 0) {
+                gpus.resize(n);
+                enumerate(inst, &n, gpus.data());
+                gpus.resize(n);
+            }
+            std::string best;
+            uint32_t best_api = 0;
+            for (VkPhysicalDevice g : gpus) {
+                VkPhysicalDeviceProperties p{};
+                if (props != nullptr) {
+                    props(g, &p);
+                }
+                const bool discrete = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+                if (best.empty() || discrete || p.apiVersion > best_api) {
+                    best = p.deviceName;
+                    best_api = p.apiVersion;
+                }
+            }
+            if (destroy != nullptr) {
+                destroy(inst, nullptr);
+            }
+            if (best.empty()) {
+                d.text = "Vulkan found no graphics card. Update the graphics driver.";
+            } else {
+                const std::string ver = std::to_string(VK_API_VERSION_MAJOR(best_api)) + "." +
+                                        std::to_string(VK_API_VERSION_MINOR(best_api));
+                d.ok = best_api >= VK_API_VERSION_1_3;
+                d.text = d.ok ? best + " (Vulkan " + ver + ")"
+                              : best + " supports Vulkan " + ver +
+                                    "; the game needs 1.3. Update the graphics driver.";
+            }
+        }
+    }
+#ifdef _WIN32
+    if (lib != nullptr) {
+        FreeLibrary(lib);
+    }
+#else
+    if (lib != nullptr) {
+        dlclose(lib);
+    }
+#endif
+    return d;
+}
+
+/// Opens the netplay UDP port for a moment: on all interfaces when online is on, else on this PC
+/// only (nothing is sent).
+DoctorLine CheckUdp(bool online) {
+    DoctorLine d;
+    const std::string port = std::to_string(Session::kNetplayPort);
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        d.text = "Windows networking did not start.";
+        return d;
+    }
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        WSACleanup();
+        d.text = "The game could not open a network socket.";
+        return d;
+    }
+    BOOL excl = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+#else
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) {
+        d.text = "The game could not open a network socket.";
+        return d;
+    }
+#endif
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(Session::kNetplayPort);
+    a.sin_addr.s_addr = htonl(online ? INADDR_ANY : INADDR_LOOPBACK);
+    const bool ok = ::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+#ifdef _WIN32
+    closesocket(s);
+    WSACleanup();
+#else
+    close(s);
+#endif
+    d.ok = ok;
+    d.text = ok ? "UDP port " + port + " can be opened" +
+                      (online ? "." : " (checked on this PC only while Online is off).")
+                : "UDP port " + port + " is in use by another program or another copy of the game. "
+                  "Hosting then takes the next free port, and the join code carries it; a port "
+                  "forward must match.";
+    return d;
+}
+
+DoctorLine CheckGameFiles(const std::string& dir_utf8) {
+    DoctorLine d;
+    if (dir_utf8.empty()) {
+        d.text = "No game folder chosen yet.";
+        return d;
+    }
+    const GameCheck c = CheckGame(fs::path(std::u8string(dir_utf8.begin(), dir_utf8.end())));
+    d.ok = c.ok;
+    if (!c.ok) {
+        std::string t;
+        for (const auto& p : c.problems) {
+            t += (t.empty() ? "" : " ") + p;
+        }
+        d.text = t.empty() ? "The game folder can't be used." : t;
+    } else {
+        d.text = c.title_id + " version " + c.app_ver +
+                 (c.eboot_known ? ", eboot.bin matches the known copy." : ", but eboot.bin is not the known copy.");
+        for (const auto& w : c.warnings) {
+            d.text += " " + w;
+        }
+    }
+    return d;
+}
+
+/// Reads what the game appended to its log since the last call (the log is shared for reading).
+struct LogTail {
+    fs::path path;
+    std::uintmax_t offset = 0;
+    std::string partial;
+    std::string Read() {
+        std::error_code ec;
+        const auto size = fs::file_size(path, ec);
+        if (ec) {
+            return {};
+        }
+        if (size < offset) {
+            offset = 0; // the game started a fresh log
+            partial.clear();
+        }
+        if (size == offset) {
+            return {};
+        }
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            return {};
+        }
+        in.seekg(static_cast<std::streamoff>(offset));
+        std::string chunk(static_cast<size_t>(std::min<std::uintmax_t>(size - offset, 8u << 20)), '\0');
+        in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        chunk.resize(static_cast<size_t>(in.gcount()));
+        offset += chunk.size();
+        std::string text = partial + chunk;
+        const size_t nl = text.rfind('\n');
+        if (nl == std::string::npos) {
+            partial = std::move(text);
+            return {};
+        }
+        partial = text.substr(nl + 1);
+        text.resize(nl + 1);
+        return text;
+    }
+};
+
+void MergeLog(Session::NetplayLog& into, const Session::NetplayLog& add) {
+    into.hosting = into.hosting || add.hosting;
+    into.waiting = into.waiting || add.waiting;
+    into.linked = into.linked || add.linked;
+    if (!add.ended.empty()) {
+        into.ended = add.ended;
+    }
+    if (into.error.empty()) {
+        into.error = add.error;
+    }
 }
 
 // ---- the art's images as SDL textures (this window has no Vulkan renderer) ---------------------
@@ -249,7 +537,11 @@ private:
     void Save();
     void ShowPicker();
     void StartCheck(const std::string& picked_utf8);
-    void StartGame();
+    void StartGame(Session::NetplayProfile::Role role = Session::NetplayProfile::Role::Off);
+    Session::NetplayProfile NetplayProfileFor(Session::NetplayProfile::Role role) const;
+    void WatchGame();
+    void PollLink();
+    void StartDoctor();
     void WaitForGame();
     void OnGameExit(int code);
     void StartBundle();
@@ -293,6 +585,16 @@ private:
     Session::Info session_;
     fs::path session_dir_;
     fs::file_time_type session_since_{};
+    // an online session: the launcher stays up (code, Connecting) until the match runs
+    bool watching_ = false;
+    bool stop_requested_ = false;
+    fs::path code_file_;
+    std::vector<LogTail> log_tails_;
+    Session::NetplayLog link_;
+    double next_poll_ = 0.0;
+    bool text_input_ = false;
+    // Check this PC
+    std::future<DoctorReport> doctor_;
 };
 
 void SDLCALL App::OnPicked(void* userdata, const char* const* files, int) {
@@ -349,6 +651,7 @@ void App::LoadState(const char* argv0) {
         }
     }
     c.online_available = flavor != "tb0";
+    c.check_code = &JoinCheck;
     model_ = std::make_unique<Model>(s, c);
     if (folder_gone) {
         model_->Notice("The game folder chosen before can't be found. Choose it again.");
@@ -416,17 +719,40 @@ void App::OnEvent(const SDL_Event& e) {
         case SDLK_RIGHT:
             Handle(model_->Feed(Input::Right));
             break;
+        case SDLK_SPACE:
+            if (model_->Typing()) {
+                break; // a space in a code is ignored, never a press
+            }
+            [[fallthrough]];
         case SDLK_RETURN:
         case SDLK_KP_ENTER:
-        case SDLK_SPACE:
             if (!e.key.repeat) {
                 Handle(model_->Feed(Input::Confirm));
             }
             break;
-        case SDLK_ESCAPE:
         case SDLK_BACKSPACE:
+            if (model_->Typing()) {
+                model_->Erase();
+                break;
+            }
             if (!e.key.repeat) {
                 Handle(model_->Feed(Input::Back));
+            }
+            break;
+        case SDLK_ESCAPE:
+            if (!e.key.repeat) {
+                Handle(model_->Feed(Input::Back));
+            }
+            break;
+        case SDLK_V:
+            if ((e.key.mod & SDL_KMOD_CTRL) != 0 && !e.key.repeat) {
+                Handle(Action::PasteCode);
+            }
+            break;
+        case SDLK_C:
+            if ((e.key.mod & SDL_KMOD_CTRL) != 0 && !e.key.repeat && !model_->HostCode().empty()) {
+                Handle(Action::CopyCode);
+                model_->Notice("Join code copied. Paste it into a chat with your friend.");
             }
             break;
         default:
@@ -515,6 +841,11 @@ void App::OnEvent(const SDL_Event& e) {
         }
         break;
     }
+    case SDL_EVENT_TEXT_INPUT:
+        if (e.text.text != nullptr) {
+            model_->TypeText(e.text.text);
+        }
+        break;
     case SDL_EVENT_MOUSE_WHEEL:
         if (e.wheel.y != 0.0f) {
             Handle(model_->Feed(e.wheel.y > 0.0f ? Input::Up : Input::Down));
@@ -555,7 +886,79 @@ void App::Handle(Action a) {
     case Action::Quit:
         quit_ = true;
         break;
+    case Action::HostStart:
+        StartGame(Session::NetplayProfile::Role::Host);
+        break;
+    case Action::JoinStart:
+        StartGame(Session::NetplayProfile::Role::Join);
+        break;
+    case Action::CopyCode:
+        if (!model_->HostCode().empty() && !SDL_SetClipboardText(model_->HostCode().c_str())) {
+            model_->Notice("The code could not be copied. Type it into the chat instead.");
+        }
+        break;
+    case Action::PasteCode:
+        if (char* text = SDL_GetClipboardText()) {
+            if (*text == '\0') {
+                model_->Notice("Nothing to paste: copy the code from the chat first.");
+            } else {
+                model_->PasteText(text);
+            }
+            SDL_free(text);
+        }
+        break;
+    case Action::ShowGame:
+        if (game_ != nullptr) {
+            watching_ = false;
+            SDL_HideWindow(window_);
+        }
+        break;
+    case Action::StopGame:
+        if (game_ != nullptr) {
+            stop_requested_ = true;
+            SDL_KillProcess(game_, true);
+        }
+        break;
+    case Action::RunDoctor:
+        StartDoctor();
+        break;
     }
+    if (model_->WantsAddresses()) {
+        model_->SetAddresses(Session::RankAddresses(ListAdapters()));
+    }
+}
+
+void App::StartDoctor() {
+    if (doctor_.valid()) {
+        return;
+    }
+    const std::string dir = model_->GetSettings().game_dir;
+    const bool online = model_->GetSettings().online;
+    doctor_ = std::async(std::launch::async, [dir, online] {
+        DoctorReport r;
+        r.game = CheckGameFiles(dir);
+        r.vulkan = CheckVulkan();
+        r.udp = CheckUdp(online);
+        return r;
+    });
+}
+
+Session::NetplayProfile App::NetplayProfileFor(Session::NetplayProfile::Role role) const {
+    // TODO(lane B, netplay-config): take the shipped defaults and the built-in region list from
+    // the function GameLink exposes; until then the settings of today's two-copy tests.
+    Session::NetplayProfile p = Session::TestNetplayDefaults();
+    p.role = role;
+    if (const char* f = std::getenv("JSTARS_FIGHTSTATE"); f != nullptr && *f != '\0') {
+        p.fightstate = f;
+    }
+    if (role == Session::NetplayProfile::Role::Host) {
+        p.port = Session::kNetplayPort;
+        p.host_ip = model_->HostIp();
+        p.code_file = Utf8(code_file_);
+    } else if (role == Session::NetplayProfile::Role::Join) {
+        p.code = model_->JoinCode();
+    }
+    return p;
 }
 
 void App::Save() {
@@ -634,6 +1037,12 @@ void App::PollJobs() {
             bundle_thread_.join();
         }
         model_->BundleMade(bundle_result_.path, bundle_result_.error);
+    }
+    if (doctor_.valid() && doctor_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        const DoctorReport r = doctor_.get();
+        LOG_INFO(Frontend, "jstars launcher: PC check: game files {}, vulkan {}, udp port {}",
+                 r.game.ok ? "ok" : "problem", r.vulkan.ok ? "ok" : "problem", r.udp.ok ? "ok" : "problem");
+        model_->DoctorDone(r);
     }
     if (held_.in && Now() >= held_.next) {
         Handle(model_->Feed(*held_.in));
@@ -798,7 +1207,8 @@ void App::PaintPreparing() {
     p.Text(std::to_string(secs) + " s", 1800, 550, 32, kDim, 1.0f);
 }
 
-void App::StartGame() {
+void App::StartGame(Session::NetplayProfile::Role role) {
+    using Role = Session::NetplayProfile::Role;
     const Settings& s = model_->GetSettings();
     const fs::path game_dir = FromUtf8(s.game_dir);
     const fs::path eboot = game_dir / "eboot.bin";
@@ -817,10 +1227,17 @@ void App::StartGame() {
     session_.online = s.online;
     session_.record_perf = s.record_perf;
     session_.mode = Mode::Key(s.mode);
+    session_.netplay = role == Role::Host ? "host" : role == Role::Join ? "join" : "";
     session_dir_ = sessions / Session::Stamp(session_.started);
     std::error_code ec;
     fs::create_directories(session_dir_, ec);
     session_since_ = fs::file_time_type::clock::now();
+    code_file_ = session_dir_ / "join_code.txt";
+    fs::remove(code_file_, ec);
+    const Session::NetplayProfile profile = NetplayProfileFor(role);
+    if (role != Role::Off && profile.window > 0 && profile.fightstate.empty()) {
+        LOG_WARNING(Frontend, "jstars launcher: no fight-state region list for the online match yet");
+    }
 
     SDL_Environment* env = SDL_CreateEnvironment(true);
     SDL_SetEnvironmentVariable(env, "JSTARS_SESSION_DIR", Utf8(session_dir_).c_str(), true);
@@ -838,6 +1255,14 @@ void App::StartGame() {
     SDL_SetEnvironmentVariable(env, "JSTARS_MODE", Mode::Key(s.mode), true);
     SDL_SetEnvironmentVariable(env, "JSTARS_GAME_DIR", s.game_dir.c_str(), true);
     SDL_UnsetEnvironmentVariable(env, "JSTARS_LAUNCHER");
+    // online 1v1: one place builds the netplay settings (Role::Off clears them all)
+    for (const auto& [key, value] : Session::NetplayEnv(profile)) {
+        if (value.empty()) {
+            SDL_UnsetEnvironmentVariable(env, key.c_str());
+        } else {
+            SDL_SetEnvironmentVariable(env, key.c_str(), value.c_str(), true);
+        }
+    }
 
     const std::string exe = Utf8(exe_), eb = Utf8(eboot), cwd = Utf8(root_);
     const char* args[] = {exe.c_str(), "-g", eb.c_str(), nullptr};
@@ -858,11 +1283,71 @@ void App::StartGame() {
         OpenPads();
         return;
     }
-    LOG_INFO(Frontend, "jstars launcher: game started (session {}, mode {}, online {})", session_.id,
-             session_.mode, s.online ? "on" : "off");
-    SDL_HideWindow(window_);
+    LOG_INFO(Frontend, "jstars launcher: game started (session {}, mode {}, online {}, netplay {})",
+             session_.id, session_.mode, s.online ? "on" : "off",
+             session_.netplay.empty() ? "off" : session_.netplay);
     held_.in.reset();
     stick_x_ = stick_y_ = 0;
+    stop_requested_ = false;
+    link_ = {};
+    log_tails_.clear();
+    if (role != Role::Off) {
+        // stay up: the host copies the code here, the joiner sees Connecting and the reason if
+        // the link does not come up
+        const fs::path logs = Common::FS::GetUserPath(Common::FS::PathType::LogDir);
+        log_tails_.push_back(LogTail{logs / "shad_log.txt"});
+        log_tails_.push_back(LogTail{logs / "CUSA01593.log"});
+        for (auto& t : log_tails_) {
+            std::error_code e2;
+            const auto size = fs::file_size(t.path, e2);
+            t.offset = e2 ? 0 : size; // only what this game writes
+        }
+        watching_ = true;
+        next_poll_ = 0.0;
+        model_->NetplayStarted(true);
+    } else {
+        SDL_HideWindow(window_);
+    }
+}
+
+void App::PollLink() {
+    if (Now() < next_poll_) {
+        return;
+    }
+    next_poll_ = Now() + 0.5;
+    if (session_.netplay == "host" && model_->HostCode().empty()) {
+        if (const auto text = ReadText(code_file_)) {
+            const std::string code = Session::CodeFromFile(*text);
+            if (!code.empty()) {
+                model_->SetHostCode(code);
+                SDL_RaiseWindow(window_); // the game window opened on top
+            }
+        }
+    }
+    for (auto& t : log_tails_) {
+        const std::string text = t.Read();
+        if (!text.empty()) {
+            MergeLog(link_, Session::ScanNetplayLog(text));
+        }
+    }
+    model_->SetLink(link_);
+    if (link_.linked && watching_ && Session::NetplayEndText(link_, "").empty()) {
+        LOG_INFO(Frontend, "jstars launcher: the online match is running; launcher hidden");
+        watching_ = false;
+        SDL_HideWindow(window_);
+    }
+}
+
+void App::WatchGame() {
+    int code = 0;
+    if (SDL_WaitProcess(game_, false, &code)) {
+        SDL_DestroyProcess(game_);
+        game_ = nullptr;
+        watching_ = false;
+        OnGameExit(code);
+        return;
+    }
+    PollLink();
 }
 
 void App::WaitForGame() {
@@ -893,7 +1378,24 @@ void App::OnGameExit(int code) {
     OpenPads();
     SDL_ShowWindow(window_);
     SDL_RaiseWindow(window_);
-    model_->GameEnded(session_.Crashed(), Session::ExitHex(session_.exit_code));
+    const bool stopped = stop_requested_;
+    stop_requested_ = false;
+    watching_ = false;
+    if (!session_.netplay.empty()) {
+        // the whole log of this game (collected into the session folder) has the last word
+        if (const auto text = ReadText(session_dir_ / "shad_log.txt")) {
+            MergeLog(link_, Session::ScanNetplayLog(*text));
+        }
+        const std::string why =
+            Session::NetplayEndText(link_, Mode::Name(model_->GetSettings().mode));
+        LOG_INFO(Frontend, "jstars launcher: online session ended (linked {}, reason given {})",
+                 link_.linked, !why.empty());
+        model_->SetLink(link_);
+        model_->NetplayEnded(why, stopped);
+    }
+    if (!stopped) {
+        model_->GameEnded(session_.Crashed(), Session::ExitHex(session_.exit_code));
+    }
 }
 
 void App::StartBundle() {
@@ -1000,7 +1502,7 @@ int App::Run(const char* argv0) {
     Art::SetImageLoader(LoadSdlImage);
 
     while (!quit_) {
-        if (game_ != nullptr) {
+        if (game_ != nullptr && !watching_) {
             WaitForGame();
             continue;
         }
@@ -1008,6 +1510,17 @@ int App::Run(const char* argv0) {
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL3_ProcessEvent(&e);
             OnEvent(e);
+        }
+        if (game_ != nullptr) {
+            WatchGame();
+        }
+        if (const bool typing = model_->Typing(); typing != text_input_) {
+            text_input_ = typing;
+            if (typing) {
+                SDL_StartTextInput(window_);
+            } else {
+                SDL_StopTextInput(window_);
+            }
         }
         PollJobs();
         EnsureArt();
@@ -1027,6 +1540,9 @@ int App::Run(const char* argv0) {
     }
     if (check_.valid()) {
         check_.wait();
+    }
+    if (doctor_.valid()) {
+        doctor_.wait();
     }
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
