@@ -901,8 +901,9 @@ int main()
             press(q, In::Cross);   // Accept: no wait
             CHECK(g_srv.calls > calls && q.flow.in_room() && q.flow.room().id == p.flow.room().id);
         }
-        // the joiner asks first (the host is slow): it waits for the host's room, however long, and then joins it as
-        // slot 1 (lobby pair 20261204-163914: the joiner made the room and the old host became player 2)
+        // the joiner chooses Rematch first: it waits for the host's room (it never makes one), and the host sees
+        // "<joiner> wants a rematch" with Accept (guide step 5, both directions); Accept makes the room, the joiner joins
+        // as slot 1 (lobby pair 20261204-163914: the joiner made the room and the old host became player 2)
         CHECK(session(cp, cq, sid));
         {
             Client p(cp), q(cq);
@@ -913,14 +914,36 @@ int main()
             CHECK(!q.flow.in_room() && q.flow.view().busy == "Waiting for the other player to choose Rematch...");
             advance({&p, &q}, 20000);
             CHECK(!q.flow.in_room());                                   // never makes the room itself
-            CHECK(p.flow.view().dialog_title == "The online match ended");   // so the host sees no offer
-            press(p, In::Cross);
+            FlowView pv = p.flow.view();
+            CHECK(pv.dialog_title == "Sabo wants a rematch" && pv.buttons[0].label == "Accept" && pv.buttons[0].focused);
+            press(p, In::Cross);   // Accept
             CHECK(p.flow.in_room() && p.flow.room().you == 0);
             advance({&p, &q}, 2500);
             CHECK(q.flow.in_room() && q.flow.room().id == p.flow.room().id && q.flow.room().you == 1);
             bool asked = false;
             for (const auto& l : q.logs) asked = asked || (l.find("rematch_ask") != std::string::npos && l.find("host_room") != std::string::npos);
             CHECK(asked);
+            press(q, In::Cross);
+            press(p, In::Cross);
+            advance({&p, &q}, 7000);
+            CHECK(p.handoffs.size() == 1 && q.handoffs.size() == 1 && p.handoffs[0].host && !q.handoffs[0].host);
+        }
+        // the same before the Worker has the "want" field: the joiner still never makes the room (roles hold); the
+        // host just sees no offer until it chooses Rematch itself
+        CHECK(session(cp, cq, sid));
+        {
+            g_srv.rematch_want = false;
+            Client p(cp), q(cq);
+            p.flow.open_rematch_offer(sid, true);
+            q.flow.open_rematch_offer(sid, false);
+            pump(p), pump(q);
+            press(q, In::Cross);
+            advance({&p, &q}, 10000);
+            CHECK(!q.flow.in_room() && p.flow.view().dialog_title == "The online match ended");
+            press(p, In::Cross);
+            advance({&p, &q}, 2500);
+            CHECK(p.flow.room().you == 0 && q.flow.in_room() && q.flow.room().you == 1 && q.flow.room().id == p.flow.room().id);
+            g_srv.rematch_want = true;
         }
         // the race of the pair run: the joiner's return game boots seconds before the host's (autopilot step 2 calls
         // open_rematch straight away): roles still hold
