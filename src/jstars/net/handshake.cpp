@@ -264,6 +264,15 @@ uint64_t DeterminismDigest(RecipFn fn) {
     return h;
 }
 
+uint64_t CpuMathHandshakeValue(RecipFn fn, bool patching_path, uint64_t sites_left_native) {
+    uint64_t d = DeterminismDigest(fn);
+    if (patching_path && sites_left_native != 0) {
+        // A site left native computes this CPU's own bits: refuse rather than desync later.
+        d ^= 0x9E3779B97F4A7C15ULL * sites_left_native;
+    }
+    return d;
+}
+
 // ---------------------------------------------------------------------------------------------------------- packets
 
 bool IsNetPacket(const uint8_t* p, size_t n) { return n >= 2 && p[0] == 'J' && p[1] == 'H'; }

@@ -887,14 +887,12 @@ bool SetupLink(State& s) {
     info.core_protocol = Netcore::kProtocolVersion;
     info.build_id = BuildId();
     info.game_version = 102;
-    info.determinism_digest = DeterminismDigest(&Core::AmdReciprocalEstimate);
     {
-        // A patch site left native computes this CPU's own bits, so a PC with one can only match a PC whose CPU
-        // gives the same bits: fold the count in, which refuses the pairing instead of a desync later.
+        // Only result-relevant parts: the digest of the path the guest takes, and sites left native
+        // (CpuMathHandshakeValue; patch / trap / sweep counts stay out, they differ between AMD and Intel).
         const auto st = Core::GetReciprocalStatus();
-        if (st.path != 0 && st.sites_left_native != 0) {
-            info.determinism_digest ^= 0x9E3779B97F4A7C15ULL * st.sites_left_native;
-        }
+        info.determinism_digest =
+            CpuMathHandshakeValue(&Core::AmdReciprocalEstimate, st.path != 0, st.sites_left_native);
         LOG_INFO(Lib_Pad,
                  "jstars netplay: CPU maths digest {:016x} (reciprocal estimates via {}, canonical {}, {} sites left "
                  "native, {} found by the sweep)",
