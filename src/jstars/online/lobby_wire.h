@@ -48,6 +48,7 @@ struct Session {
     std::string sid;     // 32 hex
     bool host = false;   // role "host" (slot 0) or "join"
     std::vector<Candidate> peer_cands;
+    std::string save_blob;   // joiner only, once: the host's netplay save (online/session_save.h; "" = none)
 };
 
 struct Room {
@@ -67,6 +68,7 @@ enum class Err : uint8_t {
     None,
     BadRequest, BadToken, NotFound, RoomFull, Incompatible, WrongState, Expired, RateLimited, TurnUnavailable, Busy,
     SaveDiffers, // "save_differs" (requested, LOBBY_REVIEW F3): the two players' game data differ (unlocks, buttons, rules)
+    TooLarge,    // "too_large": a save blob over 4096 characters / a body over 8 KB
     Unavailable, // the service is out for a long time: a non-JSON 429 / 5xx / Cloudflare page (daily free quota, LOBBY_REVIEW F2)
     Network,     // no answer: DNS, TCP, TLS or timeout (status 0 from the glue)
     BadAnswer,   // an answer we cannot read
@@ -79,7 +81,8 @@ inline Err err_from(const std::string& code)
         {"bad_request", Err::BadRequest}, {"bad_token", Err::BadToken}, {"not_found", Err::NotFound}, {"room_full", Err::RoomFull},
         {"incompatible", Err::Incompatible}, {"wrong_state", Err::WrongState}, {"expired", Err::Expired},
         {"rate_limited", Err::RateLimited}, {"turn_unavailable", Err::TurnUnavailable}, {"busy", Err::Busy},
-        {"save_differs", Err::SaveDiffers}};
+        {"save_differs", Err::SaveDiffers}, {"too_large", Err::TooLarge},
+        {"closed_today", Err::Unavailable}};
     for (const auto& [s, e] : k) if (code == s) return e;
     return Err::Unknown;
 }
@@ -99,6 +102,7 @@ inline const char* err_key(Err e)
     case Err::Busy: return "busy";
     case Err::SaveDiffers: return "save_differs";
     case Err::Unavailable: return "unavailable";
+    case Err::TooLarge: return "too_large";
     case Err::Network: return "network";
     case Err::BadAnswer: return "bad_answer";
     default: return "unknown";
@@ -223,11 +227,14 @@ inline Request req_heartbeat(const std::string& room_id, const std::string& toke
 }
 // save: the netplay save digest (LOBBY_REVIEW F3; "" = not sent). The Worker refuses a ready whose digest differs from the
 // other slot's with save_differs (requested API change).
-inline Request req_ready(const std::string& room_id, const std::string& token, bool ready, const std::string& save = {})
+// save_blob: the host's (slot 0) netplay save for the joiner (LOBBY_ROOMS_API "Save blob"; "" = not sent).
+inline Request req_ready(const std::string& room_id, const std::string& token, bool ready, const std::string& save = {},
+                         const std::string& save_blob = {})
 {
     Json::Value b = detail::token_body(token);
     b.set("ready", Json::Value::boolean(ready));
     if (!save.empty()) b.set("save", Json::Value::string(save));
+    if (ready && !save_blob.empty()) b.set("save_blob", Json::Value::string(save_blob));
     return {"POST", "/v1/rooms/" + detail::safe_id(room_id) + "/ready", Json::dump(b)};
 }
 // Back into a room with the same player after a lost link or a desync (LOBBY_REVIEW F11; requested API change): the first
@@ -290,6 +297,8 @@ inline bool parse_room(const Json::Value& j, Room& r)
         se.nonce = s->get_str("nonce");
         se.sid = s->get_str("sid");
         se.host = s->get_str("role") == "host";
+        se.save_blob = s->get_str("save_blob");
+        if (se.save_blob.size() > 4096) se.save_blob.clear();   // the server's own limit; never trusted
         bool hex16 = se.nonce.size() == 16;
         for (char c : se.nonce) hex16 = hex16 && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
         se.present = hex16;

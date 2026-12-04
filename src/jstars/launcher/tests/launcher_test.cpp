@@ -267,6 +267,30 @@ int main(int argc, char** argv) {
         fm.FirewallBlocked();
         fm.Feed(Input::Left);
         CHECK(fm.Feed(Input::Confirm) == Action::LinkAnyway, "Try anyway");
+        // one firewall question for every first online action: before the first lobby match too (Action::LinkCheck)
+        {
+            Model lm(Settings{}, ModelConfig{true, false, "tb1-test"});
+            CHECK(!lm.FirewallAskDue() && lm.AskFirewallBefore(Action::LinkCheck) == Action::LinkCheck,
+                  "rule present: the lobby match goes straight to the fallback checks");
+            lm.SetFirewallNeeded(true);
+            CHECK(lm.FirewallAskDue(), "no rule yet: the question is due");
+            CHECK(lm.AskFirewallBefore(Action::LinkCheck) == Action::None &&
+                      lm.GetDialog() == DialogKind::ConfirmFirewall,
+                  "asked before the lobby match");
+            CHECK(!lm.FirewallAskDue(), "asked once");
+            CHECK(lm.Feed(Input::Confirm) == Action::AllowFirewall, "Allow: the one UAC prompt");
+            CHECK(lm.FirewallDone(true) == Action::LinkCheck && !lm.FirewallAskDue(), "rule added: the match goes on");
+            Model ln(Settings{}, ModelConfig{true, false, "tb1-test"});
+            ln.SetFirewallNeeded(true);
+            ln.AskFirewallBefore(Action::LinkCheck);
+            CHECK(ln.Feed(Input::Back) == Action::LinkCheck, "Not now: the fallback checks (prompt / block message)");
+            Model lr(Settings{}, ModelConfig{true, false, "tb1-test"});
+            lr.SetFirewallNeeded(true);
+            lr.AskFirewallBefore(Action::LinkCheck);
+            lr.Feed(Input::Confirm);
+            CHECK(lr.FirewallDone(false) == Action::LinkCheck && lr.FirewallAskDue(),
+                  "UAC refused: the match goes on through the fallback, asked again next time");
+        }
         const std::string br = F::BackReason();
         CHECK(br.size() <= 200 && br.find("Windows Firewall") != std::string::npos, "Back reason fits the lobby notice");
         std::string t = F::PromptText();

@@ -28,6 +28,7 @@ struct Room {
     std::string state = "open";
     std::string nonce, sid;
     bool closed = false;
+    mutable std::string blob;        // the host's save_blob, handed to the joiner once (then gone)
 };
 struct Ticket { std::string id, token, pid, name, mode, build; std::string room; bool open = true; };
 
@@ -103,6 +104,12 @@ public:
                 if (r.state == "starting") return err(409, "wrong_state");
                 r.slot[you]->ready = j.get_bool("ready");
                 r.slot[you]->save = j.get_str("save");
+                if (j.find("save_blob")) {
+                    const std::string b = j.get_str("save_blob");
+                    if (you != 0) return err(400, "bad_request");
+                    if (b.size() > 4096) { r.slot[you]->ready = false; return err(413, "too_large"); }
+                    r.blob = b;
+                }
                 const int o = you ^ 1;
                 if (r.slot[you]->ready && r.slot[o] && !r.slot[o]->save.empty() && !r.slot[you]->save.empty() &&
                     r.slot[o]->save != r.slot[you]->save) {
@@ -165,6 +172,10 @@ public:
                 se.set("sid", Value::string(r.sid));
                 se.set("role", Value::string(you == 0 ? "host" : "join"));
                 se.set("peer_cands", Value::array());
+                if (you == 1 && !r.blob.empty()) {
+                    se.set("save_blob", Value::string(r.blob));
+                    r.blob.clear();
+                }
                 o.set("session", se);
             }
         }

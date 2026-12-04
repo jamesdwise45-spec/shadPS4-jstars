@@ -81,7 +81,10 @@ struct FlowConfig {
     // the heartbeat then only keeps the membership alive (kHeartbeatPushedMs) and push_room() brings the changes.
     bool pushed_updates = false;
     bool launcher = true;        // started by the launcher (see available())
-    std::string save_digest;     // the netplay save digest sent with Ready (LOBBY_REVIEW F3; "" = not sent yet)
+    // The host's shared save (online/session_save.h MakeBlob; "" = none) and its digest (F3). Sent with Ready only while
+    // this player is slot 0 (the host); the joiner gets the blob back in the session and both stash the same text.
+    std::string save_blob;
+    std::string save_digest;
     // The service answered "unavailable" (the platform's own 429 / 5xx page: the daily free quota) a short while ago: the
     // online items say so at once instead of asking again (LOBBY_REVIEW F2; the glue keeps a 5 minute back-off).
     bool service_closed = false;
@@ -103,6 +106,7 @@ struct Out {
     int id = 0;            // Http: answer with reply(id, ...)
     Request req;
     Handoff handoff;
+    std::string save_blob; // Handoff: the session's shared save to stash before the hand-off ("" = none; session_save.h)
     std::string log;       // Log: one JSON line (no names)
 };
 
@@ -268,6 +272,7 @@ private:
     void update_room(const Room& r)
     {
         const int before = room_.players();
+        if (!r.session.save_blob.empty()) peer_blob_ = r.session.save_blob;   // handed over once: keep it
         room_ = r;
         if (r.players() != before) log("room_players", {{"room", r.id}, {"n", std::to_string(r.players())}});
         check_start();
@@ -280,6 +285,9 @@ private:
         screen_ = Screen::Connecting;
         Out o;
         o.kind = OutKind::Handoff, o.handoff = h;
+        // both PCs start from the host's save: the host its own blob (the server never sends it back), the joiner the
+        // copy the server handed over (none: each plays from its own save; the digest check already ran)
+        o.save_blob = h.host ? (blob_refused_ ? std::string() : cfg_.save_blob) : peer_blob_;
         out_.push_back(std::move(o));
         log("session_start", {{"room", room_.id}, {"role", h.host ? "host" : "join"}, {"sid", h.sid}});
     }
@@ -338,6 +346,14 @@ private:
     // room
     Room room_;
     std::string token_;
+    std::string peer_blob_;      // the host's save, as the server handed it to this joiner
+    bool blob_refused_ = false;  // the server refused the blob (too_large): readies go without it
+    void send_ready(bool ready)
+    {
+        const bool host_slot = room_.you == 0;
+        const std::string blob = host_slot && !blob_refused_ ? cfg_.save_blob : std::string();
+        send(Purpose::Ready, req_ready(room_.id, token_, ready, host_slot ? cfg_.save_digest : std::string(), blob));
+    }
     int64_t next_hb_ = 0;
     int hb_misses_ = 0;
     // list
@@ -519,6 +535,14 @@ inline void Flow::reply(int id, int status, const std::string& body)
             const int me = room_.you < 0 ? 0 : room_.you;
             room_.slots[me].ready = false;   // the optimistic tick goes back
         }
+        if (r.err == Err::TooLarge && !blob_refused_) {   // the save does not travel: ready again without it
+            blob_refused_ = true;
+            log("save_blob_refused", {{"room", room_.id}});
+            const int me = room_.you < 0 ? 0 : room_.you;
+            room_.slots[me].ready = true;
+            send_ready(true);
+            return;
+        }
         if (r.err == Err::WrongState) {     // the room started meanwhile (LOBBY_REVIEW F16): read it now
             if (!waiting(Purpose::Heartbeat)) send(Purpose::Heartbeat, req_heartbeat(room_.id, token_));
             return;
@@ -594,7 +618,7 @@ inline void Flow::room_input(In in)
             const int me = room_.you < 0 ? 0 : room_.you;
             const bool ready = !room_.slots[me].ready;
             room_.slots[me].ready = ready;   // shown at once; the answer corrects it
-            send(Purpose::Ready, req_ready(room_.id, token_, ready, cfg_.save_digest));
+            send_ready(ready);
             log("room_ready", {{"room", room_.id}, {"ready", ready ? "1" : "0"}});
         }
         return;

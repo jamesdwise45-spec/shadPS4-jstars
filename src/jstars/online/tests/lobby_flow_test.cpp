@@ -19,6 +19,7 @@ using namespace JStars::Online::Lobby;
 struct Client {
     Flow flow;
     std::vector<Handoff> handoffs;
+    std::vector<std::string> blobs;   // the shared save each hand-off carried
     int closes = 0;
     std::vector<std::string> logs;
     explicit Client(FlowConfig c) : flow(std::move(c)) {}
@@ -40,7 +41,7 @@ static void pump(Client& c)
                 c.flow.reply(o.id, a.first, a.second);
                 break;
             }
-            case OutKind::Handoff: c.handoffs.push_back(o.handoff); break;
+            case OutKind::Handoff: c.handoffs.push_back(o.handoff); c.blobs.push_back(o.save_blob); break;
             case OutKind::Close: c.closes++; break;
             case OutKind::Log: c.logs.push_back(o.log); break;
             }
@@ -414,9 +415,11 @@ int main()
         CHECK(g_srv.calls == calls + 2 && a.flow.in_room() && !a.flow.view().dialog);
         g_srv.inject.clear();
 
-        // F3: the second ready with a different save digest is refused in plain words
+        // F3: a ready the server refuses with save_differs (a host save whose digest the server cannot match) is
+        // refused in plain words (the joiner sends no digest of its own: it plays from the host's save)
         press(a, In::Cross);   // A ready (s1)
-        press(b, In::Cross);   // B ready (s2) -> save_differs
+        g_srv.inject.push_back({409, R"({"error":"save_differs","message":"x"})"});
+        press(b, In::Cross);   // B ready -> save_differs
         CHECK(b.handoffs.empty() && b.flow.view().dialog && b.flow.view().dialog_title == "Game data differs");
         CHECK(!b.flow.room().slots[1].ready);
         press(b, In::Cross);   // OK
@@ -487,6 +490,67 @@ int main()
         n.flow.open(Entry::CreateRoom);
         pump(n);
         CHECK(g_srv.calls == calls && !n.flow.in_room());
+    }
+
+    // ---- 10. the shared save: the host's blob rides on its Ready, both hand-offs carry the same text ----
+    {
+        const auto play = [](FlowConfig ca, FlowConfig cb, Client*& pa, Client*& pb) {
+            pa = new Client(ca);
+            pb = new Client(cb);
+            pa->flow.open(Entry::CreateRoom);
+            pump(*pa);
+            press(*pa, In::Down);
+            press(*pa, In::Cross);   // code room
+            pb->flow.open(Entry::JoinCode);
+            pump(*pb);
+            type_code(*pb, pa->flow.room().code);
+            press(*pb, In::Cross);
+            press(*pb, In::Cross);   // B ready first
+            press(*pa, In::Cross);   // A ready -> starting
+            advance({pa, pb}, 7000);
+        };
+        FlowConfig ca = cfg("1212000012120000121200001212aaaa", "Ann"), cb = cfg("3434000034340000343400003434bbbb", "Bo");
+        ca.save_blob = "QUJDREVGR0g=";   // the host's save
+        ca.save_digest = "d-host";
+        cb.save_blob = "WFlaWlla";       // the joiner's own save: never sent, never used
+        cb.save_digest = "d-join";       // a different save: no "game data differs" (the joiner plays the host's)
+        Client *a = nullptr, *b = nullptr;
+        play(ca, cb, a, b);
+        CHECK(a->handoffs.size() == 1 && b->handoffs.size() == 1);
+        if (a->blobs.size() == 1 && b->blobs.size() == 1) {
+            CHECK(a->handoffs[0].host && a->blobs[0] == ca.save_blob);
+            CHECK(!b->handoffs[0].host && b->blobs[0] == ca.save_blob);   // the copy the server handed over
+        }
+        delete a;
+        delete b;
+
+        // the joiner's Ready carries neither blob nor digest; the host's carries both
+        const Request rj = req_ready("r", "t", true, "", "");
+        CHECK(rj.body.find("save") == std::string::npos);
+        const Request rh = req_ready("r", "t", true, "d-host", "QUJD");
+        JStars::Online::Json::Value jb;
+        CHECK(JStars::Online::Json::parse(rh.body, jb) && jb.get_str("save") == "d-host" && jb.get_str("save_blob") == "QUJD");
+        CHECK(req_ready("r", "t", false, "d", "QUJD").body.find("save_blob") == std::string::npos);   // un-ready: no blob
+
+        // a blob the server refuses (too_large): Ready again without it; both start from their own saves
+        ca.who.pid = "5656000056560000565600005656aaaa";
+        cb.who.pid = "7878000078780000787800007878bbbb";
+        ca.save_blob = std::string(5000, 'A');
+        play(ca, cb, a, b);
+        CHECK(a->handoffs.size() == 1 && b->handoffs.size() == 1);
+        if (a->blobs.size() == 1 && b->blobs.size() == 1) CHECK(a->blobs[0].empty() && b->blobs[0].empty());
+        CHECK(!a->flow.view().dialog);
+        delete a;
+        delete b;
+
+        // no host save: nothing sent, nothing stashed
+        ca.who.pid = "9a9a00009a9a00009a9a00009a9aaaaa";
+        cb.who.pid = "bcbc0000bcbc0000bcbc0000bcbcbbbb";
+        ca.save_blob.clear();
+        play(ca, cb, a, b);
+        if (a->blobs.size() == 1 && b->blobs.size() == 1) CHECK(a->blobs[0].empty() && b->blobs[0].empty());
+        delete a;
+        delete b;
     }
 
     // ---- 9. no text says rollback ----

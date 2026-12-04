@@ -20,6 +20,9 @@
 #include "common/logging/log.h"
 #include "common/scm_rev.h"
 #include "core/libraries/save_data/save_backup.h"
+#include "core/libraries/save_data/save_instance.h"
+#include "core/user_settings.h"
+#include "jstars/online/session_save.h"
 #include "jstars/mode/mode.h"
 #include "jstars/net/glue/match_glue.h"
 #include "jstars/online/hub_model.h"
@@ -146,6 +149,7 @@ struct State {
     bool rematch_tried = false;
     bool closed_noted = false;           // this flow's "unavailable" already started the back-off
     std::optional<L::Handoff> pending;   // waiting for a save write to finish before quitting (LOBBY_REVIEW F9)
+    std::string pending_blob;            // the session's shared save, stashed just before the hand-off
     int64_t pending_since = 0;
     int64_t closed_until = 0;            // the service said "unavailable": no requests until then (F2)
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -270,10 +274,33 @@ void AppendLog(const std::string& line) {
     }
 }
 
-// The netplay save digest sent with Ready (LOBBY_REVIEW F3): unlocks, button settings and battle rules that must match.
-// Empty until the link-autostart lane's menu-state dump names the fields; the Worker then skips the check.
-std::string SaveDigest() {
-    return {};
+// The shared save of a lobby match (online/session_save.h): this player's own save as a blob. The flow sends it only
+// while this player is the host (slot 0). "" = none (no save yet, too large, unreadable; the log says why).
+std::string SaveBlob() {
+    const auto user = UserManagement.GetDefaultUser().user_id;
+    const fs::path dir = Libraries::SaveData::SaveInstance::MakeUserSaveRoot(user);
+    std::string why;
+    std::string blob = JStars::Online::SessionSave::MakeBlob(dir, "CUSA01593", &why);
+    if (blob.empty()) {
+        LOG_INFO(Lib_Pad, "jstars lobby: no shared save to offer ({})", why.empty() ? "empty" : why);
+    } else {
+        LOG_INFO(Lib_Pad, "jstars lobby: shared save ready ({} characters)", blob.size());
+    }
+    return blob;
+}
+
+// The Ready "save" digest (LOBBY_REVIEW F3) of the same blob: what the host's PC will boot from.
+std::string SaveDigest(const std::string& blob) {
+    if (blob.empty()) {
+        return {};
+    }
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const char c : blob) {
+        h = (h ^ static_cast<uint8_t>(c)) * 0x100000001b3ull;
+    }
+    char hex[24];
+    std::snprintf(hex, sizeof hex, "fnv1a:%016llx", static_cast<unsigned long long>(h));
+    return hex;
 }
 
 // Writes the hand-off and quits, but never while a save write runs (LOBBY_REVIEW F9): the backup worker must be idle, and
@@ -295,6 +322,14 @@ void TryHandoff() {
         return;
     }
     L::Handoff h = *s.pending;
+    // both PCs start from the same files: the host's save, stashed for the launcher's relaunch (session_save.h)
+    if (!s.pending_blob.empty()) {
+        const bool ok = JStars::Online::SessionSave::StashBlob(*dir, s.pending_blob);
+        LOG_INFO(Lib_Pad, "jstars lobby: shared save {} ({} characters, {})", ok ? "stashed" : "NOT stashed",
+                 s.pending_blob.size(), h.host ? "own" : "from the host");
+    } else {
+        LOG_INFO(Lib_Pad, "jstars lobby: no shared save for this session; each PC boots its own");
+    }
     h.launch_id = LaunchId();
     h.made_ms = SteadyMs();
     const fs::path file = *dir / L::kHandoffFile;
@@ -315,12 +350,13 @@ void TryHandoff() {
     SDL_PushEvent(&quit);
 }
 
-void DoHandoff(const L::Handoff& h) {
+void DoHandoff(const L::Handoff& h, const std::string& blob) {
     auto& s = Get();
     if (s.handed_off || s.pending) {
         return;
     }
     s.pending = h;
+    s.pending_blob = blob;
     s.pending_since = NowMs();
     TryHandoff();
 }
@@ -515,7 +551,8 @@ void Open(int entry, const Player& player) {
     c.quick_in_base = QuickInBase();
     c.recent_on = false; // Recent Players stays opt-in; the store is not wired to online matches yet
     c.launcher = LauncherStarted();
-    c.save_digest = SaveDigest();
+    c.save_blob = SaveBlob();
+    c.save_digest = SaveDigest(c.save_blob);
     c.service_closed = NowMs() < s.closed_until;
     if (!c.signal_url.empty() && !s.http) {
         s.http = std::make_unique<Http>(c.signal_url);
@@ -589,7 +626,7 @@ void Poll() {
                 }
                 break;
             case L::OutKind::Handoff:
-                DoHandoff(o.handoff);
+                DoHandoff(o.handoff, o.save_blob);
                 break;
             case L::OutKind::Close:
                 HubPainter::SetNetplay(HubPainter::NetplayView{});
