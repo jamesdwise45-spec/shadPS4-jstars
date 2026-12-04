@@ -66,6 +66,61 @@ if (ARCHITECTURE STREQUAL "x86_64")
     add_compile_options(-march=x86-64-v3)
 endif()
 
+# Keep build-machine folders out of the exe: __FILE__ (asserts, logging), lambda names and debug info
+# see the source root as "." and the exe names its PDB by file name only. Placed before
+# add_subdirectory(externals) so the bundled libraries get it too. Turn OFF for local debugging if a
+# debugger cannot find sources.
+option(JSTARS_TRIM_PATHS "Map the source folder to '.' in __FILE__, debug info and the exe" ON)
+if (JSTARS_TRIM_PATHS)
+    include(CheckCXXCompilerFlag)
+    set(JSTARS_TRIM_MAPS "${CMAKE_SOURCE_DIR}=.")
+    file(RELATIVE_PATH _jstars_bin_rel "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
+    if (_jstars_bin_rel MATCHES "^\\.\\.")
+        # build folder outside the source tree
+        list(APPEND JSTARS_TRIM_MAPS "${CMAKE_BINARY_DIR}=build")
+    endif()
+    set(_jstars_trim_flags "")
+    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        if (MSVC)
+            set(_jstars_cl "/clang:") # clang-cl: pass the GCC-style flag through
+        else()
+            set(_jstars_cl "")
+        endif()
+        check_cxx_compiler_flag("${_jstars_cl}-ffile-prefix-map=a=b" JSTARS_HAS_FILE_PREFIX_MAP)
+        foreach (_map IN LISTS JSTARS_TRIM_MAPS)
+            if (JSTARS_HAS_FILE_PREFIX_MAP)
+                list(APPEND _jstars_trim_flags "${_jstars_cl}-ffile-prefix-map=${_map}")
+            else()
+                # older clang: the two halves of -ffile-prefix-map
+                list(APPEND _jstars_trim_flags "${_jstars_cl}-fmacro-prefix-map=${_map}"
+                     "${_jstars_cl}-fdebug-prefix-map=${_map}")
+            endif()
+        endforeach()
+        if (MSVC)
+            check_cxx_compiler_flag("/clang:-gno-codeview-command-line" JSTARS_HAS_NO_CV_CMDLINE)
+            if (JSTARS_HAS_NO_CV_CMDLINE)
+                list(APPEND _jstars_trim_flags "/clang:-gno-codeview-command-line")
+            endif()
+        endif()
+    elseif (MSVC)
+        # cl.exe: trims the __FILE__ prefix only
+        file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}/" _jstars_src_native)
+        list(APPEND _jstars_trim_flags "/d1trimfile:${_jstars_src_native}")
+    elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        foreach (_map IN LISTS JSTARS_TRIM_MAPS)
+            list(APPEND _jstars_trim_flags "-ffile-prefix-map=${_map}")
+        endforeach()
+    endif()
+    foreach (_flag IN LISTS _jstars_trim_flags)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${_flag}>")
+    endforeach()
+    message(STATUS "JSTARS_TRIM_PATHS: ${_jstars_trim_flags}")
+    if (MSVC)
+        # link.exe and lld-link: the exe's debug record names "shadps4.pdb", not its full path
+        add_link_options("/PDBALTPATH:%_PDB%")
+    endif()
+endif()
+
 cmake_host_system_information(RESULT PROC_INFO QUERY PROCESSOR_DESCRIPTION)
 
 message(STATUS "${PROC_INFO}")

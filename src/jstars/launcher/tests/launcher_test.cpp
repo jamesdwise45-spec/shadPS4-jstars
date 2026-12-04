@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
         const std::string ps = R"({
     "schema":  1,
     "game_dir":  "D:\\Games\\CUSA01593",
-    "game":  { "title_id":  "CUSA01593", "app_ver":  "01.02", "eboot_sha256":  "D43B", "eboot_known":  true, "npbind":  false },
+    "game":  { "title_id":  "CUSA01593", "app_ver":  "01.02", "eboot_sha256":  "AB12", "eboot_known":  true, "npbind":  false },
     "online":  true, "record_perf":  false, "keep_sessions":  3, "art_built":  true, "online_name":  "Ace",
     "future_key":  { "a": [1, 2] }
 })";
@@ -138,7 +138,7 @@ int main(int argc, char** argv) {
         CHECK(j.at("schema") == 1 && j.at("keep_sessions") == 3, "schema, keep");
         const Settings back = ParseSettings(out);
         CHECK(back.mode == Mode::Enhanced && !back.online && back.game_dir == s.game_dir &&
-                  back.game && back.game->eboot_sha256 == "D43B",
+                  back.game && back.game->eboot_sha256 == "AB12",
               "round trip");
 
         // fresh install, bad file, odd values
@@ -173,8 +173,8 @@ int main(int argc, char** argv) {
         GameCheck c = CheckGame(good);
         CHECK(c.ok && c.problems.empty(), "good folder: %s", c.problems.empty() ? "" : c.problems[0].c_str());
         CHECK(c.title_id == "CUSA01593" && c.app_ver == "01.02" && c.cpk_count == 1 && c.npbind, "facts");
-        CHECK(!c.eboot_known && HasText(c.warnings, "not the one this build was tested with"),
-              "made-up eboot is unknown (a warning, not a problem)");
+        CHECK(!c.eboot_known && c.warnings.empty(),
+              "no stored eboot list: any eboot passes on title id and version, no warning");
         CHECK(c.eboot_sha256 == FileSha256(good / "eboot.bin") && c.eboot_sha256.size() == 64, "sha");
         // SHA-256("abc"), the FIPS 180 example
         Put(work / "abc.txt", "abc");

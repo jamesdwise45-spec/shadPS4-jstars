@@ -13,9 +13,9 @@
 #include <vector>
 
 // The game folder check, the same rules and words as Test-JStarsGame in
-// tools/launcher/Start-JStars.ps1: title id and version from sce_sys/param.sfo, the eboot.bin
-// SHA-256 against the build's known hash, and the files the game needs. Reads a few files, copies
-// and changes nothing. Pure apart from reading those files (host tests).
+// tools/launcher/Start-JStars.ps1: title id and version from sce_sys/param.sfo and the files the
+// game needs. Reads a few files, copies and changes nothing. Pure apart from reading those files
+// (host tests).
 namespace JStars::Launcher {
 
 inline constexpr std::string_view kTitleId = "CUSA01593";
@@ -45,8 +45,8 @@ struct GameCheck {
     int cpk_count = 0;
 };
 
-/// Checks an unpacked game folder. `known_eboots` are upper-case SHA-256 hex strings; empty uses
-/// the build's own list.
+/// Checks an unpacked game folder. `known_eboots` are optional upper-case SHA-256 hex strings
+/// supplied by the caller; the build carries none, so by default eboot_known stays false.
 GameCheck CheckGame(const std::filesystem::path& dir,
                     std::span<const std::string_view> known_eboots = {});
 
