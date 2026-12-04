@@ -594,8 +594,14 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/core/libraries/pad/pad_errors.h
             src/jstars/pad_script.cpp
             src/jstars/pad_script.h
+            src/jstars/pad_script_core.cpp
+            src/jstars/pad_script_core.h
             src/jstars/telemetry.cpp
             src/jstars/telemetry.h
+            src/jstars/latency_probe.cpp
+            src/jstars/latency_probe.h
+            src/jstars/latency_probe_core.cpp
+            src/jstars/latency_probe_core.h
             src/jstars/frame_clock.cpp
             src/jstars/main_sampler.cpp
             src/jstars/frame_clock.h
@@ -645,6 +651,7 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/mode/mode_runtime.cpp
             src/jstars/launcher/game_check.cpp
             src/jstars/launcher/game_check.h
+            src/jstars/launcher/join_check.h
             src/jstars/launcher/launcher.h
             src/jstars/launcher/launcher_app.cpp
             src/jstars/launcher/launcher_model.cpp
@@ -702,10 +709,13 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/voice_agree.cpp
             src/jstars/net/voice_agree.h
             src/jstars/voice_hook.cpp
+            src/jstars/net/fightstate_v102.h
             src/jstars/net/fixed_layout.cpp
             src/jstars/net/fixed_layout.h
             src/jstars/net/game_link.cpp
             src/jstars/net/game_link.h
+            src/jstars/net/glue/match_glue.cpp
+            src/jstars/net/glue/match_glue.h
             src/jstars/net/handshake.cpp
             src/jstars/net/handshake.h
             src/jstars/net/host_effects.cpp
@@ -717,8 +727,12 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/load_hooks.h
             src/jstars/net/load_sync.cpp
             src/jstars/net/load_sync.h
+            src/jstars/net/match_files.cpp
+            src/jstars/net/match_files.h
             src/jstars/net/media_gate.cpp
             src/jstars/net/media_gate.h
+            src/jstars/net/netplay_profile.cpp
+            src/jstars/net/netplay_profile.h
             src/jstars/net/state_sync.cpp
             src/jstars/net/state_sync.h
             src/jstars/net/udp_transport.cpp

@@ -24,6 +24,7 @@
 #include "jstars/net/audio_gate.h"
 #include "jstars/net/det_time.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/netplay_profile.h"
 #include "jstars/pad_script.h"
 #include "jstars/resim/park.h"
 #include "jstars/resim/resim_driver.h"
@@ -182,14 +183,13 @@ bool LoadList(State& s) {
                            "the match stays in lockstep (no prediction)");
         return false;
     }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        LOG_ERROR(Lib_Pad, "jstars resim: cannot read {}; the match stays in lockstep", path);
+    // A file path, or builtin:v102 (the list in the exe; the default under netplay, net/netplay_profile.h).
+    std::string label, err;
+    if (!Net::Profile::LoadFightStateList(path, s.list_text, label, err)) {
+        LOG_ERROR(Lib_Pad, "jstars resim: fight-state list: {}; the match stays in lockstep", err);
         return false;
     }
-    std::stringstream buf;
-    buf << in.rdbuf();
-    s.list_text = buf.str();
+    LOG_INFO(Lib_Pad, "jstars resim: fight-state list {}", label);
     return true;
 }
 
@@ -461,11 +461,22 @@ void ScoreOwnFrame(State& s, Netcore::Frame f) {
     if (a.frame != f || b.frame != f + 1) {
         return;
     }
+    // Credited only when the other player gives no input at all (no stick, no button): its own
+    // attacks and dashes then cannot show up as movement under this player's stick. "No stick" is
+    // the baseline with no input from either player.
     const bool h0 = StickHeld(a.inputs[0]), h1 = StickHeld(a.inputs[1]);
-    if (h0 && h1) {
+    const bool idle0 = !h0 && a.inputs[0].buttons == 0, idle1 = !h1 && a.inputs[1].buttons == 0;
+    int p = -1;
+    if (h0 && idle1) {
+        p = 0;
+    } else if (h1 && idle0) {
+        p = 1;
+    } else if (idle0 && idle1) {
+        p = 2;
+    }
+    if (p < 0) {
         return;
     }
-    const int p = h0 ? 0 : (h1 ? 1 : 2);
     ++s.solo_frames[size_t(p)];
     for (int i = 0; i < kFighters; ++i) {
         if ((a.valid & b.valid & (1u << i)) == 0) {

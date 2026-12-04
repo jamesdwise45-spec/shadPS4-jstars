@@ -4,13 +4,16 @@
 name: Build and Release
 
 on:
+  # Fork (shadPS4-jstars): this build and its artifact uploads run only for main. The jstars branches
+  # are checked by jstars.yml, which uploads nothing.
   push:
-    branches-ignore: [Pre-release-shadPS4-*]
+    branches: [main]
     paths-ignore:
       - "documents/**"
       - "**/*.md"
 
   pull_request:
+    branches: [main]
     paths-ignore:
       - "documents/**"
       - "**/*.md"

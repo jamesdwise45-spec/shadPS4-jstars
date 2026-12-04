@@ -8,16 +8,23 @@
 #include <vector>
 
 #include "jstars/launcher/game_check.h"
+#include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
 
 // The launcher's pages as a pure state machine: inputs in, a View and Actions out. The app
 // (launcher_app.cpp) paints the View in the game's art (or plainly before the art exists), turns
 // keyboard, mouse and pad into Inputs, and carries out the Actions. Host tests drive it directly.
 //
-// Pages: Welcome (first run: choose the game folder), Main (Play, Online, Enhanced mode, Game
-// folder, Settings, Make a support bundle, Quit), Settings (frame timing, full screen, rebuild the
-// menu art, Back). Dialogs: turn online on, game folder problems, notes, the game closed
-// unexpectedly, bundle saved or failed.
+// Pages: Welcome (first run: choose the game folder), Main (Play, Host a match, Join a match,
+// Online, Enhanced mode, Game folder, Settings, Make a support bundle, Quit), Settings (frame
+// timing, full screen, rebuild the menu art, Check this PC, Back), Host (address, port, Start
+// hosting), Join (join code, Paste, Connect), Hosting / Joining (the game is starting: the join
+// code, Copy, Go to the game, Stop), Doctor (Check this PC: game files, graphics, network port).
+// Dialogs: turn online on, game folder problems, notes, the game closed unexpectedly, bundle saved
+// or failed, hosting for this PC only, the online match ended.
+//
+// Online stays off until the player picks Host a match or Join a match (or turns Online on): both
+// ask first while it is off.
 namespace JStars::Launcher {
 
 enum class Input : std::uint8_t { Up, Down, Left, Right, Confirm, Back };
@@ -31,9 +38,16 @@ enum class Action : std::uint8_t {
     RebuildArt,       // delete the menu art and start again
     ToggleFullscreen, // flip the window's full screen setting, then call SetFullscreen
     Quit,
+    HostStart,        // start the game as host on HostIp(), then call NetplayStarted
+    JoinStart,        // start the game as joiner with JoinCode(), then call NetplayStarted
+    CopyCode,         // put HostCode() on the clipboard
+    PasteCode,        // read the clipboard, then call PasteText
+    ShowGame,         // hide the launcher until the game ends
+    StopGame,         // close the game (the player stopped hosting / joining)
+    RunDoctor,        // run the PC checks, then call DoctorDone
 };
 
-enum class Page : std::uint8_t { Welcome, Main, Settings };
+enum class Page : std::uint8_t { Welcome, Main, Settings, Host, Join, Hosting, Joining, Doctor };
 
 enum class RowId : std::uint8_t {
     Play,
@@ -48,6 +62,22 @@ enum class RowId : std::uint8_t {
     Fullscreen,
     RebuildArt,
     Back,
+    HostMatch,
+    JoinMatch,
+    HostAddress,
+    HostPort,
+    StartHosting,
+    JoinCode,
+    PasteCode,
+    Connect,
+    CopyCode,
+    ShowGame,
+    StopGame,
+    CheckPc,
+    CheckGame,
+    CheckVulkan,
+    CheckUdp,
+    CheckAgain,
 };
 
 enum class DialogKind : std::uint8_t {
@@ -58,7 +88,22 @@ enum class DialogKind : std::uint8_t {
     Crashed,
     BundleDone,
     BundleFailed,
+    ConfirmThisPc, // hosting on 127.0.0.1: only this PC can join
+    NetplayEnded,  // the online match ended or could not start: the reason
 };
+
+/// One line of the PC check ("" text = not checked yet).
+struct DoctorLine {
+    bool ok = false;
+    std::string text;
+};
+struct DoctorReport {
+    DoctorLine game, vulkan, udp;
+};
+
+/// Checks a typed join code: "" when it is good (*pretty = the code as it is shown), else the
+/// reason in plain words. The app passes JoinCheck (join_check.h, Net::DecodeJoinCode).
+using CodeCheck = std::string (*)(const std::string& typed, std::string* pretty);
 
 struct RowView {
     RowId id{};
@@ -91,12 +136,14 @@ struct View {
     std::string help;
     bool notice = false;
     std::vector<GuideView> guide;
+    bool typing = false; // the focused row takes typed text (the app starts text input)
 };
 
 struct ModelConfig {
     bool online_available = true; // false in setup-check builds (tb0)
     bool fullscreen = false;
-    std::string build_label;      // e.g. "tb1-1a2b3c4"
+    std::string build_label;        // e.g. "tb1-1a2b3c4"
+    CodeCheck check_code = nullptr; // null: any non-empty code is taken
 };
 
 class Model {
@@ -135,6 +182,39 @@ public:
     /// A one-line notice in the help band until the next input.
     void Notice(std::string text);
 
+    // ---- online 1v1 ----
+    /// The Host page wants this PC's addresses (call SetAddresses).
+    bool WantsAddresses() const {
+        return wants_addresses_;
+    }
+    /// The candidates, best first (Session::RankAddresses). The first is chosen.
+    void SetAddresses(std::vector<Session::AddressChoice> choices);
+    /// The focused row takes text: typed characters go to TypeText, Backspace to Erase.
+    bool Typing() const;
+    void TypeText(const std::string& text);
+    void Erase();
+    /// Clipboard text for the focused text row (the join code, or the typed host address).
+    void PasteText(const std::string& text);
+    /// The address the host puts in the join code ("" = none chosen, or typed wrong).
+    std::string HostIp() const;
+    /// The joiner's code as typed (the game reads it the same forgiving way).
+    const std::string& JoinCode() const {
+        return code_typed_;
+    }
+    /// The game started (Hosting / Joining page), or could not start (`ok` false: stay).
+    void NetplayStarted(bool ok);
+    /// The host's join code, read from the file the game writes.
+    void SetHostCode(std::string code);
+    const std::string& HostCode() const {
+        return host_code_;
+    }
+    /// What the game's log says so far.
+    void SetLink(const Session::NetplayLog& log);
+    /// The online session's game closed: back to Main; `text` (if any) in a dialog.
+    void NetplayEnded(const std::string& text, bool stopped_by_player);
+    /// The PC checks finished.
+    void DoctorDone(const DoctorReport& r);
+
     const Settings& GetSettings() const {
         return s_;
     }
@@ -155,12 +235,19 @@ private:
     Action Activate(RowId id, int dir); // dir: 0 = confirm, -1 / +1 = left / right
     Action DialogPick(int button);
     bool Enabled(RowId id) const;
+    RowId FocusedRow() const;
+    Action OpenOnline(Page target); // Host / Join: asks to turn online on first
+    Action OpenOnlinePage(Page target);
+    void FocusRow(RowId id);
+    std::string CodeProblem(std::string* pretty = nullptr) const;
+    bool TypedAddress() const;
+    void BuildOnlineRow(RowView& r) const;
 
     Settings s_;
     ModelConfig c_;
     Page page_ = Page::Welcome;
     int focus_ = 0;
-    int main_focus_ = 0; // where Main's focus was before Settings
+    int main_focus_ = 0; // where Main's focus was before another page
     bool fullscreen_ = false;
     std::string busy_;
     std::string notice_;
@@ -169,6 +256,17 @@ private:
     std::vector<std::string> dialog_text_;
     std::vector<std::string> dialog_buttons_;
     int dialog_focus_ = 0;
+    // online 1v1
+    Page online_target_ = Page::Main; // Host or Join after "Turn online on?"
+    bool wants_addresses_ = false;
+    std::vector<Session::AddressChoice> addresses_;
+    int address_ = 0; // index into addresses_; addresses_.size() = the typed one
+    std::string typed_ip_;
+    std::string code_typed_;
+    std::string host_code_;
+    Session::NetplayLog link_;
+    DoctorReport doctor_;
+    bool doctor_running_ = false;
 };
 
 } // namespace JStars::Launcher

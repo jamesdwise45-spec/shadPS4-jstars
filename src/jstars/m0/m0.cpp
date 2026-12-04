@@ -373,31 +373,9 @@ const ZeroWatch& Watch() {
 }
 
 bool WatchMatches(const ZeroWatch& w, double* seen) {
-    VAddr addr = 0;
-    if (!ResolveSpec(w.spec, &addr)) {
-        return false;
-    }
-    u8 raw[8]{};
-    ReadGuest(addr, raw, 8);
     double v = 0;
-    if (w.type == "u8") {
-        v = raw[0];
-    } else if (w.type == "u16") {
-        u16 x;
-        std::memcpy(&x, raw, 2);
-        v = x;
-    } else if (w.type == "s32") {
-        s32 x;
-        std::memcpy(&x, raw, 4);
-        v = x;
-    } else if (w.type == "f32") {
-        float x;
-        std::memcpy(&x, raw, 4);
-        v = x;
-    } else {
-        u32 x;
-        std::memcpy(&x, raw, 4);
-        v = x;
+    if (!ReadWatchValue(w.spec, w.type, &v)) {
+        return false;
     }
     *seen = v;
     if (w.op == "==") return v == w.value;
@@ -506,6 +484,36 @@ void LogSummary(State* s, u64 frame) {
 } // namespace
 
 std::atomic<bool> g_probes_on{false};
+std::atomic<u64> g_file_reads{0};
+
+bool ReadWatchValue(const std::string& spec, const std::string& type, double* out) {
+    VAddr addr = 0;
+    if (!ResolveSpec(spec, &addr)) {
+        return false;
+    }
+    u8 raw[8]{};
+    ReadGuest(addr, raw, 8);
+    if (type == "u8") {
+        *out = raw[0];
+    } else if (type == "u16") {
+        u16 x;
+        std::memcpy(&x, raw, 2);
+        *out = x;
+    } else if (type == "s32") {
+        s32 x;
+        std::memcpy(&x, raw, 4);
+        *out = x;
+    } else if (type == "f32") {
+        float x;
+        std::memcpy(&x, raw, 4);
+        *out = x;
+    } else {
+        u32 x;
+        std::memcpy(&x, raw, 4);
+        *out = x;
+    }
+    return true;
+}
 
 void CountSlow(Ev ev, u64 bytes, s32 fd) {
     State* s = g_state;
