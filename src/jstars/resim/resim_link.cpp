@@ -28,11 +28,14 @@
 #include "jstars/net/audio_gate.h"
 #include "jstars/net/det_time.h"
 #include "core/cpu_patches.h"
+#include "jstars/m0/m0.h"
+#include "jstars/m0/m0_internal.h"
 #include "jstars/mode/mode.h"
 #include "jstars/net/game_link.h"
 #include "jstars/net/host_effects.h"
 #include "jstars/net/netplay_profile.h"
 #include "jstars/pad_script.h"
+#include "jstars/resim/fight_clock.h"
 #include "jstars/resim/park.h"
 #include "jstars/resim/resim_driver.h"
 #include "jstars/resim/resim_link.h"
@@ -218,10 +221,10 @@ struct State {
     std::array<s8, kOwnRing> reader{};
     u64 reader_fixups = 0;
     u64 hashed_live = 0; // checksums with at least one fight item resolved
-    // fight clock (the "timer" item): first runs since its hash last changed
-    int timer_item = -1;
-    u64 timer_hash = 0;
-    u64 timer_still = ~u64{0};
+    // fight clock (the "timer" item, or the fighters' motion until the timer is proven; fight_clock.h)
+    int timer_item = -1, grng_item = -1;
+    FightClock clock;
+    u64 scene_mark = 0; // clock.scene_changes at the last configuration
 
     // CPU regions: dirty-page hint (write protection through the shared arbiter)
     std::unique_ptr<Snapshot::RegionDirtyTracker> dirty;
@@ -568,6 +571,24 @@ bool Configure(State& s, u64 boundary_rsp) {
     }
     s.ev_config = Park::Events();
     ++s.configs;
+    {
+        // Proof that this fight's state is checked: how many fight-state items resolve now.
+        const std::vector<u64> items = Rewind::FightHashes();
+        const size_t live = size_t(std::count_if(items.begin(), items.end(), [](u64 h) { return h != 0; }));
+        s.scene_mark = s.clock.scene_changes;
+        if (rl.clock_fallback) {
+            LOG_WARNING(Lib_Pad, "jstars resim: configuration {}: no counting fight clock found; the fighters' motion "
+                        "gated it (fight_root.h candidates all failed or stale)", s.configs);
+        }
+        VAddr owner = 0;
+        const bool have_owner = M0::FightOwner(&owner);
+        LOG_INFO(Lib_Pad,
+                 "jstars resim: configuration {}: fight state: {}/{} items resolve; fight clock owner {}; clock {}; "
+                 "scene {:#x}; {} guest reads outside the guest address space so far",
+                 s.configs, live, items.size(), have_owner ? fmt::format("{:#x}", owner) : std::string("not found"),
+                 s.clock.UsesTimer() ? "timer" : "fighter motion", s.clock.scene_key, M0::OutsideReads());
+        M0::ResetOutsideLog();
+    }
     LOG_INFO(Lib_Pad,
              "jstars resim: configured at boundary {}: {} regions, {} MiB, main stack {:#x}-{:#x}; GPU-mapped {} "
              "({} ranges, {} MiB, per-frame journal); parking {}; ring {} frames; dirty-page hint {} ({} pages, "
@@ -594,7 +615,51 @@ bool FightClockStopped(const State& s, u64 frames) {
     if (s.timer_item < 0) {
         return false;
     }
-    return s.timer_still >= frames;
+    return s.clock.Stopped(frames);
+}
+
+std::string ClockText(const State& s) {
+    return fmt::format("{} still for {} frames", s.clock.UsesTimer() ? "fight clock" : "fighter motion",
+                       s.clock.Still() == FightClock::kNever ? std::string("ever") : std::to_string(s.clock.Still()));
+}
+
+// The current scene (scene manager, fight_root.h): id << 32 | vtable offset of the scene object. 0 parts when
+// they do not resolve. Guest state only.
+u64 SceneKey() {
+    double id = 0, vt = -1;
+    if (!M0::ReadWatchValue("eboot+0x7e7060->0x214", "u32", &id)) {
+        id = 0;
+    }
+    if (!M0::ReadWatchValue("eboot+0x7e7060->0x218->0x0", "eoff", &vt) || vt < 0) {
+        vt = 0;
+    }
+    return (u64(id) << 32) | (u64(vt) & 0xffffffffu);
+}
+
+// One first run's fight-state hashes into the fight clock (timer, fighters' motion, scene).
+void ClockUpdate(State& s, const std::vector<u64>& h) {
+    if (s.timer_item < 0 || size_t(s.timer_item) >= h.size()) {
+        return;
+    }
+    u64 motion = 0;
+    bool any = false;
+    for (size_t i = 0; i < h.size(); ++i) {
+        if (int(i) == s.timer_item || int(i) == s.grng_item || h[i] == 0) {
+            continue;
+        }
+        motion = (motion ^ h[i]) * 0x100000001b3ull;
+        any = true;
+    }
+    const bool was_proven = s.clock.timer_proven;
+    const u64 scenes = s.clock.scene_changes;
+    s.clock.Update(h[size_t(s.timer_item)], any ? (motion | 1) : 0, SceneKey());
+    Rewind::SetFightClockHint(s.clock.timer_proven, s.clock.motion_still < 4);
+    if (s.clock.scene_changes != scenes) {
+        LOG_INFO(Lib_Pad, "jstars resim: boundary {}: scene {:#x} (change {}); fight clock {}", s.boundaries,
+                 s.clock.scene_key, s.clock.scene_changes, s.clock.timer_proven ? "proven" : "not proven");
+    } else if (s.clock.timer_proven != was_proven) {
+        LOG_INFO(Lib_Pad, "jstars resim: boundary {}: the fight clock counts (proven)", s.boundaries);
+    }
 }
 
 bool StickHeld(const Netcore::Input8& in) {
@@ -703,6 +768,11 @@ void LogStats(State& s, bool force) {
              PhaseName(s.phase), st.frames, st.resim_frames, st.rewinds, st.max_rewind_depth, st.saves,
              st.checksums, s.hashed_live, st.waits, fps, n.confirmed, n.finalized, n.checkpoints_agreed, n.agreed,
              n.mispredicted, n.predicted, n.masked, n.delay, n.rtt_ms, n.limit);
+    // Stale pointer chains (fight 2 load): equal on both copies when the guest bytes are equal.
+    LOG_INFO(Lib_Pad,
+             "jstars resim: guest reads: {} outside the guest address space, {} host-view copies faulted; {} "
+             "configurations",
+             M0::OutsideReads(), M0::CopyFaults(), s.configs);
     if (s.configs != 0) {
         LOG_INFO(Lib_Pad,
                  "jstars resim: rewind parts: {} saves with settled threads, {} not settled; {} stack copies ({} "
@@ -795,7 +865,9 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
         } else if (!Rewind::RequirementsMet(s.list_text, &note)) {
             why = "fight state gone (" + note + ")";
         } else if (s.opt.clock_stop != 0 && FightClockStopped(s, s.opt.clock_stop)) {
-            why = fmt::format("fight clock still for {} frames", s.timer_still);
+            why = ClockText(s);
+        } else if (s.clock.SceneChangedSince(s.scene_mark)) {
+            why = fmt::format("scene changed ({:#x})", s.clock.scene_key);
         }
         if (!why.empty()) {
             Net::GameLink::SetPredictionLimit(0);
@@ -822,6 +894,7 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             s.side.clear();
             s.phase = Phase::Lockstep;
             s.next_try = s.boundaries + 60;
+            M0::ResetOutsideLog(); // the next load's stale reads get logged too
             LOG_INFO(Lib_Pad, "jstars resim: boundary {}: every frame confirmed; lockstep", s.boundaries);
             Net::GameLink::TraceNote("phase", "every frame confirmed; lockstep");
             LogStats(s, true);
@@ -906,19 +979,7 @@ void RaWatchClock(State& s) {
     if (s.timer_item < 0) {
         return;
     }
-    const std::vector<u64> h = Rewind::FightHashes();
-    if (size_t(s.timer_item) >= h.size()) {
-        return;
-    }
-    const u64 v = h[size_t(s.timer_item)];
-    if (v == 0) {
-        s.timer_still = ~u64{0}; // not resolvable: no fight
-    } else if (v != s.timer_hash) {
-        s.timer_still = 0;
-    } else if (s.timer_still != ~u64{0}) {
-        ++s.timer_still;
-    }
-    s.timer_hash = v;
+    ClockUpdate(s, Rewind::FightHashes());
 }
 
 // The frame clock and the audio budget for a frame about to run (every boundary, run-ahead or not).
@@ -1112,7 +1173,7 @@ void RunAheadRead(State& s, Snapshot::BoundaryFrame* f) {
         if (!ra.session_off && s.list_ok && s.boundaries >= ra.next_try) {
             ra.next_try = s.boundaries + u64(ra.opt.retry_frames);
             // Only while the fight clock runs (the battle objects outlive the fight in 2P).
-            engage = s.timer_item < 0 || s.timer_still < 4;
+            engage = s.timer_item < 0 || s.clock.Running(4);
         }
         if (!engage || !RaEngage(s, f, frame)) {
             ra.next = frame + 1;
@@ -1143,7 +1204,7 @@ void RunAheadRead(State& s, Snapshot::BoundaryFrame* f) {
         } else if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
             why = "guest mappings changed (" + Park::EventDiff(s.ev_config, Park::Events(), false) + ")";
         } else if (ra.opt.clock_still != 0 && FightClockStopped(s, ra.opt.clock_still)) {
-            why = fmt::format("fight clock still for {} frames", s.timer_still);
+            why = ClockText(s);
             commit = false; // the fight is over: catch up so every frame's sound plays
         } else if (s.boundaries % u64(ra.opt.retry_frames) == 0) {
             std::string note;
@@ -1295,16 +1356,8 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                     break;
                 }
             }
-            if (!s.last_resim && s.timer_item >= 0 && size_t(s.timer_item) < out.size()) {
-                const u64 h = out[size_t(s.timer_item)];
-                if (h == 0) {
-                    s.timer_still = ~u64{0}; // not resolvable: no fight
-                } else if (h != s.timer_hash) {
-                    s.timer_still = 0;
-                } else if (s.timer_still != ~u64{0}) {
-                    ++s.timer_still;
-                }
-                s.timer_hash = h;
+            if (!s.last_resim) {
+                ClockUpdate(s, out);
             }
             return true;
         });
@@ -1312,6 +1365,7 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
         s.list_ok = LoadList(s);
         s.reader_frame.fill(Netcore::kNoFrame);
         s.timer_item = Rewind::FightItemIndex("timer");
+        s.grng_item = Rewind::FightItemIndex("grng");
         if (s.timer_item < 0) {
             s.opt.clock_stop = 0;
         }
@@ -1482,6 +1536,7 @@ void RegisterRunAhead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns,
     ra.guard = RunAhead::BudgetGuard(ra.opt);
     s.list_ok = LoadList(s);
     s.timer_item = Rewind::FightItemIndex("timer");
+    s.grng_item = Rewind::FightItemIndex("grng");
     if (s.timer_item < 0) {
         ra.opt.clock_still = 0;
     }

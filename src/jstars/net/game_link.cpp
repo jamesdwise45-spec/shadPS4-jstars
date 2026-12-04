@@ -30,6 +30,7 @@
 #include "input/controller.h"
 #include "jstars/frame_clock.h"
 #include "jstars/m0/m0_internal.h"
+#include "jstars/m0/safe_copy.h"
 #include "jstars/net/audio_gate.h"
 #include "jstars/net/audio_ring.h"
 #include "jstars/net/cri_clock.h"
@@ -595,7 +596,11 @@ bool GuestRead(u64 addr, void* dst, size_t n) {
     }
     for (const Readable& r : cache) {
         if (addr >= r.lo && addr + n <= r.hi) {
-            std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
+            // Cached this frame; a loader thread can have unmapped it since.
+            if (!JStars::M0::SafeCopy(dst, reinterpret_cast<const void*>(addr), n)) {
+                cache.clear();
+                return false;
+            }
             return true;
         }
     }
@@ -611,7 +616,10 @@ bool GuestRead(u64 addr, void* dst, size_t n) {
                 cache.push_back({lo, hi});
             }
         }
-        std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
+        if (!JStars::M0::SafeCopy(dst, reinterpret_cast<const void*>(addr), n)) {
+            cache.clear();
+            return false;
+        }
         return true;
     }
 #endif
@@ -625,8 +633,7 @@ bool GuestWrite(u64 addr, const void* src, size_t n) {
     if (addr == 0 || addr + n < addr || !JStars::M0::InGuestSpace(addr, n) || !HostAccessible(addr, n, true)) {
         return false;
     }
-    std::memcpy(reinterpret_cast<void*>(addr), src, n);
-    return true;
+    return JStars::M0::SafeCopy(reinterpret_cast<void*>(addr), src, n);
 #else
     (void)addr;
     (void)src;
@@ -2062,8 +2069,10 @@ bool DivergeRead(u64 addr, void* dst, size_t n) {
         JStars::M0::ReadGuest(addr, static_cast<u8*>(dst), n);
         return true;
     }
-#endif
+    JStars::M0::SafeCopy(dst, reinterpret_cast<const void*>(addr), n); // zero-filled if unmapped since the check
+#else
     std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
+#endif
     return true;
 }
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 
@@ -19,7 +20,9 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/threads/thread_state.h"
 #include "core/linker.h"
+#include "jstars/m0/fight_root.h"
 #include "jstars/m0/m0_internal.h"
+#include "jstars/m0/safe_copy.h"
 #include "jstars/net/state_sync.h"
 #include "jstars/resim/rewind_common.h"
 #include "jstars/resim/fighter_reader.h"
@@ -77,7 +80,40 @@ bool ReadU64(u64 addr, u64* out) {
 }
 
 bool ResolveChain(const SR::Chain& c, u64* out, std::string* why) {
-    return SR::Resolve(c, &ModuleBase, &ReadU64, out, why);
+    if (M0::FightRoot::HasPrefix(c.module, c.base, c.hops)) {
+        // The fight-clock chains: the owner object comes from the validated finder, not the
+        // history-dependent fixed path (stale in fight 2).
+        VAddr owner = 0;
+        if (!M0::FightOwner(&owner)) {
+            if (why) {
+                *why = "fight clock owner not found";
+            }
+            return false;
+        }
+        u64 cur = owner + c.hops[4];
+        for (size_t i = 5; i < c.hops.size(); ++i) {
+            u64 ptr = 0;
+            if (!ReadU64(cur, &ptr) || ptr == 0) {
+                if (why) {
+                    *why = fmt::format("zero or unreadable pointer at hop {} ({:#x})", i + 1, cur);
+                }
+                return false;
+            }
+            cur = ptr + c.hops[i];
+        }
+        *out = cur + static_cast<u64>(c.adjust);
+    } else if (!SR::Resolve(c, &ModuleBase, &ReadU64, out, why)) {
+        return false;
+    }
+    // The last hop's pointer is not read through: a stale one must not count as resolved (a region
+    // over host memory, or a require entry met by garbage).
+    if (!M0::InGuestSpace(*out, 1)) {
+        if (why) {
+            *why = fmt::format("resolves outside the guest address space ({:#x})", *out);
+        }
+        return false;
+    }
+    return true;
 }
 
 // Host-readable runs of [start, end): committed, not guard / no-access. Never touches the pages.
@@ -177,6 +213,13 @@ void AddWritableMappings(RegionLoad& rl) {
             exec += len;
             continue;
         }
+        if (r.stack) {
+            // Every thread stack mapping, also the cached stacks of threads that already exited: a
+            // thread that exits on one copy a few frames before the other otherwise turned its stack
+            // into one more "heap" region on that copy only (run 20261204-165922: 45 vs 44 regions).
+            stack += len;
+            continue;
+        }
         u64 kept = 0, readable = 0;
         for (const SR::Range& p : SR::Subtract({r.start, r.end}, stacks)) {
             kept += p.end - p.start;
@@ -199,6 +242,18 @@ void AddWritableMappings(RegionLoad& rl) {
 }
 
 } // namespace
+
+namespace {
+std::atomic<bool> g_clock_proven{false};
+std::atomic<bool> g_clock_motion{false};
+std::atomic<bool> g_clock_hinted{false}; // never set (synctest): the require entries work as before
+} // namespace
+
+void SetFightClockHint(bool proven, bool motion) {
+    g_clock_proven.store(proven, std::memory_order_relaxed);
+    g_clock_motion.store(motion, std::memory_order_relaxed);
+    g_clock_hinted.store(true, std::memory_order_relaxed);
+}
 
 bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64* addr, u64* size) {
     auto* s = static_cast<RegionLoad*>(ctx);
@@ -251,8 +306,19 @@ bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64*
         return false;
     case SR::KindType::Require:
     case SR::KindType::RequireNonzero: {
+        const bool clock_chain = g_clock_hinted.load(std::memory_order_relaxed) &&
+                                 M0::FightRoot::HasPrefix(k.chain.module, k.chain.base, k.chain.hops);
+        const bool proven = g_clock_proven.load(std::memory_order_relaxed);
+        const bool motion = g_clock_motion.load(std::memory_order_relaxed);
         u64 at = 0;
         if (!ResolveChain(k.chain, &at, &why)) {
+            if (clock_chain && motion) {
+                // No fight clock found (a path this game version keeps elsewhere in this fight): the
+                // fighters' motion stands in. Logged at the configuration.
+                s->clock_fallback = true;
+                *size = 0;
+                return true;
+            }
             s->pending = true;
             s->note = std::string(name) + ": " + why;
             return false;
@@ -265,6 +331,14 @@ bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64*
                 s->note = fmt::format("{}: u32 at {:#x} is 0", name, at);
                 return false;
             }
+        }
+        if (clock_chain && !proven) {
+            if (!motion) {
+                s->pending = true;
+                s->note = std::string(name) + ": fight clock not counting yet";
+                return false;
+            }
+            s->clock_fallback = true;
         }
         *size = 0;
         return true;
@@ -340,7 +414,8 @@ bool FightRead(u64 addr, void* dst, size_t n) {
         return false;
     }
     // A stale chain (fight 1's objects freed while fight 2 loads) can point at host memory, which
-    // differs between the two copies: only guest addresses count, everything else is unresolved.
+    // differs between the two copies: only guest addresses count (M0::InGuestSpace, the reserved
+    // regions themselves, not their bounding box), everything else is unresolved.
     if (!M0::InGuestSpace(addr, n)) {
         return false;
     }
@@ -366,7 +441,11 @@ bool FightRead(u64 addr, void* dst, size_t n) {
         tl_readable.push_back({lo, lo + mbi.RegionSize});
     }
 #endif
-    std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
+    // The range was readable when cached; a loader thread can unmap it before the copy.
+    if (!M0::SafeCopy(dst, reinterpret_cast<const void*>(addr), n)) {
+        tl_readable.clear();
+        return false;
+    }
     return true;
 }
 
@@ -379,7 +458,21 @@ bool ItemAddress(const Net::SyncItem& it, u64* a) {
     g.module_base = &FightModuleBase;
     g.read = &FightRead;
     Net::Chain c;
-    return Net::ParseChain(it.chain, c) && Net::ResolveChain(c, g, *a);
+    if (!Net::ParseChain(it.chain, c)) {
+        return false;
+    }
+    if (M0::FightRoot::HasPrefix(c.module, c.base, c.offsets)) {
+        // "timer" / "grng": through the validated fight-clock owner (fight_root.h).
+        VAddr owner = 0;
+        if (!M0::FightOwner(&owner)) {
+            return false;
+        }
+        Net::Chain rest;
+        rest.base = owner + c.offsets[4];
+        rest.offsets.assign(c.offsets.begin() + 5, c.offsets.end());
+        return Net::ResolveChain(rest, g, *a);
+    }
+    return Net::ResolveChain(c, g, *a);
 }
 
 } // namespace

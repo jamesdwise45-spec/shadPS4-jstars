@@ -283,6 +283,10 @@ public:
     VAddr MaxOffset() const {
         return m_max_offset;
     }
+    // jstars: the regions reserved for the guest (fixed after Init); M0::InGuestSpace caches them.
+    const boost::icl::interval_set<VAddr>& UsableRegions() const {
+        return m_usable_regions;
+    }
 
     u32 SdkVersion() const {
         return m_sdk_version;

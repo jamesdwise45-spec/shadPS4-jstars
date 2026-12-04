@@ -12,6 +12,7 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/signals.h"
 #include "emulator.h"
+#include "jstars/m0/safe_copy.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -130,6 +131,12 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
 
     if (handled) {
         return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    // jstars: a fault-tolerant host-view copy of guest memory (M0::SafeCopy) is running on this
+    // thread and its page went away: its own __except takes it (not the guest, not a crash).
+    if (code == EXCEPTION_ACCESS_VIOLATION && JStars::M0::SafeCopyActive()) {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 
     if (guest_info._si_signo != 0) {
