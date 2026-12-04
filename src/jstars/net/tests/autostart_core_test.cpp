@@ -39,6 +39,8 @@ struct ToyOptions {
     bool menu_wraps = false;
     int menu_items = 7;
     bool start_cursor_1 = false; // main menu opens with the cursor on item 1 (remembered cursor)
+    int save_deaf = 0;           // save screen: reads ready, but presses before this many boundaries are lost
+                                 // (the "loaded" dialog comes up later; pair 20261204-123010)
 };
 
 struct Toy {
@@ -123,7 +125,7 @@ struct Toy {
             if (Ready() && (e1 & kCross)) Load(S::Save);
             break;
         case S::Save:
-            if (Ready() && (e1 & kCross)) Load(S::Menu);
+            if (Ready() && t >= o.save_deaf && (e1 & kCross)) Load(S::Menu);
             break;
         case S::Menu:
             if (!Ready()) break;
@@ -310,6 +312,40 @@ void TestProbeJoin() {
     CHECK(lost.done_at > 0, "joined probe: done");
 }
 
+void TestSaveRetry() {
+    // The save screen takes its press late: the short save retry gets through sooner than the general one, and the
+    // repeat never reaches the main menu (no press while it fades in, never off the route).
+    ToyOptions o;
+    o.save_deaf = 100;
+    const Result fast = Run(o, true, true);
+    ExpectCharsel(fast, "save takes input late");
+    CHECK(fast.presses_not_ready == 0 && fast.other_visits == 0, "save repeat stays on the save screen (%d, %d)",
+          fast.presses_not_ready, fast.other_visits);
+    Tuning slow_t;
+    slow_t.retry_save = slow_t.retry;
+    const Result slow = Run(o, true, true, 4, 20000, slow_t);
+    ExpectCharsel(slow, "save takes input late, general retry");
+    CHECK(fast.done_at + 60 <= slow.done_at, "save retry saves time (%llu vs %llu)",
+          static_cast<unsigned long long>(fast.done_at), static_cast<unsigned long long>(slow.done_at));
+    // a save screen that takes the first press: no repeat at all
+    const Result first = Run(ToyOptions{}, true, true);
+    ExpectCharsel(first, "save takes the first press");
+    CHECK(first.history.find("save load menu") != std::string::npos, "one save visit (%s)", first.history.c_str());
+    // longer fades and the link's delays (up to 8 boundaries = 4 frames; the tester profile caps it at 2 frames)
+    // still never press on a fading screen. (At 16 boundaries one press lands on a fading screen with the old
+    // tuning as well: the route's press reaches the game after the screen it was meant for.)
+    for (int delay : {0, 4, 8}) {
+        ToyOptions d = o;
+        d.fade = 60;
+        const Result r = Run(d, true, true, delay);
+        char what[64];
+        std::snprintf(what, sizeof(what), "save deaf, fade 60, delay=%d", delay);
+        ExpectCharsel(r, what);
+        CHECK(r.presses_not_ready == 0 && r.other_visits == 0, "%s: clean (%d, %d, %s)", what, r.presses_not_ready,
+              r.other_visits, r.history.c_str());
+    }
+}
+
 void TestProbeTimeout() {
     ToyOptions o;
     o.logos = 100000; // never leaves the logos
@@ -359,6 +395,7 @@ int main(int argc, char** argv) {
     TestProbeLostPress();
     TestProbeCursor();
     TestProbeJoin();
+    TestSaveRetry();
     TestProbeTimeout();
     TestTimeline();
     TestFinishedIsQuiet();
