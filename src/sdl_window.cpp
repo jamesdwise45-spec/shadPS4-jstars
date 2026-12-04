@@ -27,6 +27,7 @@
 #include "input/controller.h"
 #include "input/input_handler.h"
 #include "input/input_mouse.h"
+#include "input/late_input.h"
 #include "sdl_window.h"
 #include "video_core/renderdoc.h"
 
@@ -188,6 +189,8 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     if (EmulatorSettings.IsBackgroundControllerInput()) {
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     }
+    // JSTARS_LATE_INPUT=1: gamepad buttons/axes are sampled at the pad read, not applied from events here.
+    Input::LateInput::ConfigureEvents();
 }
 
 WindowSDL::~WindowSDL() = default;
@@ -208,6 +211,7 @@ void WindowSDL::WaitEvent() {
     if (!SDL_WaitEvent(&event)) {
         return;
     }
+    Input::LateInput::LogHostEvent(event); // JSTARS_INPUT_EDGE_LOG only
 
     if (Libraries::Mouse::PushSDLEvent(event) || Libraries::Keyboard::PushSDLEvent(event)) {
         return;
@@ -299,7 +303,8 @@ void WindowSDL::WaitEvent() {
                                        Input::ToggleMouseModeTo(Input::MouseMode::Touchpad));
         SDL_SetWindowRelativeMouseMode(this->GetSDLWindow(), false);
         break;
-    case SDL_EVENT_ADD_VIRTUAL_USER:
+    case SDL_EVENT_ADD_VIRTUAL_USER: {
+        std::lock_guard input_lock{Input::InputLock()};
         for (int i = 0; i < 4; i++) {
             if (controllers[i]->user_id == -1) {
                 auto u = UserManagement.GetUserByPlayerIndex(i + 1);
@@ -313,8 +318,10 @@ void WindowSDL::WaitEvent() {
             }
         }
         break;
-    case SDL_EVENT_REMOVE_VIRTUAL_USER:
+    }
+    case SDL_EVENT_REMOVE_VIRTUAL_USER: {
         LOG_INFO(Input, "Remove user");
+        std::lock_guard input_lock{Input::InputLock()};
         for (int i = 3; i >= 0; i--) {
             if (controllers[i]->user_id != -1) {
                 UserManagement.LogoutUser(UserManagement.GetUserByID(controllers[i]->user_id));
@@ -324,6 +331,7 @@ void WindowSDL::WaitEvent() {
             }
         }
         break;
+    }
     case SDL_EVENT_RDOC_CAPTURE:
         if (VideoCore::IsRenderDocLoaded()) {
             VideoCore::TriggerCapture();
@@ -340,8 +348,11 @@ void WindowSDL::WaitEvent() {
 }
 
 void WindowSDL::InitTimers() {
-    for (int i = 0; i < 4; ++i) {
-        SDL_AddTimer(4, &PollController, controllers[i]);
+    // Late input refreshes each controller at the pad read instead (GameController::RefreshForRead).
+    if (!Input::LateInput::Enabled()) {
+        for (int i = 0; i < 4; ++i) {
+            SDL_AddTimer(4, &PollController, controllers[i]);
+        }
     }
     SDL_AddTimer(33, Input::MousePolling, (void*)controllers[0]);
 }
@@ -380,6 +391,7 @@ Uint32 wheelOffCallback(void* og_event, Uint32 timer_id, Uint32 interval) {
 
 void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
     using Libraries::Pad::OrbisPadButtonDataOffset;
+    std::lock_guard input_lock{Input::InputLock()};
 
     // get the event's id, if it's keyup or keydown
     const bool input_down = event->type == SDL_EVENT_KEY_DOWN ||
@@ -403,6 +415,7 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
 }
 
 void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
+    std::lock_guard input_lock{Input::InputLock()};
     bool input_down = event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION ||
                       event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
     Input::InputEvent input_event = Input::InputBinding::GetInputEventFromSDLEvent(*event);
@@ -447,6 +460,10 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
         return;
     default:
         break;
+    }
+
+    if (Input::LateInput::EdgeLogEnabled()) {
+        Input::LateInput::LogAppliedEvent(input_event.input.gamepad_id - 1, *event);
     }
 
     // add/remove it from the list
