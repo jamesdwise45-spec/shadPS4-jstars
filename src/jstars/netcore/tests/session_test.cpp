@@ -506,6 +506,69 @@ static void SpectatorTest() {
     RESULT("spectator_frames_checked", "%d", r.spectator_compared);
 }
 
+// A misprediction found by Poll() between frames is only acted on at the next AdvanceFrame:
+// CorrectionPending() must say so, also when every frame is already confirmed (the resim link's
+// Draining phase leaves only when nothing is pending; review of 3202862, #1).
+static void CorrectionTests() {
+    std::printf("-- correction pending between frames\n");
+    SimNetwork net(23);
+    const int a = net.AddEndpoint(), b = net.AddEndpoint();
+    net.SetAllLinks(Harness::Link(60, 5, 0.02));
+    SessionConfig c;
+    c.num_players = 2;
+    c.num_peers = 2;
+    c.session_id = 9;
+    c.peers[0] = {a, 1};
+    c.peers[1] = {b, 2};
+    c.initial_delay = 0;
+    SessionConfig c0 = c, c1 = c;
+    c1.local_peer = 1;
+    Session s0(c0, net.Endpoint(a)), s1(c1, net.Endpoint(b));
+    ToyGame::Game g0, g1;
+    ToyGame::InputGen i0(3), i1(4);
+    std::vector<Request> rq;
+    int pending_seen = 0, pending_all_confirmed = 0, pending_then_load = 0, pending_left = 0;
+    bool was_pending = false;
+    for (int64_t t = 0; t < 20'000'000; t += 1000) {
+        net.SetNow(t);
+        auto step = [&](Session& s, ToyGame::Game& g, ToyGame::InputGen& ig, int player, bool watch) {
+            rq.clear();
+            if (t % kTickUs < 1000) {
+                s.AddLocalInput(player, ig.Next());
+                s.AdvanceFrame(t, rq);
+                if (watch && was_pending) {
+                    bool load = false;
+                    for (const Request& q : rq)
+                        load = load || q.kind == RequestKind::Load;
+                    pending_then_load += load ? 1 : 0;
+                    pending_left += s.CorrectionPending() ? 1 : 0;
+                    was_pending = false;
+                }
+            } else {
+                s.Poll(t);
+                if (watch && s.CorrectionPending() && !was_pending) {
+                    was_pending = true;
+                    ++pending_seen;
+                    const Frame conf = s.ConfirmedFrame();
+                    if (conf != kFrameMax && conf + 1 >= s.CurrentFrame())
+                        ++pending_all_confirmed;
+                }
+            }
+            ToyGame::Execute(g, rq, [&](Frame f, uint64_t v, const uint64_t*, int) { s.SetChecksum(f, v); });
+        };
+        step(s0, g0, i0, 0, true);
+        step(s1, g1, i1, 1, false);
+    }
+    CHECK(pending_seen > 10, "Poll found mispredictions between frames (%d)", pending_seen);
+    CHECK(pending_all_confirmed > 0,
+          "some were found with every frame already confirmed (%d): the drain must not end there",
+          pending_all_confirmed);
+    CHECK(pending_then_load == pending_seen, "every pending correction rewound at the next frame (%d of %d)",
+          pending_then_load, pending_seen);
+    CHECK(pending_left == 0, "nothing pending after that frame (%d)", pending_left);
+    RESULT("corrections_found_between_frames", "%d", pending_seen);
+}
+
 int main(int argc, char** argv) {
     Check::Init(argc, argv);
     std::string only = argc > 2 && std::string(argv[1]) == "--only" ? argv[2] : "";
@@ -524,6 +587,8 @@ int main(int argc, char** argv) {
         DesyncTests();
     if (want("leave"))
         LeaveTests();
+    if (want("correction"))
+        CorrectionTests();
     if (want("spectator"))
         SpectatorTest();
     if (want("matrix"))

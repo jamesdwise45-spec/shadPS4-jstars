@@ -131,6 +131,8 @@ public:
     /// The inputs of the frame the guest runs now.
     const Netcore::InputFrame& CurrentInputs() const { return current_; }
     bool CurrentResim() const { return current_resim_; }
+    /// No session request (save, load, run) is queued for later boundaries.
+    bool Idle() const { return queue_.empty(); }
 
     /// Plain words for a snapshot refusal ("a game thread was still running ...").
     static std::string RefusalText(Snapshot::Status s);

@@ -118,6 +118,24 @@ bool Tsc(uint64_t initial_tsc, uint64_t tsc_freq, uint64_t& out) {
 }
 
 
+std::atomic<uint64_t> g_real_mono{0};
+std::atomic<uint64_t> g_real_mono_frame{0};
+
+void NoteRealMonotonicRead() {
+    if (On() && tl_main) {
+        g_real_mono.fetch_add(1, std::memory_order_relaxed);
+        g_real_mono_frame.store(g_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+}
+
+uint64_t RealMonotonicReads() {
+    return g_real_mono.load(std::memory_order_relaxed);
+}
+
+uint64_t LastRealMonotonicFrame() {
+    return g_real_mono_frame.load(std::memory_order_relaxed);
+}
+
 uint64_t DeterministicReads() {
     return g_reads.load(std::memory_order_relaxed);
 }

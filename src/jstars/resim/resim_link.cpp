@@ -130,8 +130,17 @@ struct State {
     // ownership: which fighter each player's stick moves (finalized frames only)
     std::array<OwnRec, kOwnRing> own{};
     Netcore::Frame own_done = -1;
-    std::array<std::array<double, kFighters>, 2> moved{};
-    std::array<u64, 2> solo_frames{};
+    std::array<std::array<double, kFighters>, 3> moved{}; // [2]: frames where nobody holds the stick
+    std::array<u64, 3> solo_frames{};
+    // JSTARS_NETPLAY_RESIM_ITEMLOG=A-B: the per-item fight-state hashes of every checksum taken while
+    // the newest run frame is in A..B (to compare the two copies' logs after a mismatch)
+    u64 itemlog_from = 1, itemlog_to = 0;
+    Netcore::Frame last_run = Netcore::kNoFrame;
+    bool last_resim = false;
+    // which player's pad each run frame read (frame % kOwnRing)
+    std::array<Netcore::Frame, kOwnRing> reader_frame{};
+    std::array<s8, kOwnRing> reader{};
+    u64 reader_fixups = 0;
     u64 hashed_live = 0; // checksums with at least one fight item resolved
 };
 
@@ -254,6 +263,8 @@ Status OnSave(State& s, Snapshot::Frame frame, const Snapshot::Quiescence::Token
 }
 
 Status OnLoad(State& s, Snapshot::Frame frame) {
+    // Everything that can refuse runs before anything is written: a refused load leaves memory as
+    // it was (the session's contract), so the match stops cleanly instead of running on half-rewound.
     const FrameSide* fs = nullptr;
     for (const auto& x : s.side) {
         if (x.frame == frame) {
@@ -263,6 +274,14 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
     if (fs == nullptr) {
         LOG_ERROR(Lib_Pad, "jstars resim: no side state (clock, stacks) for frame {}", frame);
         return Status::FrameNotSaved;
+    }
+    // The region set and the GPU-mapped ranges were resolved at Configure: a guest map, unmap or
+    // protect since then can leave saved bytes pointing at memory that moved (the 30-frame check in
+    // the Resim phase only stops prediction; loads must not wait for it).
+    if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
+        LOG_ERROR(Lib_Pad, "jstars resim: rewind to frame {} refused: guest mappings changed since configure ({})",
+                  frame, Park::EventDiff(s.ev_config, Park::Events(), false));
+        return Status::BadRegion;
     }
     // Parked stacks: every one that differs from the saved frame goes back (same slot and call
     // site, else refused before memory is touched).
@@ -282,11 +301,8 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
         }
         todo.push_back(p.get());
     }
-    for (const SavedStack* p : todo) {
-        std::memcpy(reinterpret_cast<void*>(p->lo), p->bytes.data(), p->bytes.size());
-        ++s.stacks_restored;
-    }
-    if (s.gpu && s.opt.gpu && s.gpu->Armed()) {
+    const bool gpu = s.gpu && s.opt.gpu && s.gpu->Armed();
+    if (gpu) {
         const auto t0 = std::chrono::steady_clock::now();
         bool idle = liverpool == nullptr || liverpool->IsGpuIdle();
         while (!idle && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(200)) {
@@ -296,17 +312,27 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
         if (!idle) {
             ++s.gpu_idle_timeouts;
         }
-        s.gpu_peak = std::max<u64>(s.gpu_peak, s.gpu->PagesSince(static_cast<u64>(frame)));
-        Snapshot::CowJournal::RestoreResult rr;
-        if (!s.gpu->RestoreToEpoch(static_cast<u64>(frame), false, &rr)) {
+        if (!s.gpu->CanRestore(static_cast<u64>(frame))) {
             LOG_ERROR(Lib_Pad,
                       "jstars resim: rewind to frame {}: GPU-mapped memory cannot go back (no epoch, or the "
                       "pre-image store was full)",
                       frame);
             return Status::FrameNotSaved;
         }
+        // The only write that can still fail (a GPU-thread page dropped since the check): first.
+        s.gpu_peak = std::max<u64>(s.gpu_peak, s.gpu->PagesSince(static_cast<u64>(frame)));
+        Snapshot::CowJournal::RestoreResult rr;
+        if (!s.gpu->RestoreToEpoch(static_cast<u64>(frame), false, &rr)) {
+            LOG_ERROR(Lib_Pad, "jstars resim: rewind to frame {}: GPU-mapped memory changed during the check",
+                      frame);
+            return Status::FrameNotSaved;
+        }
         s.gpu_restored += rr.restored;
         s.gpu_skipped_other += rr.skipped_other;
+    }
+    for (const SavedStack* p : todo) {
+        std::memcpy(reinterpret_cast<void*>(p->lo), p->bytes.data(), p->bytes.size());
+        ++s.stacks_restored;
     }
     Net::DetTime::RestoreMain(fs->clock);
     while (!s.side.empty() && s.side.back().frame > frame) {
@@ -406,29 +432,43 @@ void RecordOwn(State& s, Netcore::Frame frame, const Netcore::InputFrame& inputs
     }
 }
 
+std::string OwnText(const State& s, int p);
+
+void ScoreOwnFrame(State& s, Netcore::Frame f) {
+    const OwnRec& a = s.own[size_t(f % kOwnRing)];
+    const OwnRec& b = s.own[size_t((f + 1) % kOwnRing)];
+    if (a.frame != f || b.frame != f + 1) {
+        return;
+    }
+    const bool h0 = StickHeld(a.inputs[0]), h1 = StickHeld(a.inputs[1]);
+    if (h0 && h1) {
+        return;
+    }
+    const int p = h0 ? 0 : (h1 ? 1 : 2);
+    ++s.solo_frames[size_t(p)];
+    for (int i = 0; i < kFighters; ++i) {
+        if ((a.valid & b.valid & (1u << i)) == 0) {
+            continue;
+        }
+        s.moved[size_t(p)][size_t(i)] += std::hypot(b.pos[size_t(i * 2)] - a.pos[size_t(i * 2)],
+                                                    b.pos[size_t(i * 2 + 1)] - a.pos[size_t(i * 2 + 1)]);
+    }
+}
+
 // Frames up to `finalized` ran for the last time with confirmed inputs: the movement over frame f is
-// pos(start of f+1) - pos(start of f), credited to the one player holding the stick alone.
+// pos(start of f+1) - pos(start of f), credited to the one player holding the stick alone. Every
+// 1800 final frames the totals are logged with the frame number, so both PCs' lines compare 1:1.
 void ScoreOwn(State& s, Netcore::Frame finalized) {
     for (Netcore::Frame f = std::max<Netcore::Frame>(s.own_done + 1, finalized - kOwnRing + 2); f <= finalized;
          ++f) {
-        const OwnRec& a = s.own[size_t(f % kOwnRing)];
-        const OwnRec& b = s.own[size_t((f + 1) % kOwnRing)];
         s.own_done = f;
-        if (a.frame != f || b.frame != f + 1) {
-            continue;
-        }
-        const bool h0 = StickHeld(a.inputs[0]), h1 = StickHeld(a.inputs[1]);
-        if (h0 == h1) {
-            continue;
-        }
-        const int p = h0 ? 0 : 1;
-        ++s.solo_frames[size_t(p)];
-        for (int i = 0; i < kFighters; ++i) {
-            if ((a.valid & b.valid & (1u << i)) == 0) {
-                continue;
-            }
-            s.moved[size_t(p)][size_t(i)] += std::hypot(b.pos[size_t(i * 2)] - a.pos[size_t(i * 2)],
-                                                        b.pos[size_t(i * 2 + 1)] - a.pos[size_t(i * 2 + 1)]);
+        ScoreOwnFrame(s, f);
+        if (f % 1800 == 0 && s.solo_frames[0] + s.solo_frames[1] + s.solo_frames[2] != 0) {
+            LOG_INFO(Lib_Pad,
+                     "jstars resim: ownership at final frame {}: player 1 alone {} frames moved {}; player 2 "
+                     "alone {} frames moved {}; no stick {} frames moved {}",
+                     f, s.solo_frames[0], OwnText(s, 0), s.solo_frames[1], OwnText(s, 1), s.solo_frames[2],
+                     OwnText(s, 2));
         }
     }
 }
@@ -472,14 +512,15 @@ void LogStats(State& s, bool force) {
                  "jstars resim: rewind parts: {} saves with settled threads, {} not settled; {} stack copies ({} "
                  "KiB), {} stacks restored; GPU-mapped pages "
                  "restored {} (GPU-thread pages kept {}), peak {} pages since a saved frame, {} GPU idle timeouts; "
-                 "{} configurations, {} drains",
+                 "{} configurations, {} drains; {} resumed reads fed the saved frame's player",
                  s.settled_saves, s.unsettled_saves, s.stack_copies, s.stack_bytes >> 10, s.stacks_restored,
                  s.gpu_restored, s.gpu_skipped_other,
-                 s.gpu_peak, s.gpu_idle_timeouts, s.configs, s.drains);
+                 s.gpu_peak, s.gpu_idle_timeouts, s.configs, s.drains, s.reader_fixups);
         LOG_INFO(Lib_Pad,
                  "jstars resim: ownership (final frames with one stick held): player 1 alone {} frames moved "
-                 "{}; player 2 alone {} frames moved {}",
-                 s.solo_frames[0], OwnText(s, 0), s.solo_frames[1], OwnText(s, 1));
+                 "{}; player 2 alone {} frames moved {}; no stick {} frames moved {}",
+                 s.solo_frames[0], OwnText(s, 0), s.solo_frames[1], OwnText(s, 1), s.solo_frames[2],
+                 OwnText(s, 2));
     }
 }
 
@@ -536,7 +577,10 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
     }
     case Phase::Draining: {
         Net::GameLink::ResimNetInfo n;
-        if (Net::GameLink::ResimNet(&n) && n.confirmed != Netcore::kFrameMax && n.confirmed + 1 >= n.current) {
+        // Leave only when nothing can still rewind: every frame confirmed, no misprediction waiting
+        // for its resim (the keepalive poll can find one between boundaries), and no queued request.
+        if (Net::GameLink::ResimNet(&n) && n.confirmed != Netcore::kFrameMax && n.confirmed + 1 >= n.current &&
+            !n.correction_pending && s.driver && s.driver->Idle()) {
             if (s.gpu) {
                 s.gpu->Disarm();
             }
@@ -572,6 +616,15 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
         // The cross-PC check: the fight-state items (equal on both PCs; all zero before the fight).
         s.driver->SetStateHash([&s](std::vector<uint64_t>& out) {
             out = Rewind::FightHashes();
+            if (s.last_run != Netcore::kNoFrame && u64(s.last_run) >= s.itemlog_from &&
+                u64(s.last_run) <= s.itemlog_to) {
+                std::string hs;
+                for (const u64 h : out) {
+                    hs += fmt::format(" {:016x}", h);
+                }
+                LOG_INFO(Lib_Pad, "jstars resim: itemlog run {}{}:{}", s.last_run, s.last_resim ? " re-run" : "",
+                         hs);
+            }
             for (const u64 h : out) {
                 if (h != 0) {
                     ++s.hashed_live;
@@ -582,6 +635,16 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
         });
         Net::GameLink::SetPredictionLimit(0);
         s.list_ok = LoadList(s);
+        s.reader_frame.fill(Netcore::kNoFrame);
+        if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_ITEMLOG"); v != nullptr && *v != '\0') {
+            const std::string t(v);
+            const size_t dash = t.find('-');
+            s.itemlog_from = std::strtoull(t.c_str(), nullptr, 10);
+            s.itemlog_to =
+                dash == std::string::npos ? s.itemlog_from : std::strtoull(t.c_str() + dash + 1, nullptr, 10);
+            LOG_INFO(Lib_Pad, "jstars resim: item hashes logged for run frames {}-{}", s.itemlog_from,
+                     s.itemlog_to);
+        }
         s.phase = Phase::Lockstep;
         s.fps_t0 = std::chrono::steady_clock::now();
         LOG_INFO(Lib_Pad, "jstars resim: lockstep until the fight state resolves (window {}, present gate {})",
@@ -614,13 +677,31 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
         switch (r.kind) {
         case Driver::Kind::Run: {
             Net::GameLink::OnResimRun(r.frame, r.resim, s.phase != Phase::Lockstep);
+            s.last_run = r.frame;
+            s.last_resim = r.resim;
             Net::GameLink::SetFrameInputs(r.inputs);
             // This call's buffer and sample count, also when the thunk resumes an earlier
             // frame's pad read (the guest reads the same buffer at the same stack position).
             auto* data = reinterpret_cast<Libraries::Pad::OrbisPadData*>(Snapshot::BoundaryPadData(f));
             const int count = Snapshot::BoundaryPadSamples(f);
-            if (player == 0 || player == 1) {
-                Net::GameLink::ApplyInput(r.inputs[player], data, count);
+            // Whose pad this frame's read is: remembered from the frame's first run. After a rewind the
+            // thunk resumes the saved frame's read, which can be the other handle than the read that
+            // found the late input (2P: handle 1 and handle 2 are alternate frames, so an odd depth).
+            int reader = player;
+            {
+                const size_t k = size_t(u64(r.frame) % kOwnRing);
+                if (s.reader_frame[k] == r.frame) {
+                    reader = s.reader[k];
+                    if (reader != player) {
+                        ++s.reader_fixups;
+                    }
+                } else {
+                    s.reader_frame[k] = r.frame;
+                    s.reader[k] = s8(player);
+                }
+            }
+            if (reader == 0 || reader == 1) {
+                Net::GameLink::ApplyInput(r.inputs[reader], data, count);
             }
             if (s.phase != Phase::Lockstep || s.hashed_live != 0) {
                 RecordOwn(s, r.frame, r.inputs);

@@ -133,6 +133,8 @@ public:
     Frame ConfirmedFrame() const;
     // Last frame whose checksum is final (confirmed and checksummed).
     Frame FinalizedFrame() const { return last_final_; }
+    // A misprediction was found and its resim has not been requested yet (next AdvanceFrame).
+    bool CorrectionPending() const { return first_incorrect_ != kFrameMax; }
     bool ConfirmedInput(Frame f, int player, Input8& out) const;
     int InputDelay() const { return delay_; }
     int NumPlayers() const { return cfg_.num_players; }

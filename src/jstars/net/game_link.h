@@ -79,6 +79,7 @@ struct ResimNetInfo {
     Netcore::Frame agreed = Netcore::kNoFrame;
     u64 checkpoints_agreed = 0, predicted = 0, mispredicted = 0, resims = 0;
     int max_depth = 0, delay = 0, limit = 0;
+    bool correction_pending = false; // a misprediction waits for its resim (next frame)
     double rtt_ms = 0;
 };
 bool ResimNet(ResimNetInfo* out);

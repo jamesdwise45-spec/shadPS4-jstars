@@ -400,6 +400,43 @@ std::vector<u64> FightHashes() {
     return out;
 }
 
+std::vector<ItemRange> FightItemRanges(u64 object_bytes) {
+    BeginReads();
+    std::vector<ItemRange> out;
+    for (const auto& it : FightItems()) {
+        Net::Chain c;
+        if (!Net::ParseChain(it.chain, c)) {
+            continue;
+        }
+        u64 cur = c.base;
+        if (!c.module.empty()) {
+            u64 base = 0;
+            if (!ModuleBase(c.module, &base)) {
+                continue;
+            }
+            cur += base;
+        }
+        // Same walk as Net::ResolveChain: each hop reads a pointer at cur, then adds the offset.
+        std::vector<ItemRange> hops;
+        bool ok = true;
+        for (size_t h = 0; h < c.offsets.size(); ++h) {
+            u64 p = 0;
+            if (!FightRead(cur, &p, sizeof p) || p == 0) {
+                ok = false;
+                break;
+            }
+            hops.push_back({it.name + ".o" + std::to_string(h), p, object_bytes});
+            cur = p + c.offsets[h];
+        }
+        if (!ok) {
+            continue;
+        }
+        out.insert(out.end(), hops.begin(), hops.end());
+        out.push_back({it.name, cur, it.size});
+    }
+    return out;
+}
+
 std::string FightDiff(const std::vector<u64>& a, const std::vector<u64>& b) {
     std::string out;
     const auto& items = FightItems();

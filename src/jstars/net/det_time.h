@@ -87,6 +87,11 @@ uint64_t FrameTimeUs();
 bool ProcessTimeUs(uint64_t real_us, uint64_t& out);
 bool Tsc(uint64_t initial_tsc, uint64_t tsc_freq, uint64_t& out);
 uint64_t DeterministicReads(); // reads answered from the frame clock (all kinds)
+/// Main-thread monotonic/uptime clock_gettime reads (answered with real time, not the frame clock):
+/// a resim re-run would see other values than its first run. Counted to see whether the game reads it.
+void NoteRealMonotonicRead();
+uint64_t RealMonotonicReads();
+uint64_t LastRealMonotonicFrame(); // frame counter at the newest such read
 uint32_t BaseMoves();
 
 // ---- wall clock (date and time of day) under netplay ----

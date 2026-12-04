@@ -54,6 +54,16 @@ std::vector<u64> FightHashes();
 std::string FightDiff(const std::vector<u64>& a, const std::vector<u64>& b);
 size_t FightItemCount();
 
+/// Guest ranges behind the fight-state items, for the divergence finder: every object a chain
+/// passes through (`object_bytes` from the pointer it read) and the item block itself. Items that
+/// do not resolve are left out. Main thread, at a boundary.
+struct ItemRange {
+    std::string name; // "<item>" for the block, "<item>.o<hop>" for an object on the way
+    u64 addr = 0;
+    u64 size = 0;
+};
+std::vector<ItemRange> FightItemRanges(u64 object_bytes);
+
 /// Starts a batch of fight-state reads (forgets the cached readable ranges). FightHashes() calls it.
 void BeginReads();
 /// Fighter i's position (transform x, z) from the fight-state items; false when not resolvable.

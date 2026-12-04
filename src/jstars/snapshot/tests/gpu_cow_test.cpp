@@ -310,6 +310,33 @@ void EpochsOnMemory() {
         }
         small.NewEpoch(2);
         CHECK(!small.RestoreToEpoch(1, true, nullptr));
+        CHECK(!small.CanRestore(1));
+        small.Disarm();
+    }
+    // A page dropped when the store was full is write-protected again at the next epoch: its
+    // writes in later epochs are journaled, so a restore to such an epoch is exact (review #2).
+    {
+        CowJournal small(arb, 16 << 10); // 4 pages
+        g_journal = &small;
+        const size_t n = 12;
+        small.ArmEpochs({{g_lo, g_lo + n * P}}, 1);
+        for (size_t p = 0; p < 8; ++p) {
+            mem[p * P + 5] ^= 1; // 4 journaled, 4 dropped
+        }
+        CHECK(small.dropped == 4);
+        small.NewEpoch(2);
+        CHECK(!small.CanRestore(1));
+        CHECK(small.CanRestore(2));
+        small.DiscardEpochsBefore(2); // frees the store (compaction)
+        const std::vector<u8> at2(mem, mem + n * P);
+        for (size_t p = 4; p < 8; ++p) {
+            mem[p * P + 9] ^= 0x5a; // the pages dropped in epoch 1
+        }
+        CHECK(small.dropped == 4);
+        CowJournal::RestoreResult rr;
+        CHECK(small.RestoreToEpoch(2, true, &rr));
+        CHECK(rr.restored == 4);
+        CHECK(std::memcmp(mem, at2.data(), n * P) == 0);
         small.Disarm();
     }
     g_journal = nullptr;

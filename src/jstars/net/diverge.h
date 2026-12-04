@@ -10,7 +10,10 @@
 //   JSTARS_DIVERGE_RANGES=<addr>:<size>[,...]         extra guest ranges (hex or decimal; heap blocks, pools)
 //   JSTARS_DIVERGE_STACK=1                            the main thread's stack from the boundary's stack pointer up
 //                                                     (host frames in it make it noisy; off by default)
-//   JSTARS_DIVERGE_DUMP_FRAME=N[,M,A-B]               raw copy of every range at those frames (dump_<frame>.bin)
+//   JSTARS_DIVERGE_DUMP_FRAME=N[,M,A-B,A-B/S]          raw copy of every range at those frames (dump_<frame>.bin;
+//                                                     A-B/S = every S-th frame from A to B)
+//   JSTARS_DIVERGE_FIGHT=<object bytes>|1             also the heap objects behind the fight-state items
+//                                                     (game_link.cpp: opens once every item resolves)
 //   JSTARS_DIVERGE_FROM=N / JSTARS_DIVERGE_TO=M       hash only frames N..M (default all)
 //
 // Files in the dir:

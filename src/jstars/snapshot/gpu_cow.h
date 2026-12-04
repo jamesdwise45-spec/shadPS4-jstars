@@ -126,6 +126,9 @@ public:
     /// are write-protected again. False (nothing written) when there is no epoch `tag` or a
     /// pre-image was dropped since it began (store full). GPU-thread pages only if include_other.
     bool RestoreToEpoch(u64 tag, bool include_other, RestoreResult* out);
+    /// True when RestoreToEpoch(tag) would succeed now (armed, epoch there, nothing dropped since).
+    /// Lets a caller refuse a rewind before it writes anything else.
+    bool CanRestore(u64 tag) const;
     /// The epochs before `tag` are no longer needed; their store is reused (compacted when half full).
     void DiscardEpochsBefore(u64 tag);
     size_t EpochCount() const {
@@ -167,6 +170,10 @@ private:
     std::vector<Entry> entries;
     std::vector<Epoch> epochs;
     size_t live_start = 0; // entries before this belong to discarded epochs
+    // Pages made writable without a pre-image (store full): write-protected again at the next
+    // epoch, so later epochs journal them (the epochs they were dropped in cannot be restored).
+    std::vector<uintptr_t> dropped_pages;
+    bool restoring = false; // RestoreToEpoch is copying outside the lock: no Compact()
     u8* slab = nullptr;
     size_t slab_committed = 0;
     size_t slab_reserved = 0;
@@ -175,6 +182,10 @@ private:
 /// Whether JSTARS_SYNCTEST asks for gpu=1, or resim netplay is on (JSTARS_NETPLAY with
 /// JSTARS_NETPLAY_WINDOW > 0, unless JSTARS_NETPLAY_RESIM_GPU=0). Read once.
 bool GuestArbiterRequested();
+/// The resim-netplay half of GuestArbiterRequested() from the variables' values: JSTARS_NETPLAY
+/// as GameLink accepts it (host, host:<port>, join:<code>), WINDOW > 0, RESIM_GPU not "0", a
+/// fight-state list (JSTARS_FIGHTSTATE; without it the link never leaves lockstep).
+bool ResimArbiterWanted(const char* netplay, const char* window, const char* resim_gpu, const char* fightstate);
 /// Creates the process-wide arbiter (page manager, before any protection call). Idempotent.
 GuestArbiter* EnableGuestArbiter(GuestArbiter::OsProtectFn os_protect);
 

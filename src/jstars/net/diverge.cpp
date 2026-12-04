@@ -99,9 +99,18 @@ uint64_t HashPage(const uint8_t* p, size_t n, std::span<const Image> images) {
 std::vector<uint32_t> ParseFrames(const std::string& text) {
     std::vector<uint32_t> out;
     for (const std::string& part : Split(text, ',')) {
-        const std::string t = Trim(part);
-        if (t.empty()) {
+        const std::string t0 = Trim(part);
+        if (t0.empty()) {
             continue;
+        }
+        // "A-B/S": every S-th frame from A to B.
+        uint64_t step = 1;
+        std::string t = t0;
+        if (const size_t slash = t.find('/'); slash != std::string::npos) {
+            if (!ParseU64(t.substr(slash + 1), step) || step == 0) {
+                continue;
+            }
+            t = t.substr(0, slash);
         }
         const size_t dash = t.find('-');
         uint64_t a = 0, b = 0;
@@ -114,7 +123,7 @@ std::vector<uint32_t> ParseFrames(const std::string& text) {
         } else if (!ParseU64(t.substr(0, dash), a) || !ParseU64(t.substr(dash + 1), b) || b < a) {
             continue;
         }
-        for (uint64_t f = a; f <= b && out.size() < 10000 && f <= 0xFFFFFFFFull; ++f) {
+        for (uint64_t f = a; f <= b && out.size() < 10000 && f <= 0xFFFFFFFFull; f += step) {
             out.push_back(uint32_t(f));
         }
     }

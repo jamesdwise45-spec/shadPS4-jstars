@@ -41,6 +41,7 @@
 #include "jstars/net/udp_transport.h"
 #include "jstars/mode/mode.h"
 #include "jstars/resim/resim_driver.h"
+#include "jstars/resim/rewind_common.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -633,8 +634,11 @@ void Finish(State& s) {
                  s.agree_timeouts);
     }
     if (DetTime::On()) {
-        LOG_INFO(Lib_Pad, "jstars netplay: frame-derived time reads {}, base moves {}",
-                 DetTime::DeterministicReads(), DetTime::BaseMoves());
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: frame-derived time reads {}, base moves {}; main-thread monotonic "
+                 "clock_gettime reads (real time) {}, newest at frame {}",
+                 DetTime::DeterministicReads(), DetTime::BaseMoves(), DetTime::RealMonotonicReads(),
+                 DetTime::LastRealMonotonicFrame());
     }
     if (DetTime::WallOn()) {
         LOG_INFO(Lib_Pad, "jstars netplay: wall clock reads {} (epoch {} s)", DetTime::WallReads(),
@@ -856,12 +860,37 @@ bool DivergeRead(u64 addr, void* dst, size_t n) {
     return true;
 }
 
-void OpenDiverge(State& s) {
-    s.diverge_tried = true;
+void OpenDiverge(State& s, u64 frame) {
     const char* dir = std::getenv("JSTARS_DIVERGE_DIR");
     if (dir == nullptr || *dir == '\0') {
+        s.diverge_tried = true;
         return;
     }
+    // JSTARS_DIVERGE_FIGHT=<object bytes> (1 = 0x2000): also hash the heap objects behind the fight-state items. The
+    // finder then opens at the first boundary from JSTARS_DIVERGE_FROM on where at least one item resolves.
+    std::vector<Resim::Rewind::ItemRange> fight;
+    if (const char* fv = std::getenv("JSTARS_DIVERGE_FIGHT"); fv != nullptr && *fv != '\0' && fv[0] != '0') {
+        u64 obj = std::strtoull(fv, nullptr, 0);
+        if (obj <= 1) {
+            obj = 0x2000;
+        }
+        u64 from = 0;
+        if (const char* v = std::getenv("JSTARS_DIVERGE_FROM"); v != nullptr) {
+            from = std::strtoull(v, nullptr, 10);
+        }
+        if (frame < from) {
+            return;
+        }
+        fight = Resim::Rewind::FightItemRanges(obj);
+        // Every item's block (not only the RNG and the timer, which exist before the fighters).
+        const size_t blocks = size_t(std::count_if(fight.begin(), fight.end(), [](const auto& r) {
+            return r.name.find(".o") == std::string::npos;
+        }));
+        if (blocks < Resim::Rewind::FightItemCount()) {
+            return;
+        }
+    }
+    s.diverge_tried = true;
     const char* mods = std::getenv("JSTARS_DIVERGE_MODULES");
     const std::vector<std::string> wanted = SplitList(mods != nullptr && *mods != '\0' ? mods : "eboot.bin");
     std::vector<Diverge::Range> ranges;
@@ -882,6 +911,20 @@ void OpenDiverge(State& s) {
             if (sp < top && top - sp <= 64ull << 20) {
                 ranges.push_back({"main_stack", sp, top - sp});
             }
+        }
+    }
+    {
+        std::vector<u64> seen;
+        for (const auto& r : fight) {
+            if (std::find(seen.begin(), seen.end(), r.addr) != seen.end()) {
+                continue; // objects shared by several chains (the battle object, ...)
+            }
+            seen.push_back(r.addr);
+            ranges.push_back({r.name, r.addr, r.size});
+        }
+        if (!fight.empty()) {
+            LOG_INFO(Lib_Pad, "jstars netplay: divergence finder: {} fight-state ranges at frame {}", seen.size(),
+                     frame);
         }
     }
     if (const char* d = std::getenv("JSTARS_DIVERGE_DUMP_FRAME"); d != nullptr) {
@@ -924,7 +967,7 @@ void AfterBoundary(State& s, u64 frame, bool diverge = true) {
         return;
     }
     if (!s.diverge_tried && s.phase == Phase::Linked) {
-        OpenDiverge(s);
+        OpenDiverge(s, frame);
     }
     if (s.diverge && frame >= s.diverge_from && frame <= s.diverge_to) {
         s.diverge->Frame(static_cast<uint32_t>(frame), &DivergeRead);
@@ -1218,6 +1261,7 @@ bool ResimNet(ResimNetInfo* out) {
     out->delay = ses->InputDelay();
     out->rtt_ms = ses->RttMs(s.opt.role == Role::Host ? 1 : 0);
     out->limit = ses->PredictionLimit();
+    out->correction_pending = ses->CorrectionPending();
     return true;
 }
 

@@ -241,6 +241,7 @@ void CowJournal::Arm(std::vector<Range> r) {
     }
     entries.clear();
     epochs.clear();
+    dropped_pages.clear();
     live_start = 0;
     armed_pages = faults = passed_on = other_faults = other_pages = dropped = 0;
     ranges = std::move(r);
@@ -287,7 +288,7 @@ CowJournal::Fault CowJournal::OnWriteFault(uintptr_t addr, bool other_writer) {
         arbiter.Unlock();
         return Fault::PassOn;
     }
-    if (entries.size() >= max_pages && live_start != 0) {
+    if (entries.size() >= max_pages && live_start != 0 && !restoring) {
         Compact(); // discarded epochs still hold the front of the store
     }
     // The fault happens before the write: the page still holds its pre-image.
@@ -300,6 +301,7 @@ CowJournal::Fault CowJournal::OnWriteFault(uintptr_t addr, bool other_writer) {
         }
     } else {
         ++dropped;
+        dropped_pages.push_back(pg);
     }
     arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, pg, page, kAccessReadWrite);
     const bool writable = (arbiter.EffectiveLocked(pg) & kAccessWrite) != 0;
@@ -344,8 +346,27 @@ void CowJournal::NewEpoch(u64 tag) {
     for (size_t i = from; i < entries.size(); ++i) {
         arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, entries[i].page, page, kAccessRead);
     }
+    for (const uintptr_t pg : dropped_pages) {
+        arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, pg, page, kAccessRead);
+    }
+    dropped_pages.clear();
     epochs.push_back({tag, entries.size(), dropped});
     arbiter.Unlock();
+}
+
+bool CowJournal::CanRestore(u64 tag) const {
+    arbiter.Lock();
+    bool ok = false;
+    if (armed.load(std::memory_order_relaxed)) {
+        for (const Epoch& e : epochs) {
+            if (e.tag == tag) {
+                ok = dropped == e.dropped;
+                break;
+            }
+        }
+    }
+    arbiter.Unlock();
+    return ok;
 }
 
 size_t CowJournal::PagesSince(u64 tag) const {
@@ -380,16 +401,23 @@ bool CowJournal::RestoreToEpoch(u64 tag, bool include_other, RestoreResult* out)
         arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, entries[i].page, page,
                                  kAccessReadWrite);
     }
+    // The copy runs unlocked (a write can fault into a handler that takes the lock). A GPU-thread
+    // fault meanwhile may append (entries can reallocate, so the copy works from its own list)
+    // but must not Compact() (it would move the slab under the copy): `restoring` stops that.
+    std::vector<Entry> todo(entries.begin() + static_cast<std::ptrdiff_t>(from),
+                            entries.begin() + static_cast<std::ptrdiff_t>(to));
+    restoring = true;
     arbiter.Unlock();
-    for (size_t i = to; i-- > from;) {
-        if (entries[i].other && !include_other) {
+    for (size_t j = todo.size(); j-- > 0;) {
+        if (todo[j].other && !include_other) {
             ++res.skipped_other;
             continue;
         }
-        std::memcpy(reinterpret_cast<void*>(entries[i].page), slab + i * page, page);
+        std::memcpy(reinterpret_cast<void*>(todo[j].page), slab + (from + j) * page, page);
         ++res.restored;
     }
     arbiter.Lock();
+    restoring = false;
     // Everything journaled since `from` (a GPU-thread fault may have added pages meanwhile) is
     // write-protected again: the epoch starts over at the restored state.
     for (size_t i = from; i < entries.size(); ++i) {
@@ -444,16 +472,23 @@ std::atomic<GuestArbiter*> g_guest_arbiter{nullptr};
 std::atomic<CowJournal*> g_guest_journal{nullptr};
 } // namespace Detail
 
+bool ResimArbiterWanted(const char* netplay, const char* window, const char* resim_gpu, const char* fightstate) {
+    if (netplay == nullptr || window == nullptr || std::strtol(window, nullptr, 10) <= 0 ||
+        (resim_gpu != nullptr && resim_gpu[0] == '0') || fightstate == nullptr || *fightstate == '\0') {
+        return false;
+    }
+    // The roles GameLink::ParseOptions accepts; anything else leaves netplay off there.
+    const std::string_view np(netplay);
+    return np == "host" || (np.size() > 5 && (np.substr(0, 5) == "host:" || np.substr(0, 5) == "join:"));
+}
+
 bool GuestArbiterRequested() {
     static const bool on = [] {
-        // Resim netplay (JSTARS_NETPLAY + JSTARS_NETPLAY_WINDOW > 0) rewinds GPU-mapped memory
-        // too, unless JSTARS_NETPLAY_RESIM_GPU=0.
-        const char* np = std::getenv("JSTARS_NETPLAY");
-        const char* win = std::getenv("JSTARS_NETPLAY_WINDOW");
-        const char* rg = std::getenv("JSTARS_NETPLAY_RESIM_GPU");
-        if (np != nullptr && *np != '\0' && std::string_view(np) != "0" && win != nullptr &&
-            std::strtol(win, nullptr, 10) > 0 && !(rg != nullptr && rg[0] == '0') &&
-            std::getenv("JSTARS_SYNCTEST") == nullptr) {
+        // Resim netplay (JSTARS_NETPLAY + JSTARS_NETPLAY_WINDOW > 0 + a fight-state list) rewinds
+        // GPU-mapped memory too, unless JSTARS_NETPLAY_RESIM_GPU=0.
+        if (std::getenv("JSTARS_SYNCTEST") == nullptr &&
+            ResimArbiterWanted(std::getenv("JSTARS_NETPLAY"), std::getenv("JSTARS_NETPLAY_WINDOW"),
+                               std::getenv("JSTARS_NETPLAY_RESIM_GPU"), std::getenv("JSTARS_FIGHTSTATE"))) {
             return true;
         }
         const char* v = std::getenv("JSTARS_SYNCTEST");

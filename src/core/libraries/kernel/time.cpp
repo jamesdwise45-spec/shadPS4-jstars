@@ -260,6 +260,9 @@ s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
     case ORBIS_CLOCK_MONOTONIC_PRECISE:
     case ORBIS_CLOCK_UPTIME_FAST:
     case ORBIS_CLOCK_MONOTONIC_FAST: {
+        if (JStars::Net::DetTime::On()) [[unlikely]] {
+            JStars::Net::DetTime::NoteRealMonotonicRead(); // diagnostic: does the main thread read it?
+        }
         static LARGE_INTEGER pf = [] {
             LARGE_INTEGER res{};
             QueryPerformanceFrequency(&res);
