@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "jstars/resim/wake_ledger.h"
 
 namespace JStars::Snapshot {
 class Quiescence;
@@ -106,6 +107,55 @@ public:
 private:
     bool parked = false;
 };
+
+
+/// Wait objects whose host-side state a rewind must put back (event flag bits, semaphore
+/// tokens). The object registers itself while parking is on; the boundary saves every
+/// registered object's value with each frame and writes it back on a load (wake_ledger.h).
+class SyncObject {
+public:
+    /// The value to keep with a saved frame (called under no lock of the object).
+    virtual s64 SaveSync() = 0;
+    /// Puts the saved value back and wakes the waiters it satisfies (as a set / signal would).
+    virtual void LoadSync(s64 value) = 0;
+
+protected:
+    ~SyncObject() = default;
+};
+/// The object's constructor / destructor (no-ops while parking is off).
+void RegisterSync(SyncObject* obj);
+void UnregisterSync(SyncObject* obj);
+
+WakeStamp StampWakeSlow();
+bool WakeVoidSlow(const WakeStamp& s);
+/// Stamp for a wake-up the caller hands to a waiter now (set / signal / an immediate take).
+inline WakeStamp StampWake() {
+    if (g_on.load(std::memory_order_relaxed)) [[unlikely]] {
+        return StampWakeSlow();
+    }
+    return {};
+}
+/// After the wait returned (and the gate let the thread go): true when a load since the wake-up
+/// went back to before it. The wait must then wait again. Counted for the stats.
+inline bool WakeVoid(const WakeStamp& s) {
+    return s.tick != 0 && WakeVoidSlow(s);
+}
+
+/// Boundary side (gate closed, every guest thread parked).
+/// Saves the registered objects' values with `frame` and advances the wake ledger.
+void SyncSaved(s64 frame);
+/// A load to `frame`: wake-ups since its save become void, the objects get their values back,
+/// later frames are forgotten. False if `frame` was not saved here (nothing written then).
+bool SyncLoaded(s64 frame, u32* objects_restored);
+/// Frames before `frame` are no longer needed.
+void SyncDiscardBefore(s64 frame);
+struct SyncStats {
+    u64 objects = 0;        // registered now
+    u64 loads = 0;          // SyncLoaded calls that restored
+    u64 restored = 0;       // object values written back
+    u64 void_wakes = 0;     // waits that waited again
+};
+SyncStats GetSyncStats();
 
 /// Boundary side (main thread) ---------------------------------------------------------------
 

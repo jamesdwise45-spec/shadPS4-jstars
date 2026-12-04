@@ -32,7 +32,7 @@ u32 ThresholdSeconds();
 struct ThreadSample {
     u32 tid = 0;
     std::string name;
-    u64 rip = 0, rsp = 0;
+    u64 rip = 0, rsp = 0, rbp = 0;
     u64 stack[64] = {};
     u32 stack_words = 0;
 };
@@ -42,5 +42,20 @@ std::string FormatThread(const ThreadSample& t, NameFn name_of, u32 max_frames =
 /// Takes a sample of every other thread of this process (Windows; false elsewhere). Allocates
 /// before suspending each thread and never while one is suspended.
 bool SampleThreads(std::vector<ThreadSample>* out);
+
+/// A singly linked list walk with cycle detection (Floyd), for the stall dump: the C2 / pf4 hangs
+/// were the main thread walking an attachment list that a rewind had left cyclic. `read` reads one
+/// qword of guest memory (false: not readable).
+struct ListWalk {
+    u64 nodes = 0;      // nodes before the end, or before the cycle's entry
+    bool cycle = false;
+    u64 cycle_len = 0;
+    u64 entry = 0;      // first node on the cycle
+    bool unreadable = false;
+    u64 bad = 0;        // the node that could not be read
+    bool capped = false; // max_steps reached without an answer
+};
+using ReadQwordFn = bool (*)(u64 addr, u64* out);
+ListWalk WalkList(u64 head, u64 next_off, ReadQwordFn read, u64 max_steps = 1u << 20);
 
 } // namespace JStars::Resim::StallWatch
