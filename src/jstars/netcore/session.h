@@ -23,6 +23,7 @@
 
 #include "delay_policy.h"
 #include "input_queue.h"
+#include "pad_mask.h"
 #include "protocol.h"
 #include "time_sync.h"
 #include "transport.h"
@@ -59,6 +60,9 @@ struct SessionConfig {
     SaveMode save_mode = SaveMode::Sparse;
     int sparse_max_gap = 4;    // sparse saving also saves when the newest save is this many frames old
     PredictionMode prediction = PredictionMode::Adaptive;
+    // Which differences between a predicted and the confirmed input need a re-run (pad_mask.h). Exact compares every
+    // byte but aux. Only this PC's re-run decision changes; inputs sent, stored and fed to the game stay complete.
+    PadMask pad_mask = PadMask::Exact;
     bool time_sync = true;
     TimeSyncParams time_sync_params{};
     bool adaptive_delay = true;
@@ -81,6 +85,7 @@ struct SessionStats {
     uint64_t checksums = 0;
     uint64_t predicted_inputs = 0;    // remote inputs that were predicted and later confirmed
     uint64_t mispredicted_inputs = 0;
+    uint64_t masked_predictions = 0;  // predicted inputs that differed only where the game does not look (no re-run)
     uint64_t wait_calls = 0;          // AdvanceFrame returned Waiting
     int max_resim_depth = 0;
     uint64_t packets_sent = 0, packets_received = 0, bytes_sent = 0, bytes_received = 0;

@@ -4,7 +4,7 @@
 // input_queue.h -- one player's confirmed input stream (ring, out-of-order arrival, contiguous frontier, agreed "left" frame)
 // and the input predictor.
 //
-// Prediction: repeat the last confirmed input (sticks arrive already snapped to the game's deadzone, so they are stable).
+// Prediction: repeat the last confirmed input (stick bytes are raw; pad_mask.h decides which stick changes matter).
 // Adaptive mode adds one input-change-aware rule: a button the player TAPS (recent presses were 1-2 frames long) is predicted
 // released once it has been held for its typical tap length, instead of being predicted held. Mashing then costs a resim only
 // when a new press arrives, not also when the press ends.

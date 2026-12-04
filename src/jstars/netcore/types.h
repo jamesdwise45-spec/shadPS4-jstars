@@ -34,7 +34,7 @@ inline constexpr int kMaxDelayLimit = 15;
 inline constexpr uint8_t kInputFlagConnected = 0x01;
 inline constexpr uint8_t kInputFlagLeft = 0x80;
 
-// 8 bytes per player per frame: 16-bit buttons, 4 stick bytes (already snapped to the game's deadzone by the glue), flags.
+// 8 bytes per player per frame: 16-bit buttons, 4 raw stick bytes (pad_mask.h: which changes the game sees), flags.
 struct Input8 {
     uint16_t buttons = 0;
     uint8_t lx = 128, ly = 128, rx = 128, ry = 128;

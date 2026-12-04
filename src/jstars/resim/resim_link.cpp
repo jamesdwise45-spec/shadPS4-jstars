@@ -535,10 +535,10 @@ void LogStats(State& s, bool force) {
     LOG_INFO(Lib_Pad,
              "jstars resim: [{}] {} frames run ({} re-run), {} rewinds (max depth {}), {} saves, {} checksums ({} "
              "with fight state), {} waits; {:.1f} new frames/s; session: confirmed {}, final {}, checkpoints agreed "
-             "{} (newest {}), {} wrong of {} predicted inputs, delay {}, ping {:.0f} ms, prediction cap {}",
+             "{} (newest {}), {} wrong of {} predicted inputs ({} masked), delay {}, ping {:.0f} ms, prediction cap {}",
              PhaseName(s.phase), st.frames, st.resim_frames, st.rewinds, st.max_rewind_depth, st.saves,
              st.checksums, s.hashed_live, st.waits, fps, n.confirmed, n.finalized, n.checkpoints_agreed, n.agreed,
-             n.mispredicted, n.predicted, n.delay, n.rtt_ms, n.limit);
+             n.mispredicted, n.predicted, n.masked, n.delay, n.rtt_ms, n.limit);
     if (s.configs != 0) {
         LOG_INFO(Lib_Pad,
                  "jstars resim: rewind parts: {} saves with settled threads, {} not settled; {} stack copies ({} "

@@ -502,12 +502,14 @@ void Session::ResolvePredictions() {
                 continue;
             rec.predicted = uint8_t(rec.predicted & ~bit);
             ++stats_.predicted_inputs;
-            // The aux byte (voice-line agreement, read only from confirmed frames) never needs a re-run.
-            Input8 a = actual, b = rec.in[size_t(p)];
-            a.aux = b.aux = 0;
-            if (!(a == b)) {
+            // The aux byte (voice-line agreement, read only from confirmed frames) never needs a re-run, nor does a
+            // difference in pad fields the game does not read (pad_mask.h).
+            const Input8& predicted = rec.in[size_t(p)];
+            if (!SameForGame(actual, predicted, cfg_.pad_mask)) {
                 ++stats_.mispredicted_inputs;
                 first_incorrect_ = std::min(first_incorrect_, f);
+            } else if (!SameForGame(actual, predicted, PadMask::Exact)) {
+                ++stats_.masked_predictions;
             }
         }
         if (fr + 1 > from)
