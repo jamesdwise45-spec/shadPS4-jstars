@@ -45,7 +45,9 @@ struct Sim {
     double present_lag = 20.0;
     NetInfo net;
 
-    explicit Sim(const Config& c) : det(c) {
+    bool grouped = false;
+
+    explicit Sim(const Config& c) : det(c), grouped(c.group_pad_reads) {
         for (int i = 0; i < 2; ++i) {
             f[size_t(i)].valid = true;
             f[size_t(i)].state = 120;
@@ -390,7 +392,10 @@ static void TestAutoOwner() {
 // One netplay 2P game frame: the game reads pad 1 then pad 2, every read a boundary (no simulation in between).
 // `press` = 0 / 1: that player's pad read returns CROSS this frame (a "seen" edge); -1: nobody presses.
 static void Frame2(Sim& sim, int press = -1) {
+    // The glue skips reading fighters exactly when the detector ignores them: pad 2's read when grouping.
     sim.Boundary(false, 0, false);
+    CHECK(!sim.det.ContinuesFrame(0));
+    CHECK(sim.det.ContinuesFrame(1) == sim.grouped);
     sim.det.OnGameInput(0, press == 0 ? 0x4000 : 0, false, sim.t, 1e6 + sim.t);
     sim.Boundary(false, 1, true);
     sim.det.OnGameInput(1, press == 1 ? 0x4000 : 0, false, sim.t + 0.1, 1e6 + sim.t + 0.1);

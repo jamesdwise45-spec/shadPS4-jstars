@@ -33,6 +33,7 @@ struct State {
     std::ofstream out;
     Clock::time_point t0 = Clock::now();
     int local_player = -1; // netplay: the player this PC's pad 1 drives (-1 offline: pad N = player N-1)
+    u32 read_mask = (1u << kMaxFighters) - 1; // fighters read at each game frame
     u64 rows = 0;
 
     explicit State(const Config& c) : det(c) {}
@@ -132,6 +133,17 @@ void Decide() {
         delete s;
         return;
     }
+    // JSTARS_LATENCY_FIGHTERS: only the pinned fighters are read (the watched ones; fired / first_fighters then list
+    // only those). Auto owner: all of them (every fighter can be a candidate, and the 2P owner rule needs them all).
+    u32 pinned = 0;
+    for (const int f : cfg.fighter_of_player) {
+        if (f >= 0 && f < kMaxFighters) {
+            pinned |= 1u << f;
+        }
+    }
+    if (pinned != 0) {
+        s->read_mask = pinned;
+    }
     const std::string np = Env("JSTARS_NETPLAY");
     if (!np.empty() && np != "0") {
         s->local_player = np.rfind("join", 0) == 0 ? 1 : 0;
@@ -144,7 +156,8 @@ void Decide() {
            << "; triggers " << SignalNames(cfg.triggers) << "; seen buttons 0x" << std::hex << cfg.probe_buttons
            << std::dec << "; script probe steps " << g_probe_steps << "; local player "
            << (s->local_player < 0 ? std::string("pad") : std::to_string(s->local_player + 1))
-           << "; frames are game frames" << (cfg.group_pad_reads ? " (pad reads of one frame grouped)" : "") << '\n';
+           << "; frames are game frames" << (cfg.group_pad_reads ? " (pad reads of one frame grouped)" : "")
+           << "; fighters read " << (pinned != 0 ? "pinned only" : "all") << '\n';
     s->out << Detector::CsvHeader() << '\n';
     s->out.flush();
     LOG_INFO(Lib_Pad, "jstars latency: probe on, writing {} ({} probe steps in the pad script; triggers {})", path,
@@ -192,11 +205,23 @@ void OnBoundary(int pad) {
     Sample smp;
     smp.rerun = Resim::InResim(); // still true at the boundary that ends a re-run frame
     smp.read_pad = pad;
-    Resim::Rewind::BeginReads();
-    for (int i = 0; i < kMaxFighters; ++i) {
+    bool continues = false;
+    {
+        std::scoped_lock lock{s->mutex};
+        continues = s->det.ContinuesFrame(pad);
+    }
+    if (continues) {
+        // Pad 2's read in the same game frame: nothing ran since pad 1's; the detector only counts the read.
+        std::scoped_lock lock{s->mutex};
+        smp.t_ms = s->Ms(Clock::now());
+        s->det.OnSample(smp);
+        return;
+    }
+    // Chains parsed once, readable ranges cached across frames (Resim::FighterReader); re-run frames read nothing.
+    for (int i = 0; i < kMaxFighters && !smp.rerun; ++i) {
         Resim::Rewind::FighterProbe fp;
         FighterSample& f = smp.fighters[size_t(i)];
-        if (!smp.rerun && Resim::Rewind::ReadFighterProbe(i, &fp) && std::isfinite(fp.pos[0]) &&
+        if ((s->read_mask & (1u << i)) != 0 && Resim::Rewind::ReadFighterProbe(i, &fp) && std::isfinite(fp.pos[0]) &&
             std::isfinite(fp.pos[1]) && std::isfinite(fp.pos[2]) && std::isfinite(fp.anim_t)) {
             f.valid = true;
             f.state = fp.state;

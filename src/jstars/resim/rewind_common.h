@@ -82,7 +82,8 @@ bool FighterXZ(int i, float* x, float* z);
 
 /// What the latency probe (jstars/latency_probe.*) watches on fighter i, from the tf<i> / st<i> items
 /// (FIGHT_STATE_MAP section 2): transform +0x90 position, +0xb0 velocity per frame; status +0xfc time in the current
-/// animation, +0x110 state id. False when an item does not resolve. Call BeginReads() before a batch.
+/// animation, +0x110 state id. False when an item does not resolve. Chains parsed once; readable ranges cached
+/// across calls until a guest unmap / read-removing protect (jstars/resim/fighter_reader.h). No BeginReads() needed.
 struct FighterProbe {
     s32 state = 0;
     float anim_t = 0;

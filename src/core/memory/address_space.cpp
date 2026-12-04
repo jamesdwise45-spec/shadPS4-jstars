@@ -15,6 +15,7 @@
 #include "core/memory/address_space.h"
 #include "core/memory/vm_map.h"
 #include "jstars/net/fixed_layout.h"
+#include "jstars/resim/map_epoch.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -950,6 +951,7 @@ void* AddressSpace::MapFile(VAddr virtual_addr, u64 size, u64 offset, MemoryMapF
 }
 
 VAddr AddressSpace::Unmap(VAddr virtual_addr, u64* size) {
+    JStars::MapEpoch::Bump(virtual_addr, *size); // before: cached readable ranges go stale
     const VAddr end_addr = virtual_addr + *size - 1;
     if (std::bit_width(end_addr) <= Traits::ADDRESS_SPACE_BITS) {
         const u64 base_page = virtual_addr >> Traits::PAGE_BITS;
@@ -964,6 +966,9 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
     const bool read = True(perms & MemoryPermission::Read);
     const bool write = True(perms & MemoryPermission::Write);
     const bool execute = True(perms & MemoryPermission::Execute);
+    if (!read) {
+        JStars::MapEpoch::Bump(virtual_addr, size); // before: cached readable ranges go stale
+    }
     return impl->Protect(virtual_addr, size, read, write, execute);
 }
 

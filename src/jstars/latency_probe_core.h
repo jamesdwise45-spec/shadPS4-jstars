@@ -170,6 +170,11 @@ public:
     bool Watching() const;
     /// Presented-frame index of the next sample.
     int64_t Frame() const { return frame_; }
+    /// True if a boundary of pad `read_pad` would continue the current game frame (group_pad_reads): OnSample ignores
+    /// its fighters, so the glue need not read them.
+    bool ContinuesFrame(int read_pad) const {
+        return cfg_.group_pad_reads && read_pad >= 0 && last_read_pad_ >= 0 && read_pad > last_read_pad_;
+    }
     /// Boundaries per game frame (the most common count over the recent game frames; 1 until known).
     int ReadsPerFrame() const;
     /// The fighter the auto owner currently picks for `player` (-1: not learned yet). Configured owners not included.
