@@ -49,6 +49,7 @@ struct ToyOptions {
     bool new_save = false;       // no save: the save screen is "create save data?" (Yes / No, cursor on No); Cross
                                  // on No goes back to "Press any button", Yes saves and shows an OK dialog
     bool left_works = true;      // false: the cursor never reaches Yes (the prompt keeps coming back)
+    bool left_wraps = true;      // a Left on Yes goes back to No (the cursor wraps; pair 20261204-155017)
     int yes_settle = 50;         // the cursor reaches Yes this many boundaries after the Left (a Cross before that is No;
                                  // pair 9155107: Cross 20 boundaries after the Left was No)
 };
@@ -156,8 +157,15 @@ struct Toy {
         case S::Save:
             if (!Ready() || t < o.save_deaf) break;
             if (o.new_save && !save_created) {
-                if ((e1 & kLeft) && o.left_works && left_t < 0) left_t = t;
-                if (left_t >= 0 && t - left_t >= o.yes_settle) save_cursor = 0;
+                if ((e1 & kLeft) && o.left_works) {
+                    if (save_cursor == 0 && o.left_wraps) {
+                        save_cursor = 1; // wraps back to No
+                        left_t = -1;
+                    } else if (left_t < 0) {
+                        left_t = t;
+                    }
+                }
+                if (left_t >= 0 && t - left_t >= o.yes_settle) { save_cursor = 0; left_t = -2; }
                 if (e1 & kCross) {
                     if (save_cursor == 0) {
                         save_created = true;
@@ -405,7 +413,10 @@ void TestNewSavePrompt() {
         char what[64];
         std::snprintf(what, sizeof(what), "new-save prompt, deaf %d", deaf);
         ExpectCharsel(r, what);
-        CHECK(r.history.find("save load press") == std::string::npos, "%s: never No (%s)", what, r.history.c_str());
+        // deaf 100: the one Left is lost on the first prompt (No once); the second prompt waits longer and takes Yes
+        if (deaf == 0) {
+            CHECK(r.history.find("save load press") == std::string::npos, "%s: never No (%s)", what, r.history.c_str());
+        }
         CHECK(r.presses_not_ready == 0 && r.other_visits == 0, "%s: clean (%d, %d)", what, r.presses_not_ready,
               r.other_visits);
     }

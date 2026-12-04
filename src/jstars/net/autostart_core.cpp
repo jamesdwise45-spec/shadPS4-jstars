@@ -310,11 +310,12 @@ Output Route::StepProbe(const Observation& obs) {
         // "Save data loaded successfully" (OK only: Left does nothing) or, with no save, "create save data?" whose
         // cursor starts on No (tests/pad/boot_to_menu.txt: LEFT, then CROSS). The probe cannot read that dialog's
         // cursor (press/save +0x60 is all it knows), so timing stands in: the Left only once the screen has been up
-        // save_yes_frames game frames, a second Left save_yes_frames later (a first one the dialog was not taking yet), the
-        // Cross save_yes_frames after that; the same again before a repeat.
-        if (save_lefts_ == 0 ? FramesPassed(obs, screen_since_, screen_flips_, t_.save_yes_frames)
+        // save_yes_frames game frames, the Cross save_yes_frames after it; the same again before a repeat. ONE Left only:
+        // the cursor wraps, so a second Left on Yes goes back to No (pair 20261204-155017, shot after_left2). A Left the
+        // dialog was not taking yet shows as a return to the prompt: each return waits save_yes_frames longer.
+        if (save_lefts_ == 0 ? FramesPassed(obs, screen_since_, screen_flips_, t_.save_yes_frames * (1 + save_bounces_))
                              : FramesPassed(obs, left_at_, left_flips_, t_.save_yes_frames)) {
-            if (save_lefts_ < 2) {
+            if (save_lefts_ < 1) {
                 ++save_lefts_;
                 left_at_ = b, left_flips_ = obs.flips;
                 move(kLeft);
