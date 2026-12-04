@@ -10,6 +10,7 @@
 // GPU page tracker; pages that are not resident (never touched) are skipped without touching them.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -76,7 +77,16 @@ const char* EntryType(const Core::VmMapEntry& e) {
     }
 }
 
+// The backing page table covers guest addresses below 2^ADDRESS_SPACE_BITS (40 bits) only, and its
+// find() does not bound-check the top-level index: an address above that (a stale or garbage
+// pointer read from freed game memory, e.g. while fight 2 loads) indexed past the table and
+// faulted. No guest mapping lies above it, so such an address is "not mapped".
+constexpr u64 kBackingLimit = u64{1} << Core::AddressSpace::Traits::ADDRESS_SPACE_BITS;
+
 u8* BackingOf(VAddr addr) {
+    if (addr >= kBackingLimit) {
+        return nullptr;
+    }
     const auto& pages = Core::Memory::Instance()->GetAddressSpace().BackingPages();
     if (auto* entry = pages.find(addr >> Core::GUEST_PAGE_BITS); entry && *entry) {
         return *entry + (addr % kGuestPage);
@@ -514,10 +524,45 @@ std::vector<GuestRange> WritableRanges() {
     return out;
 }
 
+namespace {
+std::atomic<u64> g_outside_reads{0};
+} // namespace
+
+bool InGuestSpace(VAddr addr, u64 size) {
+    // Inside the guest address space the emulator reserved (vm_map bounds) and below the backing
+    // table's limit. Nothing outside it is guest memory, so it is never read through the host view
+    // either (host memory differs between the two netplay copies; guest bytes do not).
+    if (size == 0) {
+        size = 1;
+    }
+    if (addr + size < addr || addr + size > kBackingLimit) {
+        return false;
+    }
+    return Core::Memory::Instance()->IsValidMapping(addr, size);
+}
+
 void ReadGuest(VAddr addr, u8* dst, u64 size) {
     while (size != 0) {
         const u64 in_page = addr % kGuestPage;
         const u64 n = std::min<u64>(kGuestPage - in_page, size);
+        if (!InGuestSpace(addr, n)) {
+            // Not guest memory (a stale pointer chain, e.g. fight 1's objects freed while fight 2
+            // loads): reads as zero, which every chain walker treats as unresolved. Decided by the
+            // guest bytes alone (same fixed layout on both copies), so both copies agree.
+            std::memset(dst, 0, n);
+            if (g_outside_reads.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_INFO(Lib_Pad, "jstars m0: guest read at {:#x} is outside the guest address space; reads as zero",
+                         addr);
+            }
+            if (addr + n < addr || addr + n == 0) {
+                std::memset(dst, 0, size); // wraps past the top of the address space
+                return;
+            }
+            addr += n;
+            dst += n;
+            size -= n;
+            continue;
+        }
         if (u8* b = BackingOf(addr); b != nullptr && !ReadViaGuest()) {
             std::memcpy(dst, b, n);
         } else if (b != nullptr && !HostReadable(addr)) {

@@ -339,6 +339,11 @@ bool FightRead(u64 addr, void* dst, size_t n) {
     if (addr == 0 || addr + n < addr) {
         return false;
     }
+    // A stale chain (fight 1's objects freed while fight 2 loads) can point at host memory, which
+    // differs between the two copies: only guest addresses count, everything else is unresolved.
+    if (!M0::InGuestSpace(addr, n)) {
+        return false;
+    }
 #ifdef _WIN32
     bool known = false;
     for (const auto& r : tl_readable) {
