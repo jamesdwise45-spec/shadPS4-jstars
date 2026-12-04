@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <deque>
+
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -12,6 +15,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "jstars/frame_clock.h"
 #include "jstars/net/pace.h"
+#include "jstars/gfx/lowlat.h"
 #include "jstars/resim/present_gate.h"
 #include "jstars/telemetry.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -44,15 +48,122 @@ constexpr u32 PixelFormatBpp(PixelFormat pixel_format) {
     }
 }
 
+// JStars (jstars/gfx/lowlat.h): a host thread that presents frames early (JSTARS_LOWLAT_EARLY) and/or times each
+// frame's GPU work for telemetry. It never touches guest-visible state: flip status, flip/vblank events and display
+// buffer labels stay with the present thread at the emulated flip slots.
+//
+// Ordering: jobs run in post order. Early jobs are posted by the GPU thread under `mutex` together with their flip
+// request; with JSTARS_LOWLAT_EARLY on, a request that was not presented early is posted by the present thread at its
+// slot, also under `mutex`, so every host present happens in flip order on this one thread.
+struct VideoOutDriver::LowLatWorker {
+    struct Job {
+        Vulkan::Frame* frame = nullptr; // present this frame (null: only time the GPU work)
+        VideoOutPort* port = nullptr;
+        vk::Semaphore ready{};          // the frame's GPU work, captured at submit (the Frame may be recycled later)
+        u64 ready_tick = 0;
+        u64 seq = 0;
+        bool early = false;
+    };
+
+    bool early = false;   // JSTARS_LOWLAT_EARLY
+    bool measure = false; // telemetry on: time every frame's GPU work
+    std::mutex m;
+    std::condition_variable_any cv;
+    std::condition_variable_any done_cv;
+    std::deque<Job> jobs;
+    u64 posted = 0;
+    u64 finished = 0;
+    std::mutex present_mutex; // early mode: every Presenter present-side call (worker and present thread)
+    std::jthread thread;
+
+    /// Caller holds the driver's `mutex` when the order against other posts matters. Returns the job's ticket.
+    u64 Post(const Job& job) {
+        u64 ticket;
+        {
+            std::scoped_lock lk{m};
+            jobs.push_back(job);
+            ticket = ++posted;
+        }
+        cv.notify_one();
+        return ticket;
+    }
+
+    void WaitFor(u64 ticket, std::stop_token token) {
+        std::unique_lock lk{m};
+        done_cv.wait(lk, token, [&] { return finished >= ticket; });
+    }
+
+    void Run(std::stop_token token) {
+        Common::SetCurrentThreadName("shadPS4:JStarsPresent");
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
+        while (true) {
+            Job job;
+            {
+                std::unique_lock lk{m};
+                if (!cv.wait(lk, token, [&] { return !jobs.empty(); })) {
+                    break;
+                }
+                job = jobs.front();
+                jobs.pop_front();
+            }
+            if (job.ready) {
+                presenter->WaitFrameReady(job.ready, job.ready_tick);
+                JStars::Telemetry::OnGpuDone(job.seq);
+            }
+            if (job.frame != nullptr) {
+                std::scoped_lock pl{present_mutex};
+                presenter->SetHDR(job.port->is_hdr);
+                const auto t = std::chrono::steady_clock::now();
+                presenter->Present(job.frame);
+                const double cpu_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+                u64 vblank;
+                {
+                    std::scoped_lock vl{job.port->vo_mutex};
+                    vblank = job.port->vblank_status.count;
+                }
+                JStars::Telemetry::OnFramePresented(job.seq, vblank, job.early, cpu_ms);
+            }
+            {
+                std::scoped_lock lk{m};
+                ++finished;
+            }
+            done_cv.notify_all();
+        }
+        {
+            std::scoped_lock lk{m};
+            finished = ~u64{0}; // release any waiter
+        }
+        done_cv.notify_all();
+    }
+};
+
 VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
     main_port.resolution.full_width = width;
     main_port.resolution.full_height = height;
     main_port.resolution.pane_width = width;
     main_port.resolution.pane_height = height;
+    // JStars: the low-latency / stage-timing worker, only when a switch needs it (jstars/gfx/lowlat.h).
+    const auto& ll = JStars::LowLat::Get();
+    if (ll.early || JStars::Telemetry::Enabled()) {
+        lowlat = std::make_unique<LowLatWorker>();
+        lowlat->early = ll.early;
+        lowlat->measure = JStars::Telemetry::Enabled();
+        lowlat->thread = std::jthread([w = lowlat.get()](std::stop_token token) { w->Run(token); });
+        LOG_INFO(Lib_VideoOut, "jstars lowlat: {}; present worker on (early present {}, GPU timing {})",
+                 JStars::LowLat::Describe(ll), lowlat->early ? "on" : "off", lowlat->measure ? "on" : "off");
+    }
     present_thread = std::jthread([&](std::stop_token token) { PresentThread(token); });
 }
 
-VideoOutDriver::~VideoOutDriver() = default;
+VideoOutDriver::~VideoOutDriver() {
+    // The present thread may wait on the worker: stop it first.
+    if (present_thread.joinable()) {
+        present_thread.request_stop();
+        present_thread.join();
+    }
+    lowlat.reset();
+}
 
 int VideoOutDriver::Open(const ServiceThreadParams* params) {
     if (main_port.is_open) {
@@ -237,13 +348,17 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
     return 0;
 }
 
-void VideoOutDriver::Flip(const Request& req) {
+double VideoOutDriver::PresentRequest(const Request& req) {
+    const auto t = std::chrono::steady_clock::now();
     // Update HDR status before presenting.
     presenter->SetHDR(req.port->is_hdr);
 
     // Present the frame.
     presenter->Present(req.frame);
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
 
+void VideoOutDriver::FinishFlip(const Request& req) {
     // Update flip status.
     auto* port = req.port;
     {
@@ -340,11 +455,20 @@ void VideoOutDriver::CompleteFlipNow(VideoOutPort* port, s32 index, s64 flip_arg
 }
 
 void VideoOutDriver::DrawBlankFrame() {
+    // JStars: with early present the worker presents too; keep present-side presenter calls one at a time.
+    std::unique_lock<std::mutex> pl;
+    if (lowlat && lowlat->early) {
+        pl = std::unique_lock{lowlat->present_mutex};
+    }
     const auto empty_frame = presenter->PrepareBlankFrame(true);
     presenter->Present(empty_frame, false, false);
 }
 
 void VideoOutDriver::DrawLastFrame() {
+    std::unique_lock<std::mutex> pl;
+    if (lowlat && lowlat->early) {
+        pl = std::unique_lock{lowlat->present_mutex};
+    }
     const auto frame = presenter->PrepareLastFrame();
     if (frame != nullptr) {
         presenter->Present(frame, true);
@@ -367,8 +491,10 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
         port->flip_status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
     }
     const bool resim = JStars::Resim::PresentGate::Active();
+    u64 seq = 0;
     if (!resim) {
-        JStars::Telemetry::OnFlipSubmitted();
+        seq = flip_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        JStars::Telemetry::OnFlipSubmitted(seq);
     }
     // Also for a re-run frame: the frame boundary is "first main-thread pad read after a flip".
     JStars::FrameClock::OnFlipSubmit();
@@ -380,15 +506,17 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 
     if (!is_eop) {
         // Non EOP flips can arrive from any thread so ask GPU thread to perform them
-        liverpool->SendCommand([=, this]() { SubmitFlipInternal(port, index, flip_arg, is_eop); });
+        liverpool->SendCommand(
+            [=, this]() { SubmitFlipInternal(port, index, flip_arg, is_eop, seq); });
     } else {
-        SubmitFlipInternal(port, index, flip_arg, is_eop);
+        SubmitFlipInternal(port, index, flip_arg, is_eop, seq);
     }
 
     return true;
 }
 
-void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
+void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop,
+                                        u64 seq) {
     Vulkan::Frame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
@@ -400,13 +528,30 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
     }
 
     std::scoped_lock lock{mutex};
+    // JStars (jstars/gfx/lowlat.h): next in line -> present on the host as soon as its GPU work is done; the guest
+    // still sees the flip complete at its slot (PresentThread). Decided under `mutex` with the push, so the worker's
+    // job order is the flip order.
+    const bool early =
+        lowlat && JStars::LowLat::PresentEarly(JStars::LowLat::Get(), index, requests.size(), false);
     requests.push({
         .frame = frame,
         .port = port,
         .flip_arg = flip_arg,
         .index = index,
         .eop = is_eop,
+        .seq = seq,
+        .early = early,
     });
+    if (lowlat && (early || lowlat->measure)) {
+        lowlat->Post({
+            .frame = early ? frame : nullptr,
+            .port = port,
+            .ready = frame->ready_semaphore,
+            .ready_tick = frame->ready_tick,
+            .seq = seq,
+            .early = early,
+        });
+    }
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
@@ -418,11 +563,23 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     Common::AccurateTimer timer{vblank_period};
 
-    const auto receive_request = [this] -> Request {
+    // JStars: with early present, a request that was not presented early is handed to the worker here, under
+    // `mutex`, so it is presented before any later early frame (ticket: wait for it before completing the flip).
+    const bool early_mode = lowlat && lowlat->early;
+    u64 present_ticket = 0;
+    const auto receive_request = [this, early_mode, &present_ticket] -> Request {
         std::scoped_lock lk{mutex};
         if (!requests.empty()) {
             const auto request = requests.front();
             requests.pop();
+            if (early_mode && !request.early) {
+                present_ticket = lowlat->Post({
+                    .frame = request.frame,
+                    .port = request.port,
+                    .seq = request.seq,
+                    .early = false,
+                });
+            }
             return request;
         }
         return {};
@@ -452,9 +609,21 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                         DrawLastFrame();
                     }
                 }
+            } else if (early_mode) {
+                // JStars: the worker presents (already did, for an early frame); the guest sees the flip now, at
+                // the same emulated slot as stock.
+                if (!request.early) {
+                    lowlat->WaitFor(present_ticket, token);
+                }
+                FinishFlip(request);
+                JStars::Telemetry::OnFlipSlot(request.seq);
+                FRAME_END;
             } else {
-                Flip(request);
-                JStars::Telemetry::OnFramePresented(vblank_status.count);
+                const double present_cpu_ms = PresentRequest(request);
+                JStars::Telemetry::OnFramePresented(request.seq, vblank_status.count, false,
+                                                    present_cpu_ms);
+                FinishFlip(request);
+                JStars::Telemetry::OnFlipSlot(request.seq);
                 FRAME_END;
             }
         }

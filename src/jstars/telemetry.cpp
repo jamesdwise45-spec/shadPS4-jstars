@@ -4,13 +4,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
-#include <deque>
 #include <fstream>
 #include <mutex>
 
 #include <fmt/format.h>
 
 #include "common/logging/log.h"
+#include "jstars/gfx/lowlat.h"
 #include "jstars/latency_probe.h"
 #include "jstars/telemetry.h"
 
@@ -25,16 +25,46 @@ struct State {
     std::mutex mutex;
     Clock::time_point t0{};
     bool started = false;
-    std::deque<Clock::time_point> submits; // FIFO, matches the flip request queue
-    Clock::time_point last_present{};
+    LowLat::StageLog stages; // per flip: submit, GPU done, host present, guest flip slot
+    double last_present = 0; // ms since t0 of the previous written row's present
     Clock::time_point last_pad_read{};
     u64 frame = 0;
     u32 missed = 0;
     u32 pad_reads = 0;
     std::atomic<u32> compiles{0};
 
+    // Times are kept as steady-clock milliseconds (since the clock's epoch) until written.
+    static double Abs(Clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(t.time_since_epoch()).count();
+    }
+    double T0() const {
+        return Abs(t0);
+    }
+    void Write(const LowLat::FrameStage& f) {
+        const double t0ms = T0();
+        const double present = f.present - t0ms;
+        const double submit = f.submit >= 0 ? f.submit - t0ms : present;
+        const double interval = frame == 0 ? 0.0 : present - last_present;
+        out << fmt::format("{},{},{:.3f},{:.3f},{:.3f},{:.3f},{},{},{},{:.3f},{:.3f},{:.3f},{:.3f},{}\n", frame,
+                           f.vblank, submit, present, interval, present - submit, f.missed, f.compiles,
+                           f.pad_reads, f.pad_to_present, f.gpu_done >= 0 ? f.gpu_done - t0ms : -1.0,
+                           f.slotted ? f.slot - t0ms : -1.0, f.present_cpu, f.early ? 1 : 0);
+        last_present = present;
+        if (++frame % 30 == 0) {
+            out.flush();
+        }
+    }
+    void WriteReady() {
+        for (const LowLat::FrameStage& f : stages.TakeReady()) {
+            Write(f);
+        }
+    }
+
     ~State() {
         if (out.is_open()) {
+            for (const LowLat::FrameStage& f : stages.TakeAll()) {
+                Write(f);
+            }
             out.flush();
         }
     }
@@ -63,21 +93,37 @@ State* Get() {
     return state;
 }
 
-double Ms(Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-}
-
 } // namespace
 
 bool Enabled() {
     return Get() != nullptr;
 }
 
-void OnFlipSubmitted() {
+void OnFlipSubmitted(u64 seq) {
     LatencyProbe::OnFlipSubmitted(); // own switch (JSTARS_LATENCY_PROBE); counts flips either way
     if (auto* s = Get()) {
+        const double now = State::Abs(Clock::now());
         std::scoped_lock lock{s->mutex};
-        s->submits.push_back(Clock::now());
+        s->stages.Submit(seq, now);
+    }
+}
+
+void OnGpuDone(u64 seq) {
+    if (auto* s = Get()) {
+        const double now = State::Abs(Clock::now());
+        std::scoped_lock lock{s->mutex};
+        s->stages.GpuDone(seq, now);
+    }
+}
+
+void OnFlipSlot(u64 seq) {
+    if (auto* s = Get()) {
+        const double now = State::Abs(Clock::now());
+        std::scoped_lock lock{s->mutex};
+        s->stages.Slot(seq, now);
+        if (s->started) {
+            s->WriteReady();
+        }
     }
 }
 
@@ -112,7 +158,7 @@ void OnMark(const char* name) {
     }
 }
 
-void OnFramePresented(u64 vblank) {
+void OnFramePresented(u64 seq, u64 vblank, bool early, double present_cpu_ms) {
     LatencyProbe::OnFramePresented();
     auto* s = Get();
     if (s == nullptr) {
@@ -123,26 +169,17 @@ void OnFramePresented(u64 vblank) {
     if (!s->started) {
         s->started = true;
         s->t0 = now;
-        s->last_present = now;
     }
-    Clock::time_point submit = now;
-    if (!s->submits.empty()) {
-        submit = s->submits.front();
-        s->submits.pop_front();
-    }
-    const double pad_to_present =
-        s->last_pad_read.time_since_epoch().count() != 0 ? Ms(s->last_pad_read, now) : -1.0;
-    s->out << fmt::format("{},{},{:.3f},{:.3f},{:.3f},{:.3f},{},{},{},{:.3f}\n", s->frame, vblank,
-                          Ms(s->t0, submit), Ms(s->t0, now), Ms(s->last_present, now),
-                          Ms(submit, now), s->missed,
-                          s->compiles.exchange(0, std::memory_order_relaxed), s->pad_reads,
-                          pad_to_present);
-    s->last_present = now;
+    LowLat::FrameStage& f = s->stages.Present(seq, State::Abs(now), present_cpu_ms, vblank, early);
+    f.missed = s->missed;
+    f.compiles = s->compiles.exchange(0, std::memory_order_relaxed);
+    f.pad_reads = s->pad_reads;
+    f.pad_to_present = s->last_pad_read.time_since_epoch().count() != 0
+                           ? std::chrono::duration<double, std::milli>(now - s->last_pad_read).count()
+                           : -1.0;
     s->missed = 0;
     s->pad_reads = 0;
-    if (++s->frame % 30 == 0) {
-        s->out.flush();
-    }
+    s->WriteReady();
 }
 
 } // namespace JStars::Telemetry

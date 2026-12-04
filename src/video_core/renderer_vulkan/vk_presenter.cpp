@@ -471,7 +471,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
-    const u32 num_images = swapchain.GetImageCount();
+    // JStars: == the swapchain image count unless JSTARS_LOWLAT_IMAGES shrank the swapchain (jstars/gfx/lowlat.h).
+    const u32 num_images = swapchain.GetFramePoolCount();
     const vk::Device device = instance.GetDevice();
 
     // Create presentation frames.
@@ -1086,6 +1087,28 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     free_frame();
     if (!is_reusing_frame && is_game_frame) {
         DebugState.IncFlipFrameNum();
+    }
+}
+
+void Presenter::WaitFrameReady(vk::Semaphore ready_semaphore, u64 ready_tick) const {
+    if (!ready_semaphore) {
+        return;
+    }
+    const vk::SemaphoreWaitInfo wait_info = {
+        .semaphoreCount = 1,
+        .pSemaphores = &ready_semaphore,
+        .pValues = &ready_tick,
+    };
+    while (true) {
+        const vk::Result result =
+            instance.GetDevice().waitSemaphores(&wait_info, std::numeric_limits<u64>::max());
+        if (result == vk::Result::eSuccess) {
+            return;
+        }
+        ASSERT_MSG(result != vk::Result::eErrorDeviceLost, "Device lost during waiting for a frame");
+        if (result != vk::Result::eTimeout) {
+            return;
+        }
     }
 }
 

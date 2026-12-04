@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "imgui/renderer/imgui_core.h"
+#include "jstars/gfx/lowlat.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -24,7 +25,15 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
     FindPresentMode();
 
     Create(window.GetWidth(), window.GetHeight());
-    ImGui::Core::Initialize(instance, window, image_count, surface_format.format);
+    // JStars: the frame pool size (== image_count unless JSTARS_LOWLAT_IMAGES shrank the swapchain).
+    ImGui::Core::Initialize(instance, window, GetFramePoolCount(), surface_format.format);
+    LOG_INFO(Render_Vulkan, "jstars lowlat: {}; present mode {}, {} swapchain images, frame pool {}",
+             JStars::LowLat::Describe(JStars::LowLat::Get()), vk::to_string(present_mode), image_count,
+             GetFramePoolCount());
+}
+
+u32 Swapchain::GetFramePoolCount() const {
+    return JStars::LowLat::FramePool(image_count, surface_min_images, surface_max_images);
 }
 
 Swapchain::~Swapchain() {
@@ -198,13 +207,32 @@ void Swapchain::FindPresentMode() {
         return;
     }
 
-    const auto requested_mode = EmulatorSettings.GetPresentMode();
+    // JStars: JSTARS_LOWLAT_PRESENT overrides the config (jstars/gfx/lowlat.h).
+    std::string requested_mode = EmulatorSettings.GetPresentMode();
+    switch (JStars::LowLat::Get().present_mode) {
+    case JStars::LowLat::PresentMode::Mailbox:
+        requested_mode = "Mailbox";
+        break;
+    case JStars::LowLat::PresentMode::Immediate:
+        requested_mode = "Immediate";
+        break;
+    case JStars::LowLat::PresentMode::Fifo:
+        requested_mode = "Fifo";
+        break;
+    case JStars::LowLat::PresentMode::FifoRelaxed:
+        requested_mode = "FifoRelaxed";
+        break;
+    case JStars::LowLat::PresentMode::Config:
+        break;
+    }
     if (requested_mode == "Mailbox") {
         present_mode = vk::PresentModeKHR::eMailbox;
     } else if (requested_mode == "Fifo") {
         present_mode = vk::PresentModeKHR::eFifo;
     } else if (requested_mode == "Immediate") {
         present_mode = vk::PresentModeKHR::eImmediate;
+    } else if (requested_mode == "FifoRelaxed") {
+        present_mode = vk::PresentModeKHR::eFifoRelaxed;
     } else {
         LOG_ERROR(Render_Vulkan, "Unknown present mode {}, defaulting to Mailbox.",
                   EmulatorSettings.GetPresentMode());
@@ -235,10 +263,11 @@ void Swapchain::SetSurfaceProperties() {
     }
 
     // Select number of images in swap chain, we prefer one buffer in the background to work on
-    image_count = capabilities.minImageCount + 1;
-    if (capabilities.maxImageCount > 0) {
-        image_count = std::min(image_count, capabilities.maxImageCount);
-    }
+    // (stock: minImageCount + 1; JSTARS_LOWLAT_IMAGES may ask for fewer, see jstars/gfx/lowlat.h).
+    surface_min_images = capabilities.minImageCount;
+    surface_max_images = capabilities.maxImageCount;
+    image_count = JStars::LowLat::SwapchainImages(JStars::LowLat::Get(), capabilities.minImageCount,
+                                                  capabilities.maxImageCount);
 
     // Prefer identity transform if possible
     transform = vk::SurfaceTransformFlagBitsKHR::eIdentity;

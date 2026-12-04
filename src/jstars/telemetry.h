@@ -10,19 +10,29 @@
 //
 // One row per presented game frame:
 //   frame, vblank, submit_ms, present_ms, interval_ms, submit_to_present_ms, missed_slots,
-//   shader_compiles, pad_reads, pad_to_present_ms
-// Times are milliseconds since the first frame (steady clock).
+//   shader_compiles, pad_reads, pad_to_present_ms, gpu_done_ms, slot_ms, present_cpu_ms, early
+// Times are milliseconds since the first frame (steady clock). present_ms is the host present (vkQueuePresent
+// returned); slot_ms is when the guest saw the flip complete (the emulated flip slot: == present_ms on the stock path,
+// after it with JSTARS_LOWLAT_EARLY); gpu_done_ms is when the frame's GPU work finished (-1 when not measured);
+// present_cpu_ms is how long the host Present call took; early is 1 for a frame presented before its slot.
+// Rows are written in flip order once both the present and the slot happened (jstars/gfx/lowlat.h StageLog).
 namespace JStars::Telemetry {
 
 bool Enabled();
 
-/// Game handed a frame to video out (sceVideoOutSubmitFlip or an EOP flip). Not for resim re-run frames.
-/// This and OnFramePresented also feed the latency probe (jstars/latency_probe.h), which has its own switch.
-void OnFlipSubmitted();
+/// Game handed flip `seq` (1, 2, ... in driver order) to video out (sceVideoOutSubmitFlip or an EOP flip). Not for
+/// resim re-run frames. This and OnFramePresented also feed the latency probe (jstars/latency_probe.h), which has its
+/// own switch.
+void OnFlipSubmitted(u64 seq);
 /// A flip slot came due but the game had no frame ready (the previous frame is shown again).
 void OnMissedSlot();
-/// A game frame was presented. vblank is the emulated vblank counter.
-void OnFramePresented(u64 vblank);
+/// The GPU work of flip `seq` finished (measured by the video out present worker; any thread).
+void OnGpuDone(u64 seq);
+/// Flip `seq` was presented on the host (vkQueuePresent returned; Present took `present_cpu_ms`). vblank is the
+/// emulated vblank counter; early: before its flip slot (JSTARS_LOWLAT_EARLY). Called in flip order.
+void OnFramePresented(u64 seq, u64 vblank, bool early, double present_cpu_ms);
+/// The guest saw flip `seq` complete (its emulated flip slot).
+void OnFlipSlot(u64 seq);
 /// A shader or pipeline had to be compiled (stall risk).
 void OnShaderCompile();
 /// The game read the pad.
