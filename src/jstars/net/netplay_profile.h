@@ -74,6 +74,15 @@ EnvList TesterEnv();
 /// True for a JSTARS_NETPLAY value GameLink accepts (host, host:<port>, join:<code>).
 bool NetplayRole(const char* value);
 
+/// Pure: how many pad users the game logs in at start (input/controller.cpp). Users 2..N get no physical pad.
+///   * a netplay role (host, host:<port>, join:<code>, join:lobby): at least 2, whatever physical pads are present --
+///     player 2 is the other PC, the link feeds its input; the local physical pad stays player 1's source;
+///   * the session replay player (JSTARS_NETPLAY=replay) and the local test switch: JSTARS_PAD_USERS (1..4);
+///   * otherwise 1: offline play is stock.
+/// with_pads: whether the extra users are logged in even when physical pads are connected (netplay roles and replay;
+/// the stock test switch applies only with no pad).
+int PadUsers(const char* netplay, const char* pad_users, bool* with_pads);
+
 /// Pure: the (name, value) pairs ApplyDefaults() would set for this environment.
 EnvList Defaults(const GetEnvFn& get);
 

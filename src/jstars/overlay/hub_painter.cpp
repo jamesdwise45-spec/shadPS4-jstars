@@ -206,7 +206,7 @@ private:
                     const Buttons& buttons, std::vector<Rect>* hits = nullptr);
     void DialogBox(const H::DialogView& d);
     void HelpCard(const H::View& v);
-    void BusyBox(const std::string& text);
+    void BusyBox(const std::string& text, const std::string& counter = {});
     void Keyboard(const H::KeyboardView& kb, const std::string& title);
 
 public:
@@ -591,7 +591,9 @@ void Painter::HelpCard(const H::View& v) {
     }
 }
 
-void Painter::BusyBox(const std::string& text) {
+std::string Ellipsize(const std::string& text, const Art::TextStyle& st, float max_w);
+
+void Painter::BusyBox(const std::string& text, const std::string& counter) {
     const json& Bz = L("busy");
     Sprite("dim", Rect{0, 0, kW, kH}, C(L("dialog"), "dim"));
     const Rect r = R(Bz, "rect");
@@ -599,7 +601,39 @@ void Painter::BusyBox(const std::string& text) {
     const float ang = static_cast<float>(s_.now) * 2.0f * kPi * F(A_, "spinner_rps", 0.8f);
     Art::SpriteRotated(dl_, "spinner", ImVec2(r.x + F(Bz, "spinner_x"), r.y + r.h / 2),
                        F(Bz, "spinner", 96.0f), ang);
-    Text(text, r.x + F(Bz, "text_x"), r.y + r.h / 2, St("body"), 0.0f, r.w - F(Bz, "text_x") - 60.0f);
+    // The step counter ("2 / 6") has its own right-aligned column; the text is cut with "..." to end before it.
+    const float right = r.x + r.w - 50.0f;
+    float text_end = r.x + r.w - 60.0f;
+    if (!counter.empty()) {
+        const auto& cst = St("value");
+        Text(counter, right, r.y + r.h / 2, cst, 1.0f);
+        text_end = right - Art::TextWidth(counter, cst) - 32.0f;
+    }
+    const auto& st = St("body");
+    const float x = r.x + F(Bz, "text_x");
+    Text(Ellipsize(text, st, text_end - x), x, r.y + r.h / 2, st, 0.0f, text_end - x);
+}
+
+// Cuts `text` (UTF-8) and adds "..." until it is at most max_w wide at its own size.
+std::string Ellipsize(const std::string& text, const Art::TextStyle& st, float max_w) {
+    if (max_w <= 0.0f || Art::TextWidth(text, st) <= max_w) {
+        return text;
+    }
+    std::string t = text;
+    while (!t.empty()) {
+        size_t cut = t.size() - 1;
+        while (cut > 0 && (static_cast<unsigned char>(t[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+        t.erase(cut);
+        while (!t.empty() && t.back() == ' ') {
+            t.pop_back();
+        }
+        if (Art::TextWidth(t + "...", st) <= max_w) {
+            return t + "...";
+        }
+    }
+    return "...";
 }
 
 void Painter::Keyboard(const H::KeyboardView& kb, const std::string& title) {
@@ -778,12 +812,8 @@ void Painter::PaintNetplay(const NetplayView& nv) {
     }
     case S::Connecting: {
         HelpLine(nv.message, "help");
-        BusyBox(nv.detail.empty() ? Label(N, "connecting_title") : nv.detail);
-        if (nv.steps > 0) {
-            const Rect r = R(L("busy"), "rect");
-            Text(std::to_string(nv.step) + " / " + std::to_string(nv.steps), r.x + r.w - 50.0f,
-                 r.y + r.h / 2, St("value"), 1.0f);
-        }
+        BusyBox(nv.detail.empty() ? Label(N, "connecting_title") : nv.detail,
+                nv.steps > 0 ? std::to_string(nv.step) + " / " + std::to_string(nv.steps) : std::string());
         guide = {{{"pad_circle"}, Label(G, "cancel")}};
         break;
     }

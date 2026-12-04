@@ -18,6 +18,7 @@
 #include "core/libraries/system/userservice.h"
 #include "core/user_settings.h"
 #include "input/controller.h"
+#include "jstars/net/netplay_profile.h"
 
 namespace Input {
 
@@ -369,10 +370,15 @@ void GameControllers::TryOpenSDLControllers() {
     if (is_first_check) [[unlikely]] {
         is_first_check = false;
         // The session replay player (JSTARS_NETPLAY=replay) sets JSTARS_PAD_USERS to the users the
-        // recording had; it applies with physical pads connected too (their input is replaced).
+        // recording had; it applies with physical pads connected too (their input is replaced). A
+        // netplay role always logs in user 2 for the other PC (netplay_profile.h PadUsers); the local
+        // physical pad stays player 1's. Offline: stock.
         const char* np_env = std::getenv("JSTARS_NETPLAY");
-        const bool replay = np_env != nullptr && std::string_view(np_env) == "replay";
-        if (controller_count == 0 || replay) {
+        bool with_pads = false;
+        const int users =
+            JStars::Net::Profile::PadUsers(np_env, std::getenv("JSTARS_PAD_USERS"), &with_pads);
+        const bool link = JStars::Net::Profile::NetplayRole(np_env);
+        if (controller_count == 0 || with_pads) {
             if (controller_count == 0) {
                 auto u = UserManagement.GetUserByPlayerIndex(1);
                 controllers[0]->user_id = u->user_id;
@@ -381,8 +387,6 @@ void GameControllers::TryOpenSDLControllers() {
             }
             // Test switch: JSTARS_PAD_USERS=N logs in users 2..N with no physical pad, so a
             // pad script can drive pad N (local multiplayer tests). Off when unset.
-            const char* users_env = std::getenv("JSTARS_PAD_USERS");
-            const int users = users_env != nullptr ? std::atoi(users_env) : 1;
             for (int i = 1; i < std::min(users, 4); i++) {
                 auto extra = UserManagement.GetUserByPlayerIndex(i + 1);
                 if (extra == nullptr || controllers[i]->user_id != -1) {
@@ -393,6 +397,15 @@ void GameControllers::TryOpenSDLControllers() {
                 UserManagement.LoginUser(extra, i + 1);
                 LOG_INFO(Input, "jstars: virtual user {} logged in for pad {}", extra->user_id,
                          i + 1);
+                if (link && i == 1) {
+                    LOG_INFO(Input,
+                             "jstars netplay: user 2 logged in for the link (physical pads: {})",
+                             controller_count);
+                }
+            }
+            if (link && controllers[1]->user_id == -1) {
+                LOG_ERROR(Input, "jstars netplay: user 2 could not be logged in; the other PC "
+                                 "cannot join");
             }
         }
     }

@@ -111,6 +111,27 @@ int main(int argc, char** argv) {
               "roles");
     }
 
+    // ---- pad users: a netplay role always has player 2 (the other PC), physical pads or not; offline is stock
+    {
+        bool wp = true;
+        CHECK(Profile::PadUsers(nullptr, nullptr, &wp) == 1 && !wp, "offline: one user, stock");
+        CHECK(Profile::PadUsers("", "", &wp) == 1 && !wp, "empty: stock");
+        CHECK(Profile::PadUsers(nullptr, "2", &wp) == 2 && !wp, "offline test switch: only without pads (stock)");
+        CHECK(Profile::PadUsers("0", nullptr, &wp) == 1 && !wp, "JSTARS_NETPLAY=0: stock");
+        for (const char* role : {"host", "host:31500", "join:ABCD-1234", "join:lobby", "join:@C:/x/code.txt"}) {
+            wp = false;
+            CHECK(Profile::PadUsers(role, nullptr, &wp) == 2 && wp, "%s: user 2 with pads plugged in", role);
+            CHECK(Profile::PadUsers(role, "1", &wp) == 2, "%s: never fewer than 2", role);
+            CHECK(Profile::PadUsers(role, "3", &wp) == 3, "%s: a pad script may ask for more", role);
+        }
+        CHECK(Profile::PadUsers("replay", "2", &wp) == 2 && wp, "replay: the recording's users, with pads too");
+        CHECK(Profile::PadUsers("replay", nullptr, &wp) == 1 && wp, "replay without users: 1");
+        CHECK(Profile::PadUsers(nullptr, "9", &wp) == 4 && Profile::PadUsers(nullptr, "x", &wp) == 1 &&
+                  Profile::PadUsers(nullptr, "-3", &wp) == 1,
+              "JSTARS_PAD_USERS clamped to 1..4");
+        CHECK(Profile::PadUsers("join:", nullptr, &wp) == 1 && !wp, "a bad role is not a role");
+    }
+
     // ---- fight-state list
     {
         std::string text, label, err;
