@@ -6,7 +6,8 @@
 #include "common/types.h"
 
 // Gameplay frame clock for netplay. On when JSTARS_FRAME_LOG names a CSV file, or when netplay,
-// the synctest or JSTARS_FRAME_CLOCK=1 needs frame boundaries (no CSV then).
+// the synctest, the latency probe (JSTARS_LATENCY_PROBE) or JSTARS_FRAME_CLOCK=1 needs frame boundaries (no CSV
+// then).
 //
 // A frame boundary is the first pad read on the game's main thread (the first thread that reads
 // the pad) after a flip was submitted. Netplay will inject inputs, hash and snapshot state there.

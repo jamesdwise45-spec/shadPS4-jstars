@@ -484,6 +484,26 @@ bool FighterXZ(int i, float* x, float* z) {
     return false;
 }
 
+bool ReadFighterProbe(int i, FighterProbe* out) {
+    const std::string tf = "tf" + std::to_string(i), st = "st" + std::to_string(i);
+    u64 ta = 0, sa = 0;
+    bool have_tf = false, have_st = false;
+    for (const auto& it : FightItems()) {
+        if (it.name == tf) {
+            have_tf = ItemAddress(it, &ta);
+        } else if (it.name == st) {
+            have_st = ItemAddress(it, &sa);
+        }
+    }
+    if (!have_tf || !have_st) {
+        return false;
+    }
+    // Item tf<i> starts at transform +0x58 (position +0x90 -> +0x38, velocity +0xb0 -> +0x58); item st<i> at status
+    // +0x58 (animation time +0xfc -> +0xa4, state id +0x110 -> +0xb8).
+    return FightRead(ta + 0x38, out->pos, sizeof out->pos) && FightRead(ta + 0x58, out->vel, sizeof out->vel) &&
+           FightRead(sa + 0xa4, &out->anim_t, sizeof out->anim_t) && FightRead(sa + 0xb8, &out->state, sizeof out->state);
+}
+
 namespace {
 struct SoundProbeState {
     bool parsed = false, scanned = false;

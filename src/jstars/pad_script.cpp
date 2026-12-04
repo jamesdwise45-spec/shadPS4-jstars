@@ -21,6 +21,7 @@
 #include "core/libraries/pad/pad.h"
 #include "jstars/pad_script.h"
 #include "jstars/frame_clock.h"
+#include "jstars/latency_probe.h"
 #include "jstars/m0/m0.h"
 #include "jstars/telemetry.h"
 #include "video_core/renderdoc.h"
@@ -62,6 +63,7 @@ struct Step {
     u32 buttons;
     std::optional<std::pair<u8, u8>> stick;
     bool announced = false;
+    bool probe = false; // "probe": a tagged press for the latency probe
 };
 
 // Test-runner markers: "<t> MARK <name>", "<t> END" and "<t> FRAMEZERO". When the script clock
@@ -140,6 +142,20 @@ u32 ButtonBit(const std::string& name) {
     return it == map.end() ? 0u : static_cast<u32>(it->second);
 }
 
+} // namespace
+
+u32 ParseButtons(const std::string& names) {
+    u32 bits = 0;
+    std::istringstream bs(names);
+    std::string name;
+    while (std::getline(bs, name, '+')) {
+        bits |= ButtonBit(name);
+    }
+    return bits;
+}
+
+namespace {
+
 Script* Load() {
     const char* path = std::getenv("JSTARS_PAD_SCRIPT");
     if (path == nullptr || *path == '\0') {
@@ -153,6 +169,8 @@ Script* Load() {
     auto* script = new Script();
     std::string line;
     int line_no = 0;
+    u32 probe_buttons = 0;
+    int probe_steps = 0;
     while (std::getline(in, line)) {
         ++line_no;
         if (line.empty() || line[0] == '#') {
@@ -210,12 +228,33 @@ Script* Load() {
                 step.buttons |= bit;
             }
         }
-        int lx = -1, ly = -1;
-        if (ss >> lx >> ly && lx >= 0 && lx <= 255 && ly >= 0 && ly <= 255) {
-            step.stick = std::make_pair(static_cast<u8>(lx), static_cast<u8>(ly));
+        // Optional "lx ly" stick, optional word "probe" (latency probe press).
+        std::vector<std::string> rest;
+        for (std::string word; ss >> word;) {
+            if (word == "probe") {
+                step.probe = true;
+            } else {
+                rest.push_back(word);
+            }
+        }
+        if (rest.size() >= 2) {
+            int lx = -1, ly = -1;
+            try {
+                lx = std::stoi(rest[0]);
+                ly = std::stoi(rest[1]);
+            } catch (...) {
+            }
+            if (lx >= 0 && lx <= 255 && ly >= 0 && ly <= 255) {
+                step.stick = std::make_pair(static_cast<u8>(lx), static_cast<u8>(ly));
+            }
+        }
+        if (step.probe) {
+            probe_buttons |= step.buttons;
+            ++probe_steps;
         }
         script->steps.push_back(step);
     }
+    JStars::LatencyProbe::OnScriptLoaded(probe_steps, probe_buttons);
     if (const char* mark_path = std::getenv("JSTARS_MARK_FILE"); mark_path && *mark_path) {
         script->mark_out.open(mark_path, std::ios::out | std::ios::trunc);
     }
@@ -345,6 +384,9 @@ void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num) {
             step.announced = true;
             LOG_INFO(Lib_Pad, "jstars pad script: t={:.2f}s pad {} buttons {:#x}", t, pad,
                      step.buttons);
+            if (step.probe && step.buttons != 0) {
+                JStars::LatencyProbe::OnScriptPress(pad, step.buttons);
+            }
         }
         buttons |= step.buttons;
         if (step.stick) {

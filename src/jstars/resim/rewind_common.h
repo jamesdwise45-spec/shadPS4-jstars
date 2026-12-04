@@ -80,4 +80,15 @@ void BeginReads();
 /// Fighter i's position (transform x, z) from the fight-state items; false when not resolvable.
 bool FighterXZ(int i, float* x, float* z);
 
+/// What the latency probe (jstars/latency_probe.*) watches on fighter i, from the tf<i> / st<i> items
+/// (FIGHT_STATE_MAP section 2): transform +0x90 position, +0xb0 velocity per frame; status +0xfc time in the current
+/// animation, +0x110 state id. False when an item does not resolve. Call BeginReads() before a batch.
+struct FighterProbe {
+    s32 state = 0;
+    float anim_t = 0;
+    float pos[3]{};
+    float vel[3]{};
+};
+bool ReadFighterProbe(int i, FighterProbe* out);
+
 } // namespace JStars::Resim::Rewind
