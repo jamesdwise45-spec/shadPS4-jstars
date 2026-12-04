@@ -25,6 +25,11 @@ bool Enabled();
 /// Also turns on the guest arbiter (page_manager.cpp) for the GPU-mapped journal and the dirty-page hint.
 bool RunAheadEnabled();
 
+/// Run-ahead is on and RunAhead::WantRedZone (JSTARS_RUNAHEAD_REDZONE=1, or unset with the dirty-page hint on): the
+/// emulator turns on Windows guest red-zone patching before the eboot loads (RunAhead::RedZoneWhy()). Base and
+/// run-ahead off: false (stock).
+bool RunAheadWantsRedZonePatching();
+
 /// Registers the pad-read imports through the boundary thunk with the netplay hook (replaces the
 /// plain registrations; call instead of LIB_FUNCTION for scePadRead / ReadState / ReadStateExt).
 void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns);

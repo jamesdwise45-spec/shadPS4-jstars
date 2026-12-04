@@ -18,18 +18,26 @@
 //     saved frame's context;
 //   - latency: a press shows on screen min(N, 1) displayed frames earlier than without run-ahead;
 //   - commits (host effects in a chain), stops (catch-up and commit, mid-chain too) and a refused load leave a
-//     consistent game; the budget guard, input latch, boundary rule and options behave as documented.
+//     consistent game; the budget guard, input latch, boundary rule and options behave as documented;
+//   - guest audio: with the netplay audio switch off (its default) run-ahead turns the frame-paced gate on itself and
+//     refuses to engage while the gate is off; a writer thread on the real gate, stepped the way the link steps it,
+//     plays each real frame's buffers once and mutes the speculative ones (every load rewinds the budget);
+//   - the guest threads that must be parked before run-ahead engages (CRI server and audio output).
 //
 // Test-Resim.ps1 compiles only resim_driver.cpp in its resim library group, so run_ahead.cpp is included here.
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "jstars/net/audio_gate.h"
 #include "jstars/netcore/hash.h"
 #include "jstars/netcore/tests/check.h"
 #include "jstars/resim/resim_driver.h"
@@ -106,6 +114,7 @@ struct Config {
     Frame refuse_at = -1;        // from this frame on odd frames read the pad deeper in the stack (a load refused)
     Frame press_at = -1;         // latency: a single press at this tick, nothing else pressed
     Frame reengage_after = -1;   // after a stop, engage again this many frames later
+    Net::AudioGate::Gate* audio = nullptr; // stepped before every frame as the link's RaFrameClock does
 };
 
 struct Outcome {
@@ -259,6 +268,9 @@ Outcome Play(const Config& cfg) {
         // The guest runs frame f.
         int& n = At(o.runs, f);
         ++n;
+        if (cfg.audio != nullptr) {
+            cfg.audio->Step(int64_t(f), !fl.effects, 1); // speculative frames muted; an earlier frame rewinds
+        }
         game.Step(pad.buttons);
         if (fl.present) {
             if (n != 1) {
@@ -647,6 +659,109 @@ int main(int argc, char** argv) {
         CHECK(RA::Decide(o, true, false, false, false) == RA::Gate::NoFightState, "no list: off");
         CHECK(RA::Decide(o, true, false, false, true) == RA::Gate::On, "Enhanced offline: on");
         CHECK(std::string(RA::GateText(RA::Gate::BaseMode)).find("Enhanced") != std::string::npos, "gate text");
+    }
+
+    { // red-zone switch
+        const auto dflt = RA::ParseOptions("1", nullptr, nullptr, nullptr, nullptr);
+        CHECK(!RA::WantRedZone(dflt, false), "unset, dirty-page hint off (the default): no red-zone patching");
+        CHECK(RA::WantRedZone(dflt, true), "unset, dirty-page hint on: red-zone patching");
+        CHECK(!RA::WantRedZone(RA::ParseOptions("1", nullptr, nullptr, nullptr, nullptr, "0"), true), "=0: never");
+        CHECK(RA::WantRedZone(RA::ParseOptions("1", nullptr, nullptr, nullptr, nullptr, "1"), false), "=1: always");
+        CHECK(std::string(RA::RedZoneWhy()).find("red zone") != std::string::npos, "why text");
+    }
+
+    { // guest audio with the netplay audio switch off (JSTARS_NETPLAY_DET_AUDIO unset: its default since 4a53a3e)
+        namespace AG = Net::AudioGate;
+        CHECK(!AG::ParseOn(nullptr, nullptr) && !AG::ParseOn("host:7000", nullptr) && !AG::ParseOn(nullptr, "1"),
+              "netplay's audio gate is off by default and offline");
+        AG::Configure(false, AG::Config{});
+        const auto o = RA::ParseOptions("1", nullptr, nullptr, nullptr, nullptr);
+        CHECK(RA::CheckAudio(o, AG::On()) == RA::AudioCheck::GateOff, "gate off: run-ahead does not engage");
+        CHECK(std::string(RA::AudioCheckText(RA::AudioCheck::GateOff)).find("does not engage") != std::string::npos,
+              "gate-off text");
+        CHECK(RA::ConfigureAudio(o) && AG::On(), "run-ahead turns the gate on itself");
+        CHECK(RA::CheckAudio(o, AG::On()) == RA::AudioCheck::Paced, "then paced");
+        AG::Configure(false, AG::Config{});
+        const auto fr = RA::ParseOptions("1", nullptr, "free", nullptr, nullptr);
+        CHECK(!RA::ConfigureAudio(fr) && !AG::On(), "JSTARS_RUNAHEAD_AUDIO=free leaves the gate off");
+        CHECK(RA::CheckAudio(fr, false) == RA::AudioCheck::Free, "free: engagement allowed (diagnostic)");
+        AG::Configure(false, AG::Config{});
+    }
+
+    { // guest threads that must be parked before run-ahead engages
+        std::vector<std::string> regs = {"Game:Main", "CRI FS File Access 0", "CRI Server Manager", "CRI Audio Output",
+                                         "CRI Audio Output"};
+        CHECK(RA::MissingParked(regs).empty(), "all registered");
+        regs.erase(regs.begin() + 2);
+        CHECK(RA::MissingParked(regs) == "CRI Server Manager", "server missing: '%s'", RA::MissingParked(regs).c_str());
+        CHECK(RA::MissingParked({}) == "CRI Server Manager, CRI Audio Output", "none registered");
+    }
+
+    { // a guest audio writer on the real frame-paced gate, stepped the way the link steps it
+        namespace AG = Net::AudioGate;
+        for (int depth = 1; depth <= 2; ++depth) {
+            AG::Gate gate(AG::Config{});
+            std::atomic<bool> stop{false};
+            std::atomic<uint64_t> play{0}, mute{0}, off{0};
+            std::thread writer([&] {
+                while (!stop.load(std::memory_order_acquire)) {
+                    switch (gate.Acquire(0, 256)) {
+                    case AG::Take::Play:
+                    case AG::Take::PlayJoin:
+                        ++play;
+                        break;
+                    case AG::Take::Mute:
+                        ++mute;
+                        break;
+                    case AG::Take::Off:
+                        ++off;
+                        std::this_thread::yield();
+                        break;
+                    case AG::Take::Closed:
+                        break;
+                    }
+                }
+            });
+            // The writer joins the gate before the game starts (as CRI's audio thread is long running by the fight).
+            gate.Step(-1, false, 1);
+            for (int spin = 0; gate.LiveWriters() == 0 && spin < 2000; ++spin) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(gate.LiveWriters() == 1, "audio writer joined the gate");
+            Config c;
+            c.name = depth == 1 ? "audio_gate_depth1" : "audio_gate_depth2";
+            c.depth = depth;
+            c.frames = 400;
+            c.audio = &gate;
+            const Outcome o = Play(c);
+            stop.store(true, std::memory_order_release);
+            gate.Disengage();
+            writer.join();
+            CheckOutcome(c, o);
+            const AG::Stats st = gate.GetStats();
+            // Real runs (Live + Hidden) play, speculative runs (Shown + Speculative) are muted.
+            uint64_t real_runs = 0, spec_runs = 0;
+            for (int n : o.runs) {
+                real_runs += n > 0 ? 1 : 0;
+                spec_runs += n > 1 ? uint64_t(n - 1) : 0;
+            }
+            const double per = 48000.0 * 33333.0 / (1e6 * 256.0); // buffers per game frame (6.25)
+            const double want_play = per * double(real_runs), want_mute = per * double(spec_runs);
+            CHECK(st.rewinds == o.loads && st.rewind_misses == 0, "%s: %llu rewinds for %llu loads, %llu missed",
+                  c.name, (unsigned long long)st.rewinds, (unsigned long long)o.loads,
+                  (unsigned long long)st.rewind_misses);
+            // (a chain still open when the run stops counts as real here: up to `depth` frames of slack)
+            CHECK(std::fabs(double(play.load()) - want_play) <= per * (depth + 1) + 1,
+                  "%s: %llu buffers played, want %.1f (each real frame's sound once)", c.name,
+                  (unsigned long long)play.load(), want_play);
+            CHECK(std::fabs(double(mute.load()) - want_mute) <= per * depth + 1,
+                  "%s: %llu buffers muted, want %.1f (speculative frames)", c.name, (unsigned long long)mute.load(),
+                  want_mute);
+            CHECK(st.played == play.load() && st.muted == mute.load(), "%s: gate stats match the writer", c.name);
+            RESULT((std::string(c.name) + "_played").c_str(), "%llu", (unsigned long long)play.load());
+            RESULT((std::string(c.name) + "_muted").c_str(), "%llu", (unsigned long long)mute.load());
+            RESULT((std::string(c.name) + "_timeouts").c_str(), "%llu", (unsigned long long)st.timeouts);
+        }
     }
 
     { // chain host effects and held effects
