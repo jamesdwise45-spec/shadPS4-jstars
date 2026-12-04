@@ -34,10 +34,17 @@ class SymbolsResolver;
 // retries every 1 ms within parkms while threads finish their work),
 // and no kernel object created or destroyed and no mapping changed during the window.
 // stackcheck=0|1|2: compare each parked thread's stack above its wait at the rewind with the
-// window start (0 off, 1 log differences, the default, 2 refuse the rewind on a difference).
+// window start (0 off, 1 log differences, the default, 2 refuse the rewind on a difference,
+// 3 save the guest part of each parked stack at the window start and put it back at the rewind).
 // More options: chunk=<bytes> (engine chunk size), detail=0 (no per-4 KiB first-pass digests;
 // with them on, a mismatch also logs the region offset, guest address and both values of the
 // first differing 8-byte word of up to four differing blocks).
+// gpu=1: also rewind the GPU-mapped CPU-writable memory the region walk leaves out (the game keeps
+// fight lists there): copy-on-first-write from each window start through the GPU page manager's
+// shared protection arbiter (snapshot/gpu_cow.h); the rewind waits for the GPU queues to drain
+// (gpuidle=<ms>, default 200) and puts back the pre-images of the pages written since. Pages the
+// GPU command processor wrote first are kept unless gpuw=1. gpumax=<MiB> (default 1024) bounds
+// the pre-image store; a window that needs more is not rewound.
 namespace JStars::Resim {
 
 bool Enabled();

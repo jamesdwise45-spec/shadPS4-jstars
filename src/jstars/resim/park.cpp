@@ -301,6 +301,31 @@ u64 StackHash(int id) {
                             info.call_site.load(std::memory_order_relaxed));
 }
 
+bool GuestStack(int id, u64* lo, u64* hi, u64* site) {
+    if (id < 0 || static_cast<u32>(id) >= kSlots) {
+        return false;
+    }
+    const Info& info = g_info[static_cast<u32>(id)];
+    const u64 frame = info.frame.load(std::memory_order_relaxed);
+    const u64 call = info.call_site.load(std::memory_order_relaxed);
+    if (frame == 0 || call == 0 || frame < info.stack_lo || frame >= info.stack_hi) {
+        return false;
+    }
+    const u64 scan_end = std::min<u64>(info.stack_hi, frame + (64ull << 10));
+    for (u64 a = (frame + 7) & ~7ull; a + 8 <= scan_end; a += 8) {
+        if (*reinterpret_cast<const u64*>(a) == call) {
+            if (info.stack_hi - a > (4ull << 20)) {
+                return false;
+            }
+            *lo = a;
+            *hi = info.stack_hi;
+            *site = call;
+            return true;
+        }
+    }
+    return false;
+}
+
 std::vector<std::pair<int, std::string>> Registered() {
     std::vector<std::pair<int, std::string>> out;
     for (u32 i = 0; i < kSlots; ++i) {

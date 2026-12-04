@@ -14,6 +14,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
 #include "core/signals.h"
+#include "jstars/snapshot/gpu_cow.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -426,6 +427,23 @@ struct SignalImpl : public PageManager::Impl {
         constexpr auto priority = std::numeric_limits<u32>::min();
         Core::Signals::Instance()->RegisterAccessViolationHandler(GuestFaultSignalHandler,
                                                                   priority);
+
+        // J-Stars synctest gpu=1: GPU-mapped memory is also write-protected by the snapshot
+        // journal; both clients' protections go through one arbiter (see gpu_cow.h). Off
+        // otherwise: Protect() below calls the OS exactly as stock.
+        if (JStars::Snapshot::GuestArbiterRequested()) {
+            JStars::Snapshot::EnableGuestArbiter(&ArbiterOsProtect);
+            LOG_INFO(Render, "jstars: GPU page protection goes through the snapshot arbiter");
+        }
+    }
+
+    static void ArbiterOsProtect(uintptr_t address, size_t size, u8 access) {
+        using JStars::Snapshot::kAccessRead;
+        using JStars::Snapshot::kAccessReadWrite;
+        const auto perms = access == kAccessReadWrite ? Core::MemoryPermission::ReadWrite
+                           : (access & kAccessRead)   ? Core::MemoryPermission::Read
+                                                      : Core::MemoryPermission::None;
+        Core::Memory::Instance()->GetAddressSpace().Protect(address, size, perms);
     }
 
     void Protect(VAddr address, size_t size, Core::MemoryPermission perms) override {
@@ -434,6 +452,14 @@ struct SignalImpl : public PageManager::Impl {
         auto& impl = memory->GetAddressSpace();
         ASSERT_MSG(perms != Core::MemoryPermission::Write,
                    "Attempted to protect region as write-only which is not a valid permission");
+        if (auto* arbiter = JStars::Snapshot::ActiveGuestArbiter(); arbiter != nullptr) [[unlikely]] {
+            const u8 access = static_cast<u8>(
+                (True(perms & Core::MemoryPermission::Read) ? JStars::Snapshot::kAccessRead : 0) |
+                (True(perms & Core::MemoryPermission::Write) ? JStars::Snapshot::kAccessWrite
+                                                             : 0));
+            arbiter->SetAllowed(JStars::Snapshot::ProtectionArbiter::Gpu, address, size, access);
+            return;
+        }
         impl.Protect(address, size, perms);
     }
 
@@ -443,6 +469,12 @@ struct SignalImpl : public PageManager::Impl {
         const auto is_gpu_thread =
             std::this_thread::get_id() == rasterizer->GetGpuCommandProcessorThread();
         if (Common::IsWriteError(context)) {
+            // Snapshot journal first (synctest gpu=1 only): takes the page's pre-image and lifts
+            // its own protection; if the GPU caches still watch the page, they handle it next.
+            if (JStars::Snapshot::GuestWriteFault(addr, is_gpu_thread) ==
+                JStars::Snapshot::CowJournal::Fault::Retry) {
+                return true;
+            }
             return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
         } else {
             return rasterizer->ReadMemory(addr, size, is_gpu_thread);

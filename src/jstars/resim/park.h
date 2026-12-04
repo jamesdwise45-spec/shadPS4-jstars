@@ -122,6 +122,11 @@ std::string Describe(int id);
 /// Hash of the thread's stack from its park frame (inside the HLE wait) to the stack top, or 0
 /// if unknown. Only meaningful while the thread is parked (its frames there do not move).
 u64 StackHash(int id);
+/// The guest-owned part of a parked thread's stack: from the slot that holds the return address
+/// of the guest call into the wait (the first qword equal to the call site above the park frame)
+/// up to the stack top. Below it are the HLE wait's own frames, which must never be rewritten.
+/// False if unknown (not parked, no such slot within 64 KiB, or more than 4 MiB).
+bool GuestStack(int id, u64* lo, u64* hi, u64* site);
 /// Registered guest threads now (id, name), for logs.
 std::vector<std::pair<int, std::string>> Registered();
 /// Guest threads the kernel knows minus the registered ones (HLE service threads, threads

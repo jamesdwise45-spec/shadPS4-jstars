@@ -113,6 +113,13 @@ u8 RangeArbiter::EffectiveLocked(uintptr_t addr) const {
     return effective[(addr - base) / page_size];
 }
 
+u8 RangeArbiter::AllowedLocked(Client c, uintptr_t addr) const {
+    if (!Contains(addr)) {
+        return kAccessReadWrite;
+    }
+    return static_cast<u8>((wish[(addr - base) / page_size] >> (2 * c)) & 3);
+}
+
 // ---- DirtyPageTracker ----------------------------------------------------------------------
 
 DirtyPageTracker::DirtyPageTracker(ProtectionArbiter& arb, void* base_, size_t size_,

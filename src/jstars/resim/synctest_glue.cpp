@@ -39,9 +39,14 @@
 #include "jstars/resim/synctest_glue.h"
 #include "jstars/resim/synctest_regions.h"
 #include "jstars/snapshot/boundary.h"
+#include "jstars/snapshot/gpu_cow.h"
+#include "jstars/snapshot/hash64.h"
 #include "jstars/snapshot/snapshot.h"
 #include "jstars/snapshot/verify.h"
 #include "jstars/snapshot/worker_pool.h"
+#include "video_core/amdgpu/liverpool.h"
+
+extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
 namespace JStars::Resim {
 
@@ -61,7 +66,11 @@ struct Options {
     u64 probe_us = 2000; // other-thread write probe: dwell after each first-pass save (0 = off)
     bool quiesce = true; // park the other guest threads at every save and at the rewind
     u64 park_ms = 50;    // bounded wait for them to park (and settle at a window start)
-    u32 stackcheck = 1;  // parked threads' stacks at the rewind vs the window start: 0/1 log/2 refuse
+    u32 stackcheck = 1;  // parked threads' stacks at the rewind vs the window start: 0/1 log/2 refuse/3 restore
+    bool gpu = false;        // gpu=1: rewind GPU-mapped CPU-writable memory (copy-on-first-write)
+    bool gpu_other = false;  // gpuw=1: also put back pages the GPU thread wrote first
+    u64 gpu_max_mb = 1024;   // gpumax=<MiB>: pre-image store; a window that needs more is refused
+    u64 gpu_idle_ms = 200;   // gpuidle=<ms>: wait for the GPU queues to drain before the rewind
     std::string regions_path;
 };
 
@@ -148,12 +157,29 @@ struct State {
     Park::EventCounts ev_window{};               // ... at the window start
     std::vector<std::pair<int, u64>> stack_at_start; // (thread id, stack hash) at the window start
     bool want_stack = false;                     // the next save is a window start
+    struct SavedStack {
+        int id;
+        u64 lo, hi, site;
+        std::vector<u8> bytes;
+    };
+    std::vector<SavedStack> stack_copy; // stackcheck=3: guest part of each parked stack at the window start
+    u64 stacks_restored = 0, stack_restore_refused = 0;
     std::string stack_note;                      // threads whose stack differs at the rewind
     u64 park_refused = 0, site_refused = 0, kobj_refused = 0, raced = 0, stack_diffs = 0;
     u64 refusal_logs = 0;
     bool threads_logged = false;
 
     Detail detail;
+
+    // gpu=1: GPU-mapped memory, journaled copy-on-first-write from each window start.
+    std::unique_ptr<Snapshot::CowJournal> gpu_journal;
+    std::vector<Snapshot::CowJournal::Range> gpu_ranges;
+    u64 gpu_range_bytes = 0;
+    double gpu_arm_ms = 0;
+    std::vector<std::pair<u64, u64>> gpu_hash; // (page, hash) of the restored pages at the rewind
+    u64 gpu_written = 0, gpu_restored = 0, gpu_other = 0, gpu_other_faults = 0,
+        gpu_overflow = 0, gpu_replay_diff = 0, gpu_idle_timeouts = 0, gpu_peak_pages = 0;
+    u32 gpu_logs = 0;
 };
 thread_local bool State::boundary_pending = false;
 
@@ -197,7 +223,15 @@ Options ParseOptions() {
         } else if (k == "parkms") {
             o.park_ms = std::clamp<u64>(n, 1, 2000);
         } else if (k == "stackcheck") {
-            o.stackcheck = static_cast<u32>(std::min<u64>(n, 2));
+            o.stackcheck = static_cast<u32>(std::min<u64>(n, 3));
+        } else if (k == "gpu") {
+            o.gpu = n != 0;
+        } else if (k == "gpuw") {
+            o.gpu_other = n != 0;
+        } else if (k == "gpumax") {
+            o.gpu_max_mb = std::clamp<u64>(n, 16, 8192);
+        } else if (k == "gpuidle") {
+            o.gpu_idle_ms = std::min<u64>(n, 5000);
         }
     }
     if (o.every <= o.depth) {
@@ -445,14 +479,144 @@ bool ResolveRegion(void* ctx, std::string_view name, std::string_view kind, u64*
     return false;
 }
 
+// ---- GPU-mapped memory (gpu=1) ---------------------------------------------------------------
+
+// The game keeps live CPU data (its fight lists) in memory mapped for GPU access, which the region
+// walk leaves out (4 GiB). Instead of a base copy, each window start write-protects it through the
+// shared arbiter (gpu_cow.h); the first write to a page after the save keeps the page's pre-image,
+// and the rewind puts back the pre-images of the pages written since. Writes of the GPU command
+// processor thread are journaled but flagged and, unless gpuw=1, not put back (GPU output, e.g.
+// fences/labels of work submitted before the window start; the replay writes its own again).
+void GpuConfigure(State& s) {
+    if (!s.opt.gpu) {
+        return;
+    }
+    if (Snapshot::ActiveGuestArbiter() == nullptr) {
+        LOG_ERROR(Lib_Pad, "jstars synctest: gpu=1 but the GPU page manager has no arbiter (not the "
+                           "signal-based tracker?); GPU-mapped memory is NOT rewound");
+        s.opt.gpu = false;
+        return;
+    }
+    if (!s.gpu_journal) {
+        s.gpu_journal = std::make_unique<Snapshot::CowJournal>(*Snapshot::ActiveGuestArbiter(),
+                                                               s.opt.gpu_max_mb << 20);
+        Snapshot::SetGuestJournal(s.gpu_journal.get());
+    }
+    s.gpu_journal->Disarm();
+    s.gpu_ranges.clear();
+    s.gpu_range_bytes = 0;
+    for (const auto& r : M0::WritableRanges()) {
+        if (r.gpu && !Executable(r.prot) && r.end > r.start) {
+            s.gpu_ranges.push_back({r.start, r.end});
+            s.gpu_range_bytes += r.end - r.start;
+        }
+    }
+    LOG_INFO(Lib_Pad,
+             "jstars synctest: gpu=1: {} GPU-mapped CPU-writable ranges, {} MiB, journaled "
+             "copy-on-first-write from each window start (store {} MiB, GPU-thread pages {})",
+             s.gpu_ranges.size(), s.gpu_range_bytes >> 20, s.opt.gpu_max_mb,
+             s.opt.gpu_other ? "put back" : "kept");
+}
+
+// Window start, other threads parked: everything written from here on keeps its pre-image.
+void GpuArm(State& s) {
+    if (!s.gpu_journal || s.gpu_ranges.empty()) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    s.gpu_journal->Arm(s.gpu_ranges);
+    s.gpu_arm_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void GpuDisarm(State& s) {
+    if (s.gpu_journal) {
+        s.gpu_journal->Disarm();
+    }
+}
+
+// The rewind, other threads parked: the GPU queues drain first (the restored pages include command
+// and constant memory the GPU may still read), then the pre-images go back.
+void GpuRestore(State& s) {
+    if (!s.gpu_journal || !s.gpu_journal->Armed()) {
+        return;
+    }
+    Snapshot::CowJournal& j = *s.gpu_journal;
+    const auto t0 = std::chrono::steady_clock::now();
+    bool idle = liverpool == nullptr || liverpool->IsGpuIdle();
+    while (!idle && std::chrono::steady_clock::now() - t0 <
+                        std::chrono::milliseconds(s.opt.gpu_idle_ms)) {
+        std::this_thread::yield();
+        idle = liverpool->IsGpuIdle();
+    }
+    if (!idle) {
+        ++s.gpu_idle_timeouts;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    // Hash of every page that is put back, as the first pass left it (the replay must match).
+    s.gpu_hash.clear();
+    for (size_t i = 0; i < j.Pages(); ++i) {
+        if (j.PageByOther(i) && !s.opt.gpu_other) {
+            continue;
+        }
+        const u64 a = j.PageAddr(i);
+        s.gpu_hash.emplace_back(a, Snapshot::Hash64(reinterpret_cast<const void*>(a), j.PageSize()));
+    }
+    const u64 written = j.Pages();
+    const auto res = j.Restore(s.opt.gpu_other);
+    const auto t2 = std::chrono::steady_clock::now();
+    s.gpu_written += written;
+    s.gpu_restored += res.restored;
+    s.gpu_other += j.other_pages;
+    s.gpu_other_faults += j.other_faults;
+    s.gpu_peak_pages = std::max<u64>(s.gpu_peak_pages, written);
+    if (s.gpu_logs++ < 5 || s.windows % 10 == 0) {
+        using ms = std::chrono::duration<double, std::milli>;
+        LOG_INFO(Lib_Pad,
+                 "jstars synctest: gpu: window at frame {}: {} GPU-mapped pages written since the "
+                 "save ({} KiB), {} restored, {} first written by the GPU thread ({} GPU-thread "
+                 "faults, {}), {} faults passed to the GPU handler; arm {:.2f} ms ({} pages), GPU "
+                 "idle wait {:.2f} ms{}, restore {:.2f} ms",
+                 s.window_start, written, (written * j.PageSize()) >> 10, res.restored,
+                 j.other_pages, j.other_faults, s.opt.gpu_other ? "put back" : "kept",
+                 j.passed_on, s.gpu_arm_ms, j.armed_pages, ms(t1 - t0).count(),
+                 idle ? "" : " (NOT idle, timed out)", ms(t2 - t1).count());
+    }
+}
+
+// End of the replay: the pages that were put back must hold what the first pass left there.
+void GpuCompare(State& s) {
+    if (s.gpu_hash.empty()) {
+        return;
+    }
+    u64 diff = 0;
+    std::string where;
+    const size_t page = s.gpu_journal ? s.gpu_journal->PageSize() : 4096;
+    for (const auto& [a, h] : s.gpu_hash) {
+        if (Snapshot::Hash64(reinterpret_cast<const void*>(a), page) != h) {
+            if (++diff <= 6) {
+                where += fmt::format("{}{:#x}", where.empty() ? "" : ", ", a);
+            }
+        }
+    }
+    s.gpu_hash.clear();
+    if (diff != 0) {
+        s.gpu_replay_diff += diff;
+        LOG_WARNING(Lib_Pad,
+                    "jstars synctest: gpu: window at frame {}: {} restored GPU-mapped pages differ "
+                    "after the replay from the first pass (not counted as a failure): {}{}",
+                    s.window_start, diff, where, diff > 6 ? ", ..." : "");
+    }
+}
+
 // ---- parking ----------------------------------------------------------------------------------
 
 // Runs inside Session::Save/Load while every other registered thread is parked (gate closed): only
 // reads memory. At a window start it records each parked thread's stack hash (from its wait up to
 // the stack top); at the rewind it compares them. Those stacks are not rewound: a thread whose
 // stack differs from the window start carries state from the later frames.
-Status ParkedHook(void* user, bool load, Snapshot::Frame frame,
-                  const Snapshot::Quiescence::Token& token) {
+Status StackHook(void* user, bool load, Snapshot::Frame frame,
+                 const Snapshot::Quiescence::Token& token) {
     auto& s = *static_cast<State*>(user);
     (void)frame;
     if (s.opt.stackcheck == 0) {
@@ -464,6 +628,17 @@ Status ParkedHook(void* user, bool load, Snapshot::Frame frame,
             for (u32 i = 0; i < token.workers; ++i) {
                 if (static_cast<int>(i) != token.self && (token.seq[i] & 1) != 0) {
                     s.stack_at_start.emplace_back(static_cast<int>(i), Park::StackHash(int(i)));
+                }
+            }
+            s.stack_copy.clear();
+            if (s.opt.stackcheck >= 3) {
+                for (const auto& [id, hash] : s.stack_at_start) {
+                    State::SavedStack c{id, 0, 0, 0, {}};
+                    if (Park::GuestStack(id, &c.lo, &c.hi, &c.site)) {
+                        c.bytes.assign(reinterpret_cast<const u8*>(c.lo),
+                                       reinterpret_cast<const u8*>(c.hi));
+                        s.stack_copy.push_back(std::move(c));
+                    }
                 }
             }
         }
@@ -486,7 +661,52 @@ Status ParkedHook(void* user, bool load, Snapshot::Frame frame,
         s.stack_note += fmt::format(" and {} more", diffs - 6);
     }
     ++s.stack_diffs;
+    if (s.opt.stackcheck >= 3) {
+        // Restore the guest part of every differing stack (same call site and same slot as at
+        // the window start, else refuse before memory is touched). The HLE wait's own frames
+        // below the slot stay as they are.
+        std::vector<const State::SavedStack*> todo;
+        for (const auto& [id, hash] : s.stack_at_start) {
+            if (hash == 0 || Park::StackHash(id) == hash) {
+                continue;
+            }
+            const State::SavedStack* c = nullptr;
+            for (const auto& x : s.stack_copy) {
+                if (x.id == id) {
+                    c = &x;
+                }
+            }
+            u64 lo = 0, hi = 0, site = 0;
+            if (c == nullptr || !Park::GuestStack(id, &lo, &hi, &site) || lo != c->lo ||
+                hi != c->hi || site != c->site) {
+                ++s.stack_restore_refused;
+                s.stack_note += fmt::format(" (cannot restore {}: guest stack {:#x} vs saved {:#x})",
+                                            s.session.Workers().Name(id), lo, c ? c->lo : 0);
+                return Status::WorkerSiteMismatch;
+            }
+            todo.push_back(c);
+        }
+        for (const State::SavedStack* c : todo) {
+            std::memcpy(reinterpret_cast<void*>(c->lo), c->bytes.data(), c->bytes.size());
+            ++s.stacks_restored;
+        }
+        return Status::Ok;
+    }
     return s.opt.stackcheck >= 2 ? Status::WorkerSiteMismatch : Status::Ok;
+}
+
+// The parked hook: stacks (above) and, with gpu=1, arming / restoring the GPU-mapped journal.
+Status ParkedHook(void* user, bool load, Snapshot::Frame frame,
+                  const Snapshot::Quiescence::Token& token) {
+    auto& s = *static_cast<State*>(user);
+    if (!load && s.want_stack) {
+        GpuArm(s);
+    }
+    const Status st = StackHook(user, load, frame, token);
+    if (load && st == Status::Ok) {
+        GpuRestore(s);
+    }
+    return st;
 }
 
 // Keeps the other threads parked after a successful save until the end of the scope (or
@@ -699,6 +919,7 @@ ConfigResult Configure(State& s, u64 boundary_rsp) {
     if (s.opt.detail && !s.detail.pool) {
         s.detail.pool = std::make_unique<Snapshot::WorkerPool>(4);
     }
+    GpuConfigure(s);
     s.ev_config = Park::Events();
     LogThreadsOnce(s);
     LOG_INFO(Lib_Pad,
@@ -939,6 +1160,8 @@ void Fail(State& s, const std::string& why) {
 }
 
 void EndWindow(State& s) {
+    GpuDisarm(s);
+    s.gpu_hash.clear();
     s.phase = Phase::Idle;
     s.pass1.clear();
     s.detail.Clear();
@@ -957,10 +1180,20 @@ void EndWindow(State& s) {
             LOG_INFO(Lib_Pad,
                      "jstars synctest: parking: {} refusals for a thread not parked in time, {} "
                      "for a thread parked elsewhere than at the window start, {} for kernel "
-                     "objects/mappings, {} raced; {} rewinds with a differing parked stack; {} "
-                     "wake-ups held at the gate",
+                     "objects/mappings, {} raced; {} rewinds with a differing parked stack ({} "
+                     "stacks restored, {} not restorable); {} wake-ups held at the gate",
                      s.park_refused, s.site_refused, s.kobj_refused, s.raced, s.stack_diffs,
-                     s.session.Workers().Holds());
+                     s.stacks_restored, s.stack_restore_refused, s.session.Workers().Holds());
+        }
+        if (s.opt.gpu) {
+            LOG_INFO(Lib_Pad,
+                     "jstars synctest: gpu: {} GPU-mapped pages written in all windows, {} "
+                     "restored, {} first written by the GPU thread ({} GPU-thread faults), peak "
+                     "{} pages ({} MiB) in one window, {} windows refused (store full), {} GPU "
+                     "idle timeouts, {} restored pages differing after a replay",
+                     s.gpu_written, s.gpu_restored, s.gpu_other, s.gpu_other_faults,
+                     s.gpu_peak_pages, (s.gpu_peak_pages * 4096) >> 20, s.gpu_overflow,
+                     s.gpu_idle_timeouts, s.gpu_replay_diff);
         }
     }
 }
@@ -1002,6 +1235,9 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         s.want_stack = true;
         // The frame a rewind returns to: wait until the parked threads sit still (idle waits).
         s.session.SettleNextSave(s.opt.quiesce);
+        if (!s.opt.quiesce) {
+            GpuArm(s); // no parked hook: arm right before the save
+        }
         const Status st = s.session.Save(s.frame, &res, &f->ctx);
         s.want_stack = false;
         ParkedScope parked(s); // other threads stay parked for the first-pass digest
@@ -1009,6 +1245,7 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                 .count();
         if (st != Status::Ok) {
+            GpuDisarm(s);
             ++s.refused;
             LogRefusal(s, fmt::format("save at frame {}", s.frame), st);
             return;
@@ -1100,6 +1337,20 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
                      "({} probes of {} us); rewinding",
                      s.window_start, s.probes, s.opt.probe_us);
         }
+        if (s.gpu_journal && s.gpu_journal->Armed() && s.gpu_journal->Overflow()) {
+            ++s.refused;
+            ++s.gpu_overflow;
+            LOG_WARNING(Lib_Pad,
+                        "jstars synctest: window at frame {} NOT rewound: {} GPU-mapped pages "
+                        "written, more than the {} MiB pre-image store (gpumax=)",
+                        s.window_start, s.gpu_journal->Pages() + s.gpu_journal->dropped,
+                        s.opt.gpu_max_mb);
+            EndWindow(s);
+            return;
+        }
+        if (!s.opt.quiesce) {
+            GpuRestore(s); // no parked hook: restore right before the load
+        }
         // Rewind to the window start and play it again with the recorded pad data.
         const Snapshot::BoundaryContext* ctx = nullptr;
         const Status ls = s.session.Load(s.window_start, &ctx);
@@ -1184,6 +1435,7 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
             return;
         }
         if (k >= s.opt.depth) {
+            GpuCompare(s);
             ++s.passed;
             EndWindow(s);
         }

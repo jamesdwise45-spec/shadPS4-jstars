@@ -47,6 +47,8 @@ public:
     virtual void SetAllowedLocked(Client c, uintptr_t addr, size_t size, u8 allowed) = 0;
     /// Effective (intersected) access of the page containing addr.
     virtual u8 EffectiveLocked(uintptr_t addr) const = 0;
+    /// What client `c` alone allows on the page containing addr.
+    virtual u8 AllowedLocked(Client c, uintptr_t addr) const = 0;
     virtual bool Contains(uintptr_t addr) const = 0;
 
     void Lock() {
@@ -78,6 +80,7 @@ public:
 
     void SetAllowedLocked(Client c, uintptr_t addr, size_t size, u8 allowed) override;
     u8 EffectiveLocked(uintptr_t addr) const override;
+    u8 AllowedLocked(Client c, uintptr_t addr) const override;
     bool Contains(uintptr_t addr) const override {
         return addr >= base && addr < base + size;
     }

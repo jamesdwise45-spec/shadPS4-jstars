@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <vector>
+#include "jstars/snapshot/page_tracker.h"
+
+// Rewinding guest memory that is mapped for GPU access (synctest gpu=1).
+//
+// GuestArbiter: the process-wide ProtectionArbiter over the guest address space (sparse, one byte
+// per 4 KiB page, blocks allocated on first use). Two clients: Gpu (the GPU page manager's
+// SignalImpl::Protect, which watches CPU writes for the buffer/texture caches) and Snapshot (the
+// copy-on-write journal below). The page's OS protection is the AND of both.
+//  - Gpu calls are pass-through: every Gpu call issues its OS protection call(s) for its whole
+//    range, exactly as stock does. While no page is protected by the Snapshot client that is ONE
+//    call with the Gpu's own permission (stock behaviour, bit for bit); otherwise the range is
+//    split into runs of (Gpu permission AND Snapshot permission).
+//  - Snapshot calls issue OS calls only for pages whose effective protection changes.
+// The arbiter only exists when the synctest asks for it (JSTARS_SYNCTEST ... gpu=1); otherwise the
+// page manager calls the OS exactly as before (one atomic load of a null pointer on its paths).
+//
+// CowJournal: copy-on-first-write pre-images of a set of ranges. Arm() write-protects the ranges
+// (Snapshot client); the first write fault on a page copies the page as it was (the fault happens
+// before the write) and lifts the Snapshot protection of that page; if the Gpu client still
+// protects it the fault is passed on to the GPU handler, after which the write retries. Restore()
+// lifts every Snapshot protection and writes the pre-images back through the normal guest address:
+// a page the GPU caches watch faults into the GPU handler exactly like a game write, which
+// invalidates the cached copy (re-upload on next use). Only pages written since Arm() cost memory.
+namespace JStars::Snapshot {
+
+class GuestArbiter final : public ProtectionArbiter {
+public:
+    using OsProtectFn = void (*)(uintptr_t addr, size_t size, u8 access);
+    static constexpr unsigned kPageBits = 12;
+    static constexpr size_t kPage = size_t{1} << kPageBits;
+
+    explicit GuestArbiter(OsProtectFn os_protect, unsigned address_bits = 40);
+    ~GuestArbiter() override;
+
+    void SetAllowedLocked(Client c, uintptr_t addr, size_t size, u8 allowed) override;
+    u8 EffectiveLocked(uintptr_t addr) const override;
+    u8 AllowedLocked(Client c, uintptr_t addr) const override;
+    bool Contains(uintptr_t addr) const override {
+        return (addr >> address_bits) == 0;
+    }
+
+    /// Pages the Snapshot client currently denies anything on.
+    u64 SnapshotPages() const {
+        return snapshot_pages;
+    }
+    u64 gpu_calls = 0;      // Gpu-client calls seen
+    u64 gpu_split = 0;      // ... of them split because Snapshot protections were present
+
+private:
+    static constexpr unsigned kL2Bits = 16;
+    u8* Block(uintptr_t page, bool create);
+    const u8* Block(uintptr_t page) const;
+    u8 Denied(uintptr_t page) const;
+    void Os(uintptr_t first_page, uintptr_t pages, u8 access);
+
+    OsProtectFn os_protect;
+    unsigned address_bits;
+    std::vector<std::unique_ptr<u8[]>> l1; // denied bits: 2 per client (bit set = denied)
+    u64 snapshot_pages = 0;
+};
+
+class CowJournal {
+public:
+    struct Range {
+        uintptr_t start;
+        uintptr_t end;
+    };
+    enum class Fault { NotOurs, Retry, PassOn };
+
+    CowJournal(ProtectionArbiter& arbiter, size_t max_bytes, size_t page = 4096);
+    ~CowJournal();
+    CowJournal(const CowJournal&) = delete;
+    CowJournal& operator=(const CowJournal&) = delete;
+
+    /// Forgets the old journal, write-protects `ranges` (Snapshot client) and starts journaling.
+    void Arm(std::vector<Range> ranges);
+    /// Lifts every Snapshot protection; the journal is kept (Restore() still works).
+    void Disarm();
+    bool Armed() const {
+        return armed.load(std::memory_order_acquire);
+    }
+
+    /// Fault entry. `other_writer`: the faulting thread is not game code (GPU command processor):
+    /// its page is journaled but flagged, and Restore() skips it unless asked.
+    Fault OnWriteFault(uintptr_t addr, bool other_writer);
+
+    struct RestoreResult {
+        u64 restored = 0;
+        u64 skipped_other = 0;
+    };
+    /// Disarm(), then writes every journaled pre-image back (outside the arbiter lock).
+    RestoreResult Restore(bool include_other);
+
+    size_t Pages() const {
+        return entries.size();
+    }
+    uintptr_t PageAddr(size_t i) const {
+        return entries[i].page;
+    }
+    bool PageByOther(size_t i) const {
+        return entries[i].other;
+    }
+    size_t PageSize() const {
+        return page;
+    }
+
+    // Counters of the current arm (reset by Arm()).
+    u64 armed_pages = 0;  // pages write-protected at Arm()
+    u64 faults = 0;       // write faults inside the armed ranges
+    u64 passed_on = 0;    // ... handed to the next handler (GPU still protects / not readable)
+    u64 other_faults = 0; // faults from the other writer (GPU thread)
+    u64 other_pages = 0;  // pages whose first write came from the other writer
+    u64 dropped = 0;      // pages not journaled because the store was full
+    bool Overflow() const {
+        return dropped != 0;
+    }
+
+private:
+    struct Entry {
+        uintptr_t page;
+        bool other;
+    };
+    bool InRanges(uintptr_t addr) const;
+    u8* SlabFor(size_t index); // commits on demand; null = full
+
+    ProtectionArbiter& arbiter;
+    size_t page;
+    size_t max_pages;
+    std::atomic<bool> armed{false};
+    std::vector<Range> ranges;
+    std::vector<Entry> entries;
+    u8* slab = nullptr;
+    size_t slab_committed = 0;
+    size_t slab_reserved = 0;
+};
+
+/// Whether JSTARS_SYNCTEST asks for gpu=1 (read once).
+bool GuestArbiterRequested();
+/// Creates the process-wide arbiter (page manager, before any protection call). Idempotent.
+GuestArbiter* EnableGuestArbiter(GuestArbiter::OsProtectFn os_protect);
+
+namespace Detail {
+extern std::atomic<GuestArbiter*> g_guest_arbiter;
+extern std::atomic<CowJournal*> g_guest_journal;
+} // namespace Detail
+
+/// Null unless EnableGuestArbiter() ran.
+inline GuestArbiter* ActiveGuestArbiter() {
+    return Detail::g_guest_arbiter.load(std::memory_order_acquire);
+}
+/// The journal the page manager's write-fault handler consults first (null = none).
+inline void SetGuestJournal(CowJournal* j) {
+    Detail::g_guest_journal.store(j, std::memory_order_release);
+}
+inline CowJournal::Fault GuestWriteFault(uintptr_t addr, bool other_writer) {
+    CowJournal* j = Detail::g_guest_journal.load(std::memory_order_acquire);
+    if (j == nullptr || !j->Armed()) {
+        return CowJournal::Fault::NotOurs;
+    }
+    return j->OnWriteFault(addr, other_writer);
+}
+
+} // namespace JStars::Snapshot

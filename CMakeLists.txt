@@ -660,6 +660,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/snapshot/kobject_journal.h
             src/jstars/snapshot/page_tracker.cpp
             src/jstars/snapshot/page_tracker.h
+            src/jstars/snapshot/gpu_cow.cpp
+            src/jstars/snapshot/gpu_cow.h
             src/jstars/snapshot/quiescence.cpp
             src/jstars/snapshot/quiescence.h
             src/jstars/snapshot/region_json.cpp
