@@ -19,6 +19,9 @@
 // is the result of the previous frame's simulation, which the render thread flips next); its present time ends the
 // measurement. The flip submitted just before that boundary is the lower bound (present_lo_ms).
 //
+// Which fighter: Config::fighter_of_player, or auto (default): the first fighter that was idle at the press and
+// reacts, until a player's presses agree on one fighter, which is then the only one watched (see Config).
+//
 // Robustness: a press counts only if the fighter was quiet (no signal over `quiet_frames` presented samples before
 // the press) -- `quiet` column; the analyzer drops unquiet presses. Every on-field fighter is checked too, and the
 // first one(s) to react are written (`first_fighters`), so a control swap (own pad moves the other fighter) shows.
@@ -32,7 +35,7 @@
 
 namespace JStars::LatencyProbe {
 
-constexpr int kMaxFighters = 6; // on-field fighters (leads, partners, supports); 7 and 8 are parked bodies
+constexpr int kMaxFighters = 9; // the fight-state items tf0..tf8 / st0..st8
 constexpr int kMaxPlayers = 4;
 
 enum Signal : uint32_t {
@@ -82,14 +85,20 @@ struct Config {
     float anim_eps = 0.004f;  // seconds
     uint32_t triggers = kState | kJump | kMove;
     uint32_t probe_buttons = 0; // rising edges of these start "seen" watches (0: no seen watches)
-    std::array<int, kMaxPlayers> fighter_of_player{0, 1, -1, -1};
+    // Fighter index of each player; -1 = auto: the press is credited to the first fighter that was quiet at the press
+    // and reacts ("first"), and once a player's presses agree (learn_votes reactions, a strict majority on one
+    // fighter) that fighter is watched ("learned"). The roster order differs between modes (1P: P1 = 0; 2P: P2 has
+    // been 3 or 4), so a fixed default would be wrong somewhere.
+    std::array<int, kMaxPlayers> fighter_of_player{-1, -1, -1, -1};
+    int learn_votes = 3;
 };
 
 struct Row {
     std::string kind;          // "script" or "seen"
     int id = 0;                // watch number (1-based, in press order)
     int player = -1;           // game player (0 = P1)
-    int fighter = -1;          // watched fighter
+    int fighter = -1;          // the fighter whose reaction counts (-1: none reacted in auto mode)
+    std::string owner_source;  // "set" (configured), "learned" (earlier presses), "first" (first quiet fighter to react)
     uint32_t buttons = 0;
     int64_t press_frame = -1;  // presented-frame index of the press (the frame whose simulation reads it)
     double press_ms = -1;      // probe clock at the press
@@ -100,6 +109,7 @@ struct Row {
     uint32_t signals = 0;      // trigger signals that fired on the reaction frame
     int64_t state_frame = -1, jump_frame = -1, move_frame = -1, anim_frame = -1;
     std::string first_fighters; // fighters whose trigger fired first ("0", "0|1"), "-" if none
+    std::string fired;          // every fighter that fired in the window, "fighter:frame|...", "-" if none
     bool owner_first = false;   // the watched fighter is among them
     bool quiet = false;
     double reaction_ms = -1;    // probe clock at the reaction boundary
@@ -150,6 +160,8 @@ private:
         FighterSample base[kMaxFighters];
         FighterSample prev[kMaxFighters];
         int64_t fighter_fired[kMaxFighters];
+        int64_t sig_frame[kMaxFighters][4];
+        uint32_t candidates = 0;    // fighters whose reaction may count
         int64_t done_at = -1;       // presented frame after which the watch stops sampling
         uint64_t reaction_flip = 0; // submit sequence of the reaction's flip (0: not yet)
         int64_t present_deadline = -1;
@@ -159,6 +171,7 @@ private:
     void Finish(Watch& w);
     bool TryPresent(Watch& w);
     bool QuietBefore(int fighter) const;
+    int LearnedOwner(int player) const;
 
     Config cfg_;
     int64_t frame_ = 0;       // presented samples so far
@@ -173,6 +186,7 @@ private:
     std::deque<std::pair<uint64_t, std::pair<double, double>>> present_times_; // seq -> (t, abs)
     std::array<uint32_t, kMaxPlayers> last_input_{};
     std::array<int64_t, kMaxPlayers> last_watch_frame_{-1000000, -1000000, -1000000, -1000000};
+    std::array<std::array<int, kMaxFighters>, kMaxPlayers> votes_{}; // auto owner: quiet reactions per fighter
 };
 
 } // namespace JStars::LatencyProbe

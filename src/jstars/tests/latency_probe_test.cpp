@@ -9,7 +9,7 @@
 // (netplay); re-run boundaries are skipped and counted; idle animation loops do not trigger by default; an unquiet
 // fighter (walking, or reacting already) is flagged; a press with no reaction times out with -1; a control swap
 // (the other fighter reacts) shows in first_fighters / owner_first; "seen" watches from game input edges with
-// de-duplication; the CSV line has as many fields as the header; signal parsing.
+// de-duplication; the auto owner (first quiet fighter, then learned); the CSV line has as many fields as the header; signal parsing.
 //   build: cl /std:c++20 /EHsc /I src src\jstars\latency_probe_core.cpp src\jstars\tests\latency_probe_test.cpp
 
 #include <cstdio>
@@ -71,6 +71,8 @@ struct Sim {
         det.OnSample(s);
         if (!rerun) {
             for (auto& x : f) {
+                x.x += x.vx;
+                x.z += x.vz;
                 x.anim_t += 1.0f / 30.0f;
                 if (x.anim_t > 2.0f) {
                     x.anim_t = 0; // idle loop restarts its animation every 2 s
@@ -101,6 +103,7 @@ struct Sim {
 static Config Cfg() {
     Config c;
     c.probe_buttons = 0x4000; // CROSS
+    c.fighter_of_player = {0, 1, -1, -1};
     return c;
 }
 
@@ -332,7 +335,56 @@ static void TestFlushAndWatching() {
     CHECK(!sim.det.Watching());
 }
 
+// Auto owner: the first quiet fighter to react; a walking COM fighter is not a candidate; after three agreeing
+// presses the owner is learned and only it counts.
+static void TestAutoOwner() {
+    Config c = Cfg();
+    c.fighter_of_player = {-1, -1, -1, -1};
+    Sim sim(c);
+    sim.f[2].valid = true; // a COM partner, walking the whole time
+    sim.f[2].vx = 0.2f;
+    std::vector<Row> rows;
+    for (int k = 0; k < 5; ++k) {
+        sim.Run(20);
+        sim.Boundary();
+        sim.det.OnPress(0, 0x4000, sim.t, 0);
+        sim.Flip();
+        sim.Advance();
+        sim.Run(1);
+        if (k == 4) {
+            sim.f[1].state = 99; // the other player's fighter reacts first this time
+        }
+        sim.Run(1);
+        sim.f[0].y = 0.5f; // reaction of fighter 0 at press + 3
+        sim.f[0].vy = 0.2f;
+        sim.Run(8);
+        sim.f[0].y = 0;
+        sim.f[0].vy = 0;
+        sim.f[1].state = 120;
+        sim.Run(20);
+        for (const auto& r : sim.det.TakeRows()) {
+            rows.push_back(r);
+        }
+    }
+    for (const auto& r : sim.Done()) {
+        rows.push_back(r);
+    }
+    CHECK(rows.size() == 5);
+    if (rows.size() == 5) {
+        for (int k = 0; k < 3; ++k) {
+            CHECK(rows[k].owner_source == "first" && rows[k].fighter == 0 && rows[k].latency_frames == 3);
+            CHECK(rows[k].quiet);
+        }
+        CHECK(rows[3].owner_source == "learned" && rows[3].fighter == 0 && rows[3].latency_frames == 3);
+        CHECK(rows[4].owner_source == "learned" && rows[4].fighter == 0 && rows[4].latency_frames == 3);
+        CHECK(rows[4].first_fighters == "1" && !rows[4].owner_first);
+        CHECK(rows[4].fired.find("1:") != std::string::npos);
+        CHECK(rows[0].fired.find("2:") == std::string::npos); // walking from the start: never a fresh signal
+    }
+}
+
 int main() {
+    TestAutoOwner();
     TestJump();
     TestStateAndMove();
     TestNetplayDelay();

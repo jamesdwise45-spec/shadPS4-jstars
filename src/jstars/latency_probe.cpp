@@ -130,7 +130,11 @@ void Decide() {
     if (!np.empty() && np != "0") {
         s->local_player = np.rfind("join", 0) == 0 ? 1 : 0;
     }
-    s->out << "# jstars latency probe: fighters " << cfg.fighter_of_player[0] << ',' << cfg.fighter_of_player[1]
+    const auto owner = [&](int p) {
+        const int f = cfg.fighter_of_player[size_t(p)];
+        return f < 0 ? std::string("auto") : std::to_string(f);
+    };
+    s->out << "# jstars latency probe: fighters " << owner(0) << ',' << owner(1)
            << "; triggers " << SignalNames(cfg.triggers) << "; seen buttons 0x" << std::hex << cfg.probe_buttons
            << std::dec << "; script probe steps " << g_probe_steps << "; local player "
            << (s->local_player < 0 ? std::string("pad") : std::to_string(s->local_player + 1)) << '\n';

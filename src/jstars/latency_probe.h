@@ -12,7 +12,8 @@
 //   JSTARS_LATENCY_PROBE=0           off
 //   unset                            on only when JSTARS_FRAME_LOG is set AND the pad script has "probe" steps
 //                                    (Run-Test runs then get <run>\latency.csv)
-//   JSTARS_LATENCY_FIGHTERS=0,1      fighter index (fight-state items tf<i>/st<i>) of player 1, player 2, ...
+//   JSTARS_LATENCY_FIGHTERS=0,3      fighter index (fight-state items tf<i>/st<i>) of player 1, player 2, ...;
+//                                    default / -1: auto (first idle fighter to react, then the learned owner)
 //   JSTARS_LATENCY_SIGNALS=state,jump,move   reaction triggers (anim also possible)
 //   JSTARS_LATENCY_BUTTONS=CROSS+SQUARE      buttons whose rising edge in the game's input starts a "seen" watch
 //                                    (the other PC's presses, real pad presses); default: the script's probe buttons

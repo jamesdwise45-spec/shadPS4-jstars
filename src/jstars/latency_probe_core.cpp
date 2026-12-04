@@ -104,17 +104,62 @@ bool Detector::QuietBefore(int fighter) const {
     return true;
 }
 
+int Detector::LearnedOwner(int player) const {
+    if (player < 0 || player >= kMaxPlayers) {
+        return -1;
+    }
+    const auto& v = votes_[size_t(player)];
+    int total = 0, best = -1;
+    for (int f = 0; f < kMaxFighters; ++f) {
+        total += v[size_t(f)];
+        if (best < 0 || v[size_t(f)] > v[size_t(best)]) {
+            best = f;
+        }
+    }
+    if (total < cfg_.learn_votes || best < 0 || 2 * v[size_t(best)] <= total) {
+        return -1;
+    }
+    return best;
+}
+
 void Detector::StartWatch(Watch& w, int player) {
     w.row.id = next_id_++;
     w.row.player = player;
-    w.row.fighter = (player >= 0 && player < kMaxPlayers) ? cfg_.fighter_of_player[size_t(player)] : -1;
     w.row.press_frame = have_last_ ? frame_ - 1 : -1;
+    uint32_t quiet = 0, valid = 0;
     for (int f = 0; f < kMaxFighters; ++f) {
         w.base[f] = have_last_ ? last_.fighters[size_t(f)] : FighterSample{};
         w.prev[f] = w.base[f];
         w.fighter_fired[f] = -1;
+        for (auto& x : w.sig_frame[f]) {
+            x = -1;
+        }
+        if (w.base[f].valid) {
+            valid |= 1u << f;
+            if (QuietBefore(f)) {
+                quiet |= 1u << f;
+            }
+        }
     }
-    w.row.quiet = have_last_ && QuietBefore(w.row.fighter);
+    const int set = (player >= 0 && player < kMaxPlayers) ? cfg_.fighter_of_player[size_t(player)] : -1;
+    const int learned = LearnedOwner(player);
+    if (set >= 0 && set < kMaxFighters) {
+        w.row.owner_source = "set";
+        w.row.fighter = set;
+    } else if (learned >= 0) {
+        w.row.owner_source = "learned";
+        w.row.fighter = learned;
+    } else {
+        w.row.owner_source = "first";
+    }
+    if (w.row.fighter >= 0) {
+        w.candidates = 1u << w.row.fighter;
+        w.row.quiet = (quiet & w.candidates) != 0;
+    } else {
+        // Auto: any fighter that was idle at the press; if none was, any fighter (and the row is not quiet).
+        w.candidates = quiet != 0 ? quiet : valid;
+        w.row.quiet = quiet != 0;
+    }
     if (player >= 0 && player < kMaxPlayers) {
         last_watch_frame_[size_t(player)] = frame_;
     }
@@ -184,12 +229,14 @@ void Detector::OnSample(const Sample& s) {
             if ((sig & cfg_.triggers) && w.fighter_fired[f] < 0) {
                 w.fighter_fired[f] = idx;
             }
-            if (f == w.row.fighter) {
-                if ((sig & kState) && w.row.state_frame < 0) w.row.state_frame = idx;
-                if ((sig & kJump) && w.row.jump_frame < 0) w.row.jump_frame = idx;
-                if ((sig & kMove) && w.row.move_frame < 0) w.row.move_frame = idx;
-                if ((sig & kAnim) && w.row.anim_frame < 0) w.row.anim_frame = idx;
+            for (int b = 0; b < 4; ++b) {
+                if ((sig & (1u << b)) && w.sig_frame[f][b] < 0) {
+                    w.sig_frame[f][b] = idx;
+                }
+            }
+            if (w.candidates & (1u << f)) {
                 if ((sig & cfg_.triggers) && w.row.reaction_frame < 0) {
+                    w.row.fighter = f;
                     w.row.reaction_frame = idx;
                     w.row.signals = sig & cfg_.triggers;
                     w.row.reaction_ms = s.t_ms;
@@ -270,6 +317,26 @@ void Detector::OnPresent(uint64_t seq, double t_ms, double abs_ms) {
 
 void Detector::Finish(Watch& w) {
     Row& r = w.row;
+    if (r.fighter >= 0) {
+        r.state_frame = w.sig_frame[r.fighter][0];
+        r.jump_frame = w.sig_frame[r.fighter][1];
+        r.move_frame = w.sig_frame[r.fighter][2];
+        r.anim_frame = w.sig_frame[r.fighter][3];
+    }
+    r.fired.clear();
+    for (int f = 0; f < kMaxFighters; ++f) {
+        if (w.fighter_fired[f] >= 0) {
+            r.fired += (r.fired.empty() ? "" : "|") + std::to_string(f) + ":" + std::to_string(w.fighter_fired[f]);
+        }
+    }
+    if (r.fired.empty()) {
+        r.fired = "-";
+    }
+    // Auto owner: a quiet press whose reaction was found votes for its fighter.
+    if (r.reaction_frame >= 0 && r.quiet && r.fighter >= 0 && r.player >= 0 && r.player < kMaxPlayers &&
+        r.owner_source != "set") {
+        ++votes_[size_t(r.player)][size_t(r.fighter)];
+    }
     int64_t first = -1;
     for (int f = 0; f < kMaxFighters; ++f) {
         if (w.fighter_fired[f] >= 0 && (first < 0 || w.fighter_fired[f] < first)) {
@@ -315,8 +382,8 @@ bool Detector::Watching() const {
 }
 
 std::string Detector::CsvHeader() {
-    return "kind,id,player,fighter,buttons,press_frame,press_ms,press_abs_ms,seen_frame,seen_in_rerun,"
-           "reaction_frame,latency_frames,signals,state_frame,jump_frame,move_frame,anim_frame,first_fighters,"
+    return "kind,id,player,fighter,owner_source,buttons,press_frame,press_ms,press_abs_ms,seen_frame,seen_in_rerun,"
+           "reaction_frame,latency_frames,signals,state_frame,jump_frame,move_frame,anim_frame,first_fighters,fired,"
            "owner_first,quiet,reaction_ms,present_lo_ms,present_ms,present_abs_ms,latency_ms,frame_ms,rerun_samples,"
            "netplay,delay,rtt_ms,resims,max_depth,mispredicted";
 }
@@ -325,11 +392,11 @@ std::string Detector::CsvLine(const Row& r) {
     std::ostringstream o;
     char buttons[16];
     std::snprintf(buttons, sizeof buttons, "0x%x", r.buttons);
-    o << r.kind << ',' << r.id << ',' << r.player << ',' << r.fighter << ',' << buttons << ',' << r.press_frame
+    o << r.kind << ',' << r.id << ',' << r.player << ',' << r.fighter << ',' << r.owner_source << ',' << buttons << ',' << r.press_frame
       << ',' << Num(r.press_ms) << ',' << Num(r.press_abs_ms) << ',' << r.seen_frame << ','
       << (r.seen_in_rerun ? 1 : 0) << ',' << r.reaction_frame << ',' << r.latency_frames << ','
       << SignalNames(r.signals) << ',' << r.state_frame << ',' << r.jump_frame << ',' << r.move_frame << ','
-      << r.anim_frame << ',' << r.first_fighters << ',' << (r.owner_first ? 1 : 0) << ',' << (r.quiet ? 1 : 0)
+      << r.anim_frame << ',' << r.first_fighters << ',' << r.fired << ',' << (r.owner_first ? 1 : 0) << ',' << (r.quiet ? 1 : 0)
       << ',' << Num(r.reaction_ms) << ',' << Num(r.present_lo_ms) << ',' << Num(r.present_ms) << ','
       << Num(r.present_abs_ms) << ',' << Num(r.latency_ms) << ',' << Num(r.frame_ms) << ',' << r.rerun_samples
       << ',' << (r.net.netplay ? 1 : 0) << ',' << r.net.delay << ',' << Num(r.net.rtt_ms) << ',' << r.net.resims
