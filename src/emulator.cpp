@@ -48,6 +48,7 @@
 #include "core/memory/kernel.h"
 #include "core/user_settings.h"
 #include "emulator.h"
+#include "jstars/extra_fighters/extra_fighters.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderdoc.h"
 
@@ -396,6 +397,8 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 
     // Applications expect to be run from /app0 so mount the file's parent path as app0.
     auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
+    // JStars extra fighters (Enhanced, off by default): their pack is layered above -mods.
+    Core::FileSys::MntPoints::extra_overlay = JStars::ExtraFighters::PrepareMount(game_folder);
     mnt->Mount(game_folder, "/app0", true);
     // Certain games may use /hostapp as well such as CUSA001100
     mnt->Mount(game_folder, "/hostapp", true);

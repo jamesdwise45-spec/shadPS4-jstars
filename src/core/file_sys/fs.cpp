@@ -38,6 +38,7 @@ private:
 };
 
 bool MntPoints::ignore_game_patches = false;
+std::optional<std::filesystem::path> MntPoints::extra_overlay;
 
 std::string RemoveTrailingSlashes(const std::string& path) {
     // Remove trailing slashes to make comparisons simpler.
@@ -138,6 +139,11 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
     };
     // check for mods , updates,patch
     if (eligible_for_overlays) {
+        if (extra_overlay) {
+            if (auto extra = CreateBackend(*extra_overlay, /*ro=*/true)) {
+                stack.push_back(std::move(extra));
+            }
+        }
         if (auto mods = probe_overlay(host_folder, "-mods")) {
             stack.push_back(std::move(mods));
         }
@@ -263,6 +269,17 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
         return mods_path;
     } else if (path_type == HostPathType::Patch) {
         return patch_path;
+    }
+
+    if (extra_overlay && path_type == HostPathType::Default &&
+        (corrected_path.starts_with("/app0") || corrected_path.starts_with("/hostapp"))) {
+        std::filesystem::path extra_path = *extra_overlay;
+        if (!rel_path.empty()) {
+            extra_path /= rel_path;
+        }
+        if (std::filesystem::exists(extra_path)) {
+            return extra_path;
+        }
     }
 
     if ((corrected_path.starts_with("/app0") || corrected_path.starts_with("/hostapp")) &&

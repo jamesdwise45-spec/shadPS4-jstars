@@ -16,6 +16,7 @@
 #include "core/memory/kernel.h"
 #include "core/module.h"
 #include "core/tls.h"
+#include "jstars/extra_fighters/extra_fighters.h"
 
 namespace Core {
 
@@ -405,6 +406,9 @@ void Module::LoadModuleToMemory(u32& max_tls_index, bool is_dynamic) {
             MemoryPatcher::g_eboot_image_size = base_size;
             MemoryPatcher::g_eboot_name = name;
             MemoryPatcher::OnGameLoaded();
+            // JStars extra fighters: before static patching decodes the code and before the
+            // first instruction runs (no-op unless the setting is on and the pack was mounted).
+            JStars::ExtraFighters::OnEbootLoaded(base_virtual_addr, base_size);
         }
     }
 

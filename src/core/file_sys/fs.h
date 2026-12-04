@@ -38,6 +38,9 @@ inline constexpr bool NeedsCaseInsensitiveSearch = true;
 class MntPoints {
 public:
     static bool ignore_game_patches;
+    /// JStars extra fighters: a folder layered above "-mods" on /app0 and /hostapp (set before
+    /// those are mounted; nullopt = none, the stock behaviour).
+    static std::optional<std::filesystem::path> extra_overlay;
     struct MntPair {
         std::filesystem::path host_path;
         std::string mount; // e.g /app0
