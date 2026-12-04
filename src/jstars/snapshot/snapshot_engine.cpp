@@ -170,11 +170,54 @@ struct Engine::Impl {
         job.changed.fetch_add(changed, std::memory_order_relaxed);
     }
 
-    void RunAll(Job& job) {
+    // ---- job width ----------------------------------------------------------------------------
+
+    u32 last_width = 0;
+    u32 hinted_width = 0; // width of the last hinted save (0: none yet); Prewake wakes as many
+
+    // Auto width (dirty_bench, 950 dirty pages per frame): a hinted save names ~3 MiB of chunks,
+    // most of them unchanged (one 1 KiB compare each); the caller alone is as fast as 1-2 helpers
+    // there and burns the least CPU. An undone chunk costs about four times as much (delta copy,
+    // compare, copy back, rehash), so a load undoing two or more frames gets two helpers.
+    static constexpr u64 kUndoneWeight = 4;
+    static constexpr u64 kOneHelperBytes = 8ull << 20;  // below: the caller alone
+    static constexpr u64 kTwoHelperBytes = 12ull << 20; // below: one helper, above: two
+
+    u64 HintedChunks(const ChunkHint& h) const {
+        u64 n = 0;
+        for (const u64 w : h.bits) {
+            n += static_cast<u64>(__builtin_popcountll(w));
+        }
+        return n;
+    }
+
+    // Width (caller included) for a hinted job over `hinted` hinted and `undone` undone chunks.
+    u32 HintedWidth(u64 hinted, u64 undone = 0) {
+        u32 helpers = cfg.hinted_helpers;
+        if (helpers == EngineConfig::kAutoHelpers) {
+            const u64 bytes = (hinted + kUndoneWeight * undone) * cfg.chunk_size;
+            helpers = bytes < kOneHelperBytes ? 0 : bytes < kTwoHelperBytes ? 1 : 2;
+        }
+        return std::min<u32>(helpers, cfg.threads - 1) + 1;
+    }
+
+    void RunWidth(Job& job, u32 width, u32 spin) {
+        last_width = width;
+        pool->Run(&Impl::RunJob, &job, width, spin);
+    }
+    void RunFull(Job& job) {
+        RunWidth(job, cfg.threads, cfg.full_spin_us);
+    }
+
+    void RunAll(Job& job, u32 width = 0, u32 spin = 0) {
         for (auto& v : worker_region_delta) {
             std::fill(v.begin(), v.end(), 0);
         }
-        pool->Run(&Impl::RunJob, &job);
+        if (width == 0) {
+            RunFull(job);
+        } else {
+            RunWidth(job, width, spin);
+        }
         for (const auto& v : worker_region_delta) {
             for (size_t r = 0; r < v.size(); ++r) {
                 region_sum[r] += v[r];
@@ -470,6 +513,8 @@ Status Engine::Configure(const RegionSet& regions, const EngineConfig& config) {
     if (!s.pool || s.pool->Size() != config.threads) {
         s.pool = std::make_unique<WorkerPool>(config.threads);
     }
+    s.hinted_width = 0;
+    s.last_width = 0;
     s.worker_region_delta.assign(config.threads, std::vector<u64>(regs.size(), 0));
     s.ring.clear();
     s.ring.resize(config.max_frames);
@@ -521,7 +566,12 @@ Status Engine::Save(Frame frame, SaveResult* out, const ChunkHint* hint, const C
         job.kind = Impl::JobKind::Save;
         job.hint = hint;
         job.verify = hint == nullptr ? verify : nullptr;
-        s.RunAll(job);
+        if (hint != nullptr) {
+            s.hinted_width = s.HintedWidth(s.HintedChunks(*hint));
+            s.RunAll(job, s.hinted_width, s.cfg.hinted_spin_us);
+        } else {
+            s.RunAll(job);
+        }
         rec.has_delta = s.count > 0;
         if (!rec.has_delta) {
             rec.ClearDelta();
@@ -573,7 +623,7 @@ Status Engine::Drift(std::vector<u32>* out) {
     job.self = &s;
     job.kind = Impl::JobKind::Drift;
     job.drift = &per_slice;
-    s.pool->Run(&Impl::RunJob, &job);
+    s.RunFull(job);
     for (const auto& v : per_slice) {
         out->insert(out->end(), v.begin(), v.end());
     }
@@ -625,7 +675,7 @@ Status Engine::Load(Frame frame, LoadResult* out, const ChunkHint* hint, const C
     if (s.cfg.mode == EngineConfig::Mode::Copy) {
         job.kind = Impl::JobKind::CopyLoad;
         job.slot = s.At(k).slot.get();
-        s.pool->Run(&Impl::RunJob, &job);
+        s.RunFull(job);
     } else {
         job.kind = Impl::JobKind::Load;
         job.undo_from = s.count;
@@ -633,7 +683,17 @@ Status Engine::Load(Frame frame, LoadResult* out, const ChunkHint* hint, const C
         job.hint = hint;
         job.verify = hint == nullptr ? verify : nullptr;
         s.NextLoadEpoch();
-        s.RunAll(job);
+        if (hint != nullptr) {
+            u64 undone = 0;
+            for (u32 i = k + 1; i < s.count; ++i) {
+                for (const SlicePart& p : s.At(i).parts) {
+                    undone += p.ids.size();
+                }
+            }
+            s.RunAll(job, s.HintedWidth(s.HintedChunks(*hint), undone), s.cfg.hinted_spin_us);
+        } else {
+            s.RunAll(job);
+        }
     }
     for (u32 i = k + 1; i < s.count; ++i) {
         s.At(i).ClearDelta();
@@ -649,9 +709,18 @@ Status Engine::Load(Frame frame, LoadResult* out, const ChunkHint* hint, const C
 }
 
 void Engine::Prewake() {
-    if (impl->pool) {
-        impl->pool->Wake();
+    Impl& s = *impl;
+    if (!s.pool) {
+        return;
     }
+    const u32 width = s.hinted_width != 0 ? s.hinted_width : s.cfg.threads;
+    if (width > 1) {
+        s.pool->Wake(width, s.cfg.prewake_spin_us);
+    }
+}
+
+u32 Engine::LastWidth() const {
+    return impl->last_width;
 }
 
 Status Engine::DropNewest() {

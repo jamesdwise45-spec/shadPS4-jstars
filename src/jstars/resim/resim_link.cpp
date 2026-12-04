@@ -109,6 +109,9 @@ struct Options {
     u32 verify = 60;
     // JSTARS_NETPLAY_RESIM_SETTLE_FAST=0: settled saves always pay the full settle pause.
     bool settle_fast = true;
+    // JSTARS_NETPLAY_RESIM_WORKERS=auto|<n>: compare helper threads beside the saving thread for the
+    // hinted saves/loads (auto: 0-2 by the bytes to compare). Full and verified ones use all 8.
+    u32 workers = Snapshot::EngineConfig::kAutoHelpers;
     // JSTARS_NETPLAY_RESIM_SIM_MS / _BUDGET_MS: start value of the re-run frame cost fed to the delay policy
     // (replaced by the measured one) and the re-run time affordable per 33.3 ms tick.
     double sim_ms = 8.0;
@@ -182,6 +185,7 @@ struct State {
     // per-frame costs (ms) since the last stats line
     Cost c_save, c_save_park, c_save_engine, c_load, c_load_park, c_load_engine, c_rerun;
     u64 full_saves = 0, hinted_pages = 0, hinted_ops = 0, seen_saves = 0, seen_loads = 0;
+    bool hint_off_logged = false; // the dirty-page hint turned itself off after a verified miss
     // measured re-run frame cost fed to the delay policy
     std::chrono::steady_clock::time_point last_run_t{};
     bool last_run_timed = false;
@@ -220,6 +224,10 @@ Options ParseOptions() {
     o.settle_fast = !EnvOff("JSTARS_NETPLAY_RESIM_SETTLE_FAST");
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_VERIFY"); v != nullptr && *v != '\0') {
         o.verify = static_cast<u32>(std::strtoul(v, nullptr, 10));
+    }
+    if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_WORKERS");
+        v != nullptr && *v != '\0' && std::strcmp(v, "auto") != 0) {
+        o.workers = static_cast<u32>(std::min<unsigned long>(std::strtoul(v, nullptr, 10), 63));
     }
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_SIM_MS"); v != nullptr && *v != '\0') {
         o.sim_ms = std::clamp(std::strtod(v, nullptr), 0.5, 33.0);
@@ -443,6 +451,7 @@ bool Configure(State& s, u64 boundary_rsp) {
     }
     Snapshot::SessionConfig cfg;
     cfg.engine.max_frames = static_cast<u32>(Net::GameLink::ResimWindow() + 6);
+    cfg.engine.hinted_helpers = s.opt.workers;
     if (s.opt.park) {
         cfg.park_timeout_us = s.opt.park_ms * 1000;
         s.snap.SetBoundaryWorker(Park::SelfId());
@@ -465,6 +474,10 @@ bool Configure(State& s, u64 boundary_rsp) {
             s.dirty->SetVerifyEvery(s.opt.verify);
             Snapshot::SetGuestCpuTracker(s.dirty.get());
         }
+        // The page holding the boundary rsp is shared with this thread's own host frames (hook,
+        // driver, Save run just below rsp): protecting it while the arbiter lock is held could
+        // fault on this thread and spin on its own lock. Never protected, always compared.
+        s.dirty->SetUntracked(static_cast<uintptr_t>(boundary_rsp), 1);
         s.snap.SetDirtyTracker(s.dirty.get());
     } else {
         s.snap.SetDirtyTracker(nullptr);
@@ -492,11 +505,16 @@ bool Configure(State& s, u64 boundary_rsp) {
     LOG_INFO(Lib_Pad,
              "jstars resim: configured at boundary {}: {} regions, {} MiB, main stack {:#x}-{:#x}; GPU-mapped {} "
              "({} ranges, {} MiB, per-frame journal); parking {}; ring {} frames; dirty-page hint {} ({} pages, "
-             "verify every {}); settle fast path {}; {:.1f} ms",
+             "verify every {}); hinted compare helpers {}; settle fast path {}; {:.1f} ms",
              s.boundaries, s.regions.Regions().size(), s.regions.IncludedBytes() >> 20, boundary_rsp,
              rl.main_stack_top, s.opt.gpu ? "rewound" : "NOT rewound", s.gpu_ranges.size(),
              s.gpu_range_bytes >> 20, s.opt.park ? "on" : "OFF", cfg.engine.max_frames,
-             dirty_off != nullptr ? dirty_off : "on", s.dirty ? s.dirty->Stats().tracked_pages : 0, s.opt.verify,
+             dirty_off != nullptr               ? dirty_off
+             : s.dirty && s.dirty->HintOff() ? "OFF (a verified save found a missed change earlier)"
+                                               : "on",
+             s.dirty ? s.dirty->Stats().tracked_pages : 0, s.opt.verify,
+             s.opt.workers == Snapshot::EngineConfig::kAutoHelpers ? std::string("auto (0-2)")
+                                                                   : std::to_string(s.opt.workers),
              s.opt.settle_fast ? "on" : "OFF",
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return true;
@@ -623,19 +641,25 @@ void LogStats(State& s, bool force) {
                  "{:.2f}/{:.2f}, compare+copy {:.2f}/{:.2f}); load {:.2f}/{:.2f} ({} loads; park {:.2f}/{:.2f}, "
                  "restore {:.2f}/{:.2f}); re-run frame {:.2f}/{:.2f} ({} frames), delay policy uses {:.2f}; settle "
                  "fast {} / full {}; dirty hint {}: {:.0f} pages per hinted op, {} faults, {} re-arms ({} after "
-                 "mapping changes), {} verified, {} MISSED chunks, {} backing writes",
+                 "mapping changes), {} verified, {} MISSED chunks, {} backing writes, {} faults retried during "
+                 "arm/disarm",
                  s.c_save.Avg(), s.c_save.max, s.c_save.n, s.full_saves, s.c_save_park.Avg(), s.c_save_park.max,
                  s.c_save_engine.Avg(), s.c_save_engine.max, s.c_load.Avg(), s.c_load.max, s.c_load.n,
                  s.c_load_park.Avg(), s.c_load_park.max, s.c_load_engine.Avg(), s.c_load_engine.max,
                  s.c_rerun.Avg(), s.c_rerun.max, s.c_rerun.n, s.cost_sent, s.snap.Workers().FastSettles(),
-                 s.snap.Workers().FullSettles(), s.snap.DirtyTracker() ? "on" : "off",
+                 s.snap.Workers().FullSettles(),
+                 !s.snap.DirtyTracker()                    ? "off"
+                 : s.dirty && s.dirty->HintOff()           ? "OFF after a verified miss"
+                                                            : "on",
                  s.hinted_ops ? double(s.hinted_pages) / double(s.hinted_ops) : 0.0,
                  s.dirty ? s.dirty->Faults() : 0, dt ? dt->arms : 0, dt ? dt->gen_changes : 0,
-                 dt ? dt->verified_ops : 0, dt ? dt->missed_chunks : 0, dt ? dt->marked_backing : 0);
+                 dt ? dt->verified_ops : 0, dt ? dt->missed_chunks : 0, dt ? dt->marked_backing : 0,
+                 dt ? dt->late_faults : 0);
         if (dt != nullptr && dt->missed_chunks != 0) {
             LOG_ERROR(Lib_Pad,
-                      "jstars resim: the dirty-page hint missed {} changed chunks (the verified saves caught them); "
-                      "rerun with JSTARS_NETPLAY_RESIM_DIRTY=0 and report this log",
+                      "jstars resim: the dirty-page hint missed {} changed chunks (the verified saves caught them) "
+                      "and was turned off for the rest of the match; rerun with JSTARS_NETPLAY_RESIM_DIRTY=0 and "
+                      "report this log",
                       dt->missed_chunks);
         }
         s.c_save = s.c_save_park = s.c_save_engine = s.c_load = s.c_load_park = s.c_load_engine = s.c_rerun = {};
@@ -731,6 +755,14 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
 
 // The save / load the driver just ran (if any): their cost parts.
 void RecordCosts(State& s) {
+    if (s.dirty && s.dirty->HintOff() && !s.hint_off_logged) {
+        s.hint_off_logged = true;
+        LOG_ERROR(Lib_Pad,
+                  "jstars resim: boundary {}: a verified save/load found {} changed chunks the dirty-page hint did "
+                  "not name; the hint is OFF for the rest of the match (every save/load compares everything). "
+                  "Rerun with JSTARS_NETPLAY_RESIM_DIRTY=0 and report this log",
+                  s.boundaries, s.dirty->Stats().missed_chunks);
+    }
     const auto& c = s.snap.Stats();
     if (c.saves != s.seen_saves) {
         s.seen_saves = c.saves;

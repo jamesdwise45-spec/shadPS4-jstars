@@ -21,14 +21,42 @@ RegionDirtyTracker::~RegionDirtyTracker() {
     Disarm();
 }
 
-const RegionDirtyTracker::Run* RegionDirtyTracker::FindLocked(uintptr_t addr) const {
-    auto it = std::upper_bound(runs.begin(), runs.end(), addr,
+const RegionDirtyTracker::Run* RegionDirtyTracker::FindIn(const std::vector<Run>& list, uintptr_t addr,
+                                                          size_t page) {
+    auto it = std::upper_bound(list.begin(), list.end(), addr,
                                [](uintptr_t a, const Run& r) { return a < r.start; });
-    if (it == runs.begin()) {
+    if (it == list.begin()) {
         return nullptr;
     }
     --it;
     return addr < it->start + static_cast<uintptr_t>(it->pages) * page ? &*it : nullptr;
+}
+
+const RegionDirtyTracker::Run* RegionDirtyTracker::FindLocked(uintptr_t addr) const {
+    return FindIn(runs, addr, page);
+}
+
+void RegionDirtyTracker::SetUntracked(uintptr_t addr, size_t size) {
+    untracked.clear();
+    if (size != 0) {
+        const uintptr_t mask = ~(static_cast<uintptr_t>(page) - 1);
+        untracked.emplace_back(addr & mask, (addr + size + page - 1) & mask);
+    }
+}
+
+bool RegionDirtyTracker::UntrackedPage(uintptr_t p) const {
+    for (const auto& [lo, hi] : untracked) {
+        if (p >= lo && p < hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RegionDirtyTracker::HintUntracked(const Engine& engine, ChunkHint* h) const {
+    for (const auto& [lo, hi] : untracked) {
+        engine.HintRange(h, reinterpret_cast<const void*>(lo), hi - lo);
+    }
 }
 
 uintptr_t RegionDirtyTracker::BitAddr(u32 bit) const {
@@ -42,6 +70,8 @@ void RegionDirtyTracker::Configure(const Engine& engine) {
     Disarm();
     std::vector<Run> r;
     u32 bits = 0;
+    u64 skipped = 0;
+    uintptr_t last_skipped = 0;
     const uintptr_t mask = ~(static_cast<uintptr_t>(page) - 1);
     for (u64 c = 0; c < engine.ChunkCount(); ++c) {
         const u8* addr = nullptr;
@@ -50,6 +80,11 @@ void RegionDirtyTracker::Configure(const Engine& engine) {
         const uintptr_t first = reinterpret_cast<uintptr_t>(addr) & mask;
         const uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + len + page - 1) & mask;
         for (uintptr_t p = first; p < end; p += page) {
+            if (UntrackedPage(p)) {
+                skipped += p != last_skipped;
+                last_skipped = p;
+                continue; // never protected; HintUntracked names its chunks in every hint
+            }
             if (!r.empty()) {
                 Run& last = r.back();
                 const uintptr_t last_end = last.start + static_cast<uintptr_t>(last.pages) * page;
@@ -67,6 +102,9 @@ void RegionDirtyTracker::Configure(const Engine& engine) {
         }
     }
     arbiter.Lock();
+    // A write that faulted on an old page just before Disarm lifted it may reach the handler only
+    // now: OnWriteFault still finds it in the retired list and retries.
+    retired_runs = std::move(runs);
     runs = std::move(r);
     bits_total = bits;
     words = (static_cast<size_t>(bits) + 63) / 64;
@@ -78,6 +116,7 @@ void RegionDirtyTracker::Configure(const Engine& engine) {
     hint.Resize(engine.ChunkCount());
     invalid = true;
     counters.tracked_pages = bits; // the other counters run over the whole session
+    counters.untracked_pages = skipped;
 }
 
 void RegionDirtyTracker::Disarm() {
@@ -95,6 +134,9 @@ void RegionDirtyTracker::Disarm() {
 
 void RegionDirtyTracker::Arm() {
     arbiter.Lock();
+    // Armed before the first page is protected: a writer that faults on a page protected below
+    // (it waits for the lock) then finds the tracker armed and the page in the runs.
+    armed.store(true, std::memory_order_release);
     for (size_t i = 0; i < words; ++i) {
         dirty[i].store(0, std::memory_order_relaxed);
     }
@@ -107,7 +149,6 @@ void RegionDirtyTracker::Arm() {
         arbiter.SetAllowedLocked(ProtectionArbiter::SnapshotCpu, r.start, size, kAccessRead);
         arbiter.ResyncLocked(r.start, size);
     }
-    armed.store(true, std::memory_order_release);
     arbiter.Unlock();
     ++counters.arms;
 }
@@ -188,6 +229,7 @@ void RegionDirtyTracker::HintBits(const Engine& engine, const std::vector<u32>& 
 RegionDirtyTracker::Plan RegionDirtyTracker::Finish(const Engine& engine, const std::vector<u32>& bits) {
     Plan p;
     HintBits(engine, bits, &hint);
+    HintUntracked(engine, &hint);
     p.dirty_pages = bits.size();
     ++op_count;
     if (verify_every != 0 && op_count % verify_every == 0) {
@@ -206,6 +248,13 @@ RegionDirtyTracker::Plan RegionDirtyTracker::Finish(const Engine& engine, const 
 RegionDirtyTracker::Plan RegionDirtyTracker::BeforeSave(const Engine& engine) {
     gen_before = Generation();
     if (runs.empty()) {
+        return {};
+    }
+    if (hint_off) {
+        if (armed.load(std::memory_order_relaxed)) {
+            Disarm();
+        }
+        ++counters.full_ops;
         return {};
     }
     if (!armed.load(std::memory_order_relaxed) || invalid || gen_before != gen_at_arm) {
@@ -227,6 +276,13 @@ RegionDirtyTracker::Plan RegionDirtyTracker::BeforeSave(const Engine& engine) {
 RegionDirtyTracker::Plan RegionDirtyTracker::BeforeLoad(const Engine& engine, Frame frame) {
     gen_before = Generation();
     if (runs.empty()) {
+        return {};
+    }
+    if (hint_off) {
+        if (armed.load(std::memory_order_relaxed)) {
+            Disarm();
+        }
+        ++counters.full_ops;
         return {};
     }
     if (!armed.load(std::memory_order_relaxed) || invalid || gen_before != gen_at_arm) {
@@ -291,19 +347,35 @@ void RegionDirtyTracker::After(bool ok, u64 missed) {
         invalid = true;
     }
     counters.missed_chunks += missed;
+    if (missed != 0) {
+        // The deltas of earlier hinted saves may lack this change already; never trust the hint
+        // again (the caller logs it and reports it at the end).
+        hint_off = true;
+        invalid = true;
+    }
 }
 
 RegionDirtyTracker::Fault RegionDirtyTracker::OnWriteFault(uintptr_t addr) {
-    if (!armed.load(std::memory_order_acquire)) {
-        return Fault::NotOurs;
-    }
+    const uintptr_t pg = addr & ~(static_cast<uintptr_t>(page) - 1);
     arbiter.Lock();
     const Run* r = armed.load(std::memory_order_relaxed) ? FindLocked(addr) : nullptr;
     if (r == nullptr) {
+        // Not armed (Disarm / Configure ran, or a write raced the first Arm), or not in the
+        // current runs: a page of this tracker (current or previous list) that this client no
+        // longer denies and nobody else denies faulted while its protection was being changed.
+        // The OS call is re-issued so the retry cannot fault again on a stale protection.
+        // Anything else is not ours (the GPU-mapped journal / the GPU page manager decide).
+        const bool mine = FindLocked(pg) != nullptr || FindIn(retired_runs, pg, page) != nullptr;
+        if (mine && (arbiter.AllowedLocked(ProtectionArbiter::SnapshotCpu, pg) & kAccessWrite) != 0 &&
+            (arbiter.EffectiveLocked(pg) & kAccessWrite) != 0) {
+            arbiter.ResyncLocked(pg, page);
+            ++counters.late_faults;
+            arbiter.Unlock();
+            return Fault::Retry;
+        }
         arbiter.Unlock();
         return Fault::NotOurs;
     }
-    const uintptr_t pg = addr & ~(static_cast<uintptr_t>(page) - 1);
     const u32 b = r->first_bit + static_cast<u32>((pg - r->start) / page);
     dirty[b >> 6].fetch_or(1ULL << (b & 63), std::memory_order_relaxed);
     arbiter.SetAllowedLocked(ProtectionArbiter::SnapshotCpu, pg, page, kAccessReadWrite);

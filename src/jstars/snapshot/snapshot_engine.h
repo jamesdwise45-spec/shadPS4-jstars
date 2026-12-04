@@ -49,6 +49,15 @@ struct EngineConfig {
     u32 max_frames = 12;        // saved frames kept (ring depth); oldest dropped on overflow
     u32 threads = 8;            // compare threads including the caller (8 = measured best)
     u32 slices_per_thread = 4;  // load balancing granularity
+    /// Width of a hinted Save/Load (a dirty-page hint names a few MiB at most): helper threads
+    /// beside the caller. kAutoHelpers: chosen per job from the bytes to compare (0-2 helpers).
+    /// Unhinted operations (keyframe, full, verify, Copy mode, Drift) always use `threads`.
+    /// The width never changes the results (slices are the unit of work, sums are per slice).
+    static constexpr u32 kAutoHelpers = ~0u;
+    u32 hinted_helpers = kAutoHelpers;
+    u32 hinted_spin_us = 0;    // helpers spin after a hinted job (0: block at once)
+    u32 full_spin_us = 0;      // helpers spin after an unhinted job
+    u32 prewake_spin_us = 300; // Prewake(): spin of the woken helpers while waiting for the job
 };
 
 struct SaveResult {
@@ -122,8 +131,13 @@ public:
     /// appended to `out` (unordered, may repeat). Nothing if `frame` is not saved or the newest.
     void ChunksAfter(Frame frame, std::vector<u32>* out) const;
 
-    /// Wakes the compare helpers ahead of a Save/Load (see WorkerPool::Wake).
+    /// Wakes the compare helpers ahead of a Save/Load (see WorkerPool::Wake): as many as the last
+    /// hinted save used (none for a caller-only save), all of them while no hinted save ran yet.
+    /// Helpers a job needs beyond those are woken by the job itself.
     void Prewake();
+
+    /// Workers (caller included) the last Save/Load/Drift ran with.
+    u32 LastWidth() const;
 
     /// Forgets the newest save without touching live memory (e.g. a worker raced the copy).
     Status DropNewest();

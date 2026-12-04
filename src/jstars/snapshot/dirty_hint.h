@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <utility>
 #include <vector>
 #include "jstars/snapshot/page_tracker.h"
 #include "jstars/snapshot/snapshot_engine.h"
@@ -30,7 +31,15 @@
 //  - writers that do not fault (the memory manager's backing-alias writes used by the GPU command
 //    processor and the buffer/texture caches) report their range through MarkWritten().
 // Every `verify_every`-th hinted operation runs the full detection instead and counts the changed
-// chunks the hint would have missed (must stay 0; a full operation is exact either way).
+// chunks the hint would have missed (must stay 0; a full operation is exact either way). A miss
+// turns the hint off for good (HintOff(): every later operation is full, nothing is protected).
+//
+// Untracked pages (SetUntracked, e.g. the page holding the boundary rsp, which the saving thread's
+// own host frames share) are never protected and their chunks are in every hint.
+//
+// Faults while not armed. Disarm / Configure / the first Arm run while other threads write. A
+// write that faulted on a page of this tracker (current or previous run list) while its protection
+// was being changed is retried once the page is writable again, never passed on as unhandled.
 //
 // Ordering. Collect exchanges the dirty bits and re-protects their pages under the arbiter lock
 // before the engine reads memory; the fault handler marks + unprotects under the same lock. A write
@@ -66,6 +75,13 @@ public:
     void Invalidate() {
         invalid = true;
     }
+    /// Pages overlapping [addr, addr+size) are left out of the next Configure (never protected)
+    /// and their chunks are named in every hint. Replaces the previous list; size 0 clears it.
+    void SetUntracked(uintptr_t addr, size_t size);
+    /// A verified operation found a change the hint did not name: the hint is off from then on.
+    bool HintOff() const {
+        return hint_off;
+    }
     bool Armed() const {
         return armed.load(std::memory_order_acquire);
     }
@@ -86,7 +102,8 @@ public:
 
     enum class Fault { NotOurs, Retry, PassOn };
     /// Write-fault entry. Retry: the page is writable now. PassOn: another client still protects
-    /// it (marked dirty anyway). NotOurs: not a tracked page / not armed.
+    /// it (marked dirty anyway). NotOurs: not a page of this tracker, or one that some other
+    /// client still protects while this tracker is not armed.
     Fault OnWriteFault(uintptr_t addr);
     /// A write that does not fault (backing alias) changed [addr, addr+size): marks it dirty.
     void MarkWritten(uintptr_t addr, size_t size);
@@ -102,6 +119,8 @@ public:
         u64 hint_pages = 0;       // sum over hinted ops
         u64 marked_backing = 0;   // MarkWritten pages
         u64 lifted_for_load = 0;  // pages unprotected ahead of a load's writes
+        u64 untracked_pages = 0;  // SetUntracked pages left out (always hinted)
+        u64 late_faults = 0;      // faults retried while not armed (arm / disarm in progress)
     };
     const Counters& Stats() const {
         return counters;
@@ -117,6 +136,9 @@ private:
         u32 first_bit;
     };
     const Run* FindLocked(uintptr_t addr) const;
+    static const Run* FindIn(const std::vector<Run>& list, uintptr_t addr, size_t page);
+    bool UntrackedPage(uintptr_t page_addr) const;
+    void HintUntracked(const Engine& engine, ChunkHint* hint) const;
     u64 Generation() const {
         return gen_fn ? gen_fn(gen_ctx) : 0;
     }
@@ -130,6 +152,9 @@ private:
     ProtectionArbiter& arbiter;
     size_t page;
     std::vector<Run> runs; // sorted by start
+    std::vector<Run> retired_runs; // the run list before the last Configure (late faults)
+    std::vector<std::pair<uintptr_t, uintptr_t>> untracked; // page-aligned [lo, hi)
+    bool hint_off = false;
     u32 bits_total = 0;
     size_t words = 0;
     std::unique_ptr<std::atomic<u64>[]> dirty;

@@ -430,6 +430,9 @@ s32 MemoryManager::Protect(VAddr start, u64 size, MemoryProt new_prot) {
 
 s32 MemoryManager::ProtectType(VAddr start, u64 size, DmemMemoryType new_mtype,
                                MemoryProt new_prot) {
+    // Changes the OS protection like Protect: counted the same way, so a dirty-page tracker over
+    // this range re-arms (its write protection may have been replaced).
+    JStars::M0::Count(JStars::M0::Ev::Protect);
     if (new_mtype > DmemMemoryType::WbGarlic || new_mtype < DmemMemoryType::WbOnion) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
