@@ -46,8 +46,24 @@ struct File {
     std::string bytes;
 };
 
+// A Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9) in any case, with or without an extension, with or
+// without trailing dots / spaces: "nul", "Com1.txt", "LPT9.a.b", "aux . " all open the device, not a file.
+inline bool WindowsDeviceName(const std::string& part) {
+    std::string base = part.substr(0, part.find('.'));
+    while (!base.empty() && (base.back() == ' ' || base.back() == '.'))
+        base.pop_back();
+    for (char& c : base)
+        if (c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - 'a' + 'A');
+    if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL")
+        return true;
+    return base.size() == 4 && (base.compare(0, 3, "COM") == 0 || base.compare(0, 3, "LPT") == 0) && base[3] >= '1' &&
+           base[3] <= '9';
+}
+
 // A relative path made of plain names: letters, digits, '_', '-', '.', separated by single '/'; no "." or ".."
-// part, no drive, no leading '/', at most kMaxPath bytes.
+// part, no part ending in '.' (Windows drops it: "a." would be "a"), no Windows device name, no drive, no leading
+// '/', at most kMaxPath bytes.
 inline bool SafeRelPath(const std::string& p) {
     if (p.empty() || p.size() > kMaxPath || p.front() == '/' || p.back() == '/')
         return false;
@@ -57,7 +73,8 @@ inline bool SafeRelPath(const std::string& p) {
         if (end == std::string::npos)
             end = p.size();
         const std::string part = p.substr(start, end - start);
-        if (part.empty() || part == "." || part == "..")
+        if (part.empty() || part == "." || part == ".." || part.back() == '.' || part.back() == ' ' ||
+            WindowsDeviceName(part))
             return false;
         for (char c : part) {
             const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||

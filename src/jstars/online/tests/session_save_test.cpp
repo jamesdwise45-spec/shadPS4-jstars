@@ -48,6 +48,18 @@ int main(int argc, char** argv) {
     CHECK(!SafeRelPath("../a") && !SafeRelPath("a/../b") && !SafeRelPath("a/./b") && !SafeRelPath(".."));
     CHECK(!SafeRelPath("C:/a") && !SafeRelPath("a\\b") && !SafeRelPath("a b") && !SafeRelPath("a\nb"));
     CHECK(!SafeRelPath(std::string(kMaxPath + 1, 'a')) && SafeRelPath(std::string(kMaxPath, 'a')));
+    // Windows device names: any case, with or without an extension, trailing dots / spaces; any part of the path
+    for (const char* d : {"CON", "PRN", "AUX", "NUL", "con", "Nul", "aUx", "COM1", "com9", "LPT1", "lpt9", "CON.txt",
+                          "nul.tar.gz", "Com3.DAT", "AUX.", "NUL..", "PRN. ", "CON .", "LPT5 ", "a/NUL", "NUL/a",
+                          "CUSA01593/SAVEDATA/com1.bin", "a/b/lpt2.x.y"})
+        CHECK(!SafeRelPath(d));
+    for (const char* d : {"CONX", "CONSOLE", "NULL", "AUXX", "COM0", "LPT0", "COM10", "LPT", "COM", "xCON", "CON_a",
+                          "a.CON", "PRNa.txt", "com1x.bin", "CUSA01593/SAVEDATA/CON1.DAT"})
+        CHECK(SafeRelPath(d));
+    CHECK(WindowsDeviceName("cOm7.anything") && !WindowsDeviceName("COM") && !WindowsDeviceName("comA"));
+    // trailing dots / spaces: Windows strips them, so "a." would alias "a"
+    CHECK(!SafeRelPath("a.") && !SafeRelPath("a..") && !SafeRelPath("dir./a") && !SafeRelPath("a/b.") &&
+          !SafeRelPath("a ") && SafeRelPath("a.b") && SafeRelPath(".a"));
     CHECK(Travels("CUSA01593/SYSTEM-DATA/sce_sys/param.sfo"));
     CHECK(!Travels("CUSA01593/SYSTEM-DATA/sce_sys/icon0.png") && !Travels("X/icon0.PNG"));
     CHECK(!Travels("CUSA01593/SYSTEM-DATA/sce_sys/corrupted"));
@@ -85,6 +97,11 @@ int main(int argc, char** argv) {
         CHECK(!Unpack(Pack({}), &out).empty());                  // no files
         CHECK(!Unpack(Pack({{"../evil", "x"}}), &out).empty());  // traversal
         CHECK(!Unpack(Pack({{"C:/evil", "x"}}), &out).empty());
+        CHECK(!Unpack(Pack({{"CUSA01593/NUL", "x"}}), &out).empty());     // device names
+        CHECK(!Unpack(Pack({{"CUSA01593/com1.dat", "x"}}), &out).empty());
+        CHECK(!Unpack(Pack({{"Lpt9. /a", "x"}}), &out).empty());
+        CHECK(!Unpack(Pack({{"a", "1"}, {"aux.bin", "2"}}), &out).empty());
+        CHECK(!Unpack(Pack({{"save.", "x"}}), &out).empty());           // trailing dot
         CHECK(!Unpack(Pack({{"a/icon0.png", "x"}}), &out).empty());
         CHECK(!Unpack(Pack({{"a", "1"}, {"a", "2"}}), &out).empty()); // same path twice
         std::vector<File> many(kMaxFiles + 1);
