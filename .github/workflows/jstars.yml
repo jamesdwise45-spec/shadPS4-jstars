@@ -3,12 +3,8 @@
 name: jstars
 
 on:
+  # Pushes to jstars only; any other branch can be run by hand (Actions > jstars > Run workflow).
   push:
-    branches-ignore: [main]
-    paths-ignore:
-      - "documents/**"
-      - "**/*.md"
-  pull_request:
     branches: [jstars]
     paths-ignore:
       - "documents/**"
@@ -19,10 +15,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: jstars-${{ github.event_name }}-${{ github.ref }}
-  # jstars moves often: let a started run on it finish (only the newest waiting run is kept).
-  # Other branches cancel the older run.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/jstars' }}
+  group: jstars-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   TOOLS_REPO: jamesdwise45-spec/jstars-vsplus-pc
@@ -65,7 +59,12 @@ jobs:
           $bin = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
           if (-not (Test-Path (Join-Path $bin 'clang-cl.exe'))) { Write-Error "Visual Studio's C++ Clang tools are not installed ($bin)"; exit 1 }
           & (Join-Path $bin 'clang-cl.exe') --version
-          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # The AddressSanitizer runtime DLL that matches this clang-cl comes first on PATH; the MSVC bin folder
+          # (from the VS shell) carries MSVC's own ASan DLL, which the clang-built test programs cannot load.
+          $rt = Join-Path ((& (Join-Path $bin 'clang-cl.exe') --print-resource-dir).Trim()) 'lib\windows'
+          if (-not (Test-Path (Join-Path $rt 'clang_rt.asan_dynamic-x86_64.dll'))) { Write-Error "no ASan runtime in $rt"; exit 1 }
+          Write-Host "ASan runtime: $rt"
+          @($bin, $rt) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "CLANG_CL=$((Join-Path $bin 'clang-cl.exe') -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "VCVARS=$(Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
