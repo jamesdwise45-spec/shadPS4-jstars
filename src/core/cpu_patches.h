@@ -48,6 +48,11 @@ struct RedZonePatchResult {
     u64 inplace_cpu_patch_instruction_count{};
     u64 uncovered_inplace_cpu_patch_instruction_count{};
     u64 uncovered_unsupported_cpu_patch_instruction_count{};
+    // RCPPS/RSQRTPS (and VEX forms) rewritten to AMD results on Intel hosts.
+    u64 reciprocal_site_count{};
+    u64 reciprocal_patched_count{};
+    u64 reciprocal_unsupported_count{};
+    u64 reciprocal_trapped_count{};
 
     RedZonePatchResult& operator+=(const RedZonePatchResult& other) {
         function_count += other.function_count;
@@ -68,6 +73,10 @@ struct RedZonePatchResult {
             other.uncovered_inplace_cpu_patch_instruction_count;
         uncovered_unsupported_cpu_patch_instruction_count +=
             other.uncovered_unsupported_cpu_patch_instruction_count;
+        reciprocal_site_count += other.reciprocal_site_count;
+        reciprocal_patched_count += other.reciprocal_patched_count;
+        reciprocal_unsupported_count += other.reciprocal_unsupported_count;
+        reciprocal_trapped_count += other.reciprocal_trapped_count;
         return *this;
     }
 };
@@ -90,8 +99,11 @@ u64 ScaleHostTsc(u64 host_tsc);
 void PrePatchInstructions(u64 segment_addr, u64 segment_size);
 
 /// Patches RDTSC/RDTSCP instructions in an executable segment when full static CPU patching is not
-/// enabled, using EH function boundaries when available.
-void PatchGuestRdtsc(u64 segment_addr, u64 segment_size,
+/// enabled, using EH function boundaries when available. On Intel hosts it also rewrites the
+/// reciprocal estimates (RCPPS/RSQRTPS and their VEX forms) to give AMD's results, as on the PS4,
+/// unless JSTARS_AMD_RECIPROCAL=0. Intel runs these natively without a fault, so nothing else
+/// would patch them.
+RedZonePatchResult PatchGuestRdtsc(u64 segment_addr, u64 segment_size,
                      std::span<const uintptr_t> function_starts);
 
 // Windows static guest red-zone protection

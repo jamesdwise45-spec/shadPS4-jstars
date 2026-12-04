@@ -470,8 +470,16 @@ void Module::LoadModuleToMemory(u32& max_tls_index, bool is_dynamic) {
                      total.uncovered_unsupported_cpu_patch_instruction_count);
         }
     } else {
+        RedZonePatchResult total{};
         for (const auto& [segment_addr, segment_size] : executable_segments) {
-            PatchGuestRdtsc(segment_addr, segment_size, function_starts);
+            total += PatchGuestRdtsc(segment_addr, segment_size, function_starts);
+        }
+        if (total.reciprocal_site_count != 0) {
+            LOG_INFO(Core_Linker,
+                     "jstars maths: {} reciprocal estimates set to AMD results in {}: {} patched "
+                     "({} through a trap), {} unsupported",
+                     total.reciprocal_site_count, name, total.reciprocal_patched_count,
+                     total.reciprocal_trapped_count, total.reciprocal_unsupported_count);
         }
     }
 #endif

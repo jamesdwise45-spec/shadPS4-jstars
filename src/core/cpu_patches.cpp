@@ -6,6 +6,7 @@
 #include <atomic>
 #include <bitset>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -923,6 +924,27 @@ static bool IsRdtscMnemonic(ZydisMnemonic mnemonic) {
     return mnemonic == ZYDIS_MNEMONIC_RDTSC || mnemonic == ZYDIS_MNEMONIC_RDTSCP;
 }
 
+static bool IsReciprocalMnemonic(ZydisMnemonic mnemonic) {
+    return mnemonic == ZYDIS_MNEMONIC_RCPPS || mnemonic == ZYDIS_MNEMONIC_VRCPPS ||
+           mnemonic == ZYDIS_MNEMONIC_RSQRTPS || mnemonic == ZYDIS_MNEMONIC_VRSQRTPS;
+}
+
+// The selective static pass (used when the full static pass is off, as on Windows by default)
+// also takes the reciprocal estimates, so Intel hosts compute what AMD and the PS4 compute.
+// JSTARS_AMD_RECIPROCAL=0 turns this off.
+static bool SelectiveReciprocalPatching() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("JSTARS_AMD_RECIPROCAL");
+        return v == nullptr || v[0] != '0';
+    }();
+    return enabled;
+}
+
+static bool IsSelectivePatchMnemonic(ZydisMnemonic mnemonic) {
+    return IsRdtscMnemonic(mnemonic) ||
+           (SelectiveReciprocalPatching() && IsReciprocalMnemonic(mnemonic));
+}
+
 static std::array<GuestTscScale, 2> s_guest_tsc_scales{{
     {.frac_multiplier = 0, .integer_part = 1},
     {.frac_multiplier = 0, .integer_part = 1},
@@ -1064,6 +1086,14 @@ struct PatchModule {
     /// Addresses where RDTSC/RDTSCP was replaced with UD2 because no 5-byte/2-byte patch fit.
     std::unordered_set<u8*> ud2_rdtsc;
     std::unordered_set<u8*> ud2_rdtscp;
+
+    /// Reciprocal estimates replaced with UD2 because no jump fit: the trap continues in the
+    /// site's trampoline (only where the guest red zone is not live, as the trap writes below rsp).
+    struct TrapSite {
+        const u8* target;
+        std::unique_ptr<std::atomic<u64>> hits;
+    };
+    std::unordered_map<u8*, TrapSite> ud2_trampolines;
 
     /// Code generator for patching the module.
     Xbyak::CodeGenerator patch_gen;
@@ -1339,6 +1369,37 @@ static bool TryExecuteScaledRdtscTrap(void* ctx, void* code_address) {
 
     SetRdtscResult(ctx, ScaleHostTsc(host_tsc), tsc_aux);
     IncrementRip(ctx, is_rdtscp ? 3 : 2);
+    return true;
+}
+
+static std::atomic<u64> s_reciprocal_trap_hits{0};
+
+static bool TryContinueInTrampolineTrap(void* ctx, void* code_address) {
+    auto* module = GetContainingModule(code_address);
+    if (module == nullptr) {
+        return false;
+    }
+    const u8* target = nullptr;
+    std::atomic<u64>* site_hits = nullptr;
+    {
+        std::unique_lock lock{module->mutex};
+        const auto it = module->ud2_trampolines.find(static_cast<u8*>(code_address));
+        if (it == module->ud2_trampolines.end()) {
+            return false;
+        }
+        target = it->second.target;
+        site_hits = it->second.hits.get();
+    }
+    const u64 hits = s_reciprocal_trap_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((hits & (hits - 1)) == 0 && hits >= 1024) {
+        LOG_INFO(Core, "jstars maths: {} trapped reciprocal estimates so far", hits);
+    }
+    const u64 here = site_hits->fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((here & (here - 1)) == 0 && here >= 65536) {
+        LOG_INFO(Core, "jstars maths: trap site {} (module +{:#x}) hit {} times", fmt::ptr(code_address),
+                 static_cast<u64>(static_cast<u8*>(code_address) - module->start), here);
+    }
+    IncrementRip(ctx, reinterpret_cast<u64>(target) - reinterpret_cast<u64>(code_address));
     return true;
 }
 
@@ -2280,7 +2341,12 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
 
         ++result.function_count;
         auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
-        if (red_zone_protection) {
+        const bool reciprocal_traps =
+            rdtsc_only && SelectiveReciprocalPatching() &&
+            std::ranges::any_of(function.instructions, [](const auto& entry) {
+                return IsReciprocalMnemonic(entry.second.instruction.mnemonic);
+            });
+        if (red_zone_protection || reciprocal_traps) {
             AnalyzeRedZoneLiveness(function);
         }
         result.instruction_count += function.instructions.size();
@@ -2302,11 +2368,13 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
         // instruction boundaries are being visited. Short trampoline patches are combined with
         // the relocation pass below.
         for (auto& [address, decoded] : function.instructions) {
-            const bool is_rdtsc = IsRdtscMnemonic(decoded.instruction.mnemonic);
-            if (rdtsc_only && !is_rdtsc) {
+            if (rdtsc_only && !IsSelectivePatchMnemonic(decoded.instruction.mnemonic)) {
                 continue;
             }
             const PatchInfo* matching_patch = FindMatchingPatch(decoded);
+            if (matching_patch != nullptr && IsReciprocalMnemonic(decoded.instruction.mnemonic)) {
+                ++result.reciprocal_site_count;
+            }
             if (rdtsc_only) {
                 if (matching_patch != nullptr) {
                     rewrite_sites.emplace(address, InstructionRewrite{.cpu_patch = matching_patch});
@@ -2434,6 +2502,9 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                 }
                 if (rewrite->second.cpu_patch != nullptr) {
                     ++result.patched_cpu_patch_instruction_count;
+                    if (IsReciprocalMnemonic(decoded->instruction.mnemonic)) {
+                        ++result.reciprocal_patched_count;
+                    }
                     if (rdtsc_stats != nullptr && IsRdtscMnemonic(decoded->instruction.mnemonic)) {
                         if (is_relay) {
                             ++rdtsc_stats->relay;
@@ -2563,7 +2634,36 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
 
         const auto record_unsupported = [&](uintptr_t site) {
             const auto& rewrite = rewrite_sites.at(site);
-            const auto& decoded = function.instructions.at(site);
+            auto& decoded = function.instructions.at(site);
+            if (reciprocal_traps && rewrite.cpu_patch != nullptr && !rewrite.protect_red_zone &&
+                IsReciprocalMnemonic(decoded.instruction.mnemonic) &&
+                decoded.instruction.length >= 2 && !decoded.red_zone_live.any()) {
+                const size_t trampoline_start = module->trampoline_gen.getSize();
+                const RelocationSpan trap_span{
+                    .instructions = {&decoded},
+                    .patch_start = site,
+                    .continuation = site + decoded.instruction.length,
+                    .patch_size = decoded.instruction.length,
+                };
+                if (const auto offset = emit_span(trap_span)) {
+                    auto& patch_gen = module->patch_gen;
+                    patch_gen.reset();
+                    patch_gen.setSize(site - reinterpret_cast<uintptr_t>(patch_gen.getCode()));
+                    patch_gen.db(0x0F);
+                    patch_gen.db(0x0B);
+                    patch_gen.nop(decoded.instruction.length - 2);
+                    auto* addr = reinterpret_cast<u8*>(site);
+                    module->ud2_trampolines.emplace(
+                        addr, PatchModule::TrapSite{module->trampoline_gen.getCode() + *offset,
+                                                    std::make_unique<std::atomic<u64>>(0)});
+                    module->patched.insert(addr);
+                    ++result.patched_cpu_patch_instruction_count;
+                    ++result.reciprocal_patched_count;
+                    ++result.reciprocal_trapped_count;
+                    return;
+                }
+                module->trampoline_gen.setSize(trampoline_start);
+            }
             if (!rewrite.protect_red_zone &&
                 TryInstallRdtscTrap(module, site, decoded.instruction)) {
                 ++result.patched_cpu_patch_instruction_count;
@@ -2574,6 +2674,9 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             }
             if (rewrite.cpu_patch != nullptr) {
                 ++result.unsupported_cpu_patch_instruction_count;
+                if (IsReciprocalMnemonic(decoded.instruction.mnemonic)) {
+                    ++result.reciprocal_unsupported_count;
+                }
                 if (rdtsc_stats != nullptr && IsRdtscMnemonic(decoded.instruction.mnemonic)) {
                     ++rdtsc_stats->skipped;
                 }
@@ -3129,14 +3232,15 @@ RedZonePatchResult PatchCpuInstructionsStatically(u64 segment_addr, u64 segment_
     return result;
 }
 
-void PatchGuestRdtsc(u64 segment_addr, u64 segment_size,
-                     std::span<const uintptr_t> function_starts) {
+RedZonePatchResult PatchGuestRdtsc(u64 segment_addr, u64 segment_size,
+                                   std::span<const uintptr_t> function_starts) {
     AddressRanges covered_ranges;
     RdtscPatchStats stats{};
-    PatchSegmentStatically(segment_addr, segment_size, function_starts, false, &covered_ranges,
-                           true, &stats);
+    auto result = PatchSegmentStatically(segment_addr, segment_size, function_starts, false,
+                                         &covered_ranges, true, &stats);
     PatchUncoveredRdtsc(segment_addr, segment_size, covered_ranges, stats);
     LogRdtscPatchSummary(segment_addr, stats);
+    return result;
 }
 
 // ============================================================================
@@ -3150,6 +3254,9 @@ static bool PatchesAccessViolationHandler(void* context, void* /* fault_address 
 static bool PatchesIllegalInstructionHandler(void* context) {
     void* code_address = Common::GetRip(context);
     if (TryExecuteScaledRdtscTrap(context, code_address)) {
+        return true;
+    }
+    if (TryContinueInTrampolineTrap(context, code_address)) {
         return true;
     }
 #if defined(_WIN32)
