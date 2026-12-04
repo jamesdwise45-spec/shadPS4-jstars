@@ -18,6 +18,7 @@
 
 #include "jstars/pad_script.h"
 #include "jstars/frame_clock.h"
+#include "jstars/latency_probe.h"
 #include "jstars/m0/m0.h"
 #include "jstars/overlay/hub_bridge.h"
 #include "jstars/net/game_link.h"
@@ -455,6 +456,8 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     const bool boundary = JStars::FrameClock::OnPadRead(handle);
     if (boundary) {
         JStars::Resim::NoteBoundary(); // synctest hook (no-op unless JSTARS_SYNCTEST is set)
+        // Latency probe (off unless JSTARS_LATENCY_PROBE / a probe pad script): fighter state at the boundary.
+        JStars::LatencyProbe::OnBoundary();
     }
     if (result > 0) {
         JStars::PadScript::Apply(handle, pData, result);
@@ -501,6 +504,16 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
                          result);
                 last_before = before;
                 last_after = after;
+            }
+        }
+    }
+    if (result > 0 && JStars::LatencyProbe::Enabled()) {
+        // What the game got from this read (after the pad script and netplay), per controller index.
+        auto& all = *Common::Singleton<GameControllers>::Instance();
+        for (int i = 0; i < 4; ++i) {
+            if (all[i] == &controller) {
+                JStars::LatencyProbe::OnGameInput(i, static_cast<u32>(pData[result - 1].buttons));
+                break;
             }
         }
     }

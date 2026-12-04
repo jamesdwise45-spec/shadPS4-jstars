@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string>
+
 #include "common/types.h"
 
 namespace Libraries::Pad {
@@ -40,6 +42,11 @@ void PauseClock(double seconds);
 // ZeroAtNextFrame when the watched guest value matches, so frame 0 is a game event, not a time.
 bool ZeroArmed();
 void ZeroAtNextFrame();
+
+// Latency probe: a step line may end with the word "probe" ("f300 4 1 CROSS probe"): its first frame is a tagged
+// press for the input-latency probe (jstars/latency_probe.h), which then times the pressing player's fighter reaction.
+// "<buttons>" names joined by '+' -> button bits (0 if none is known).
+u32 ParseButtons(const std::string& names);
 
 // A MARK may carry extra words after its name: "dump" (memory dump at that frame boundary) and
 // "window" (per-frame dump window); both feed the netplay M0 probes (jstars/m0/m0.h).
