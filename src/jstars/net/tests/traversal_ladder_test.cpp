@@ -112,7 +112,10 @@ public:
         *out = {w_.stun};
         return 1;
     }
-    std::string State() const override { return "ok"; }
+    std::string State() const override { return state; }
+    bool ServerWaiting() const override { return waiting; }
+    std::string state = "ok";
+    bool waiting = false;
     void Bye() override { bye = true; }
     void Linked() override { linked = true; }
     PeerInfo Peer() const override { return peer; }
@@ -419,6 +422,7 @@ struct Case {
     bool ok = true;
     PathKind kind = PathKind::Lan;
     bool relay_allowed = true; // false: a join-code session (API v1.3: no relay)
+    const char* server_state = "ok"; // what the meeting server says (FakeSignal::State)
 };
 
 struct Outcome {
@@ -439,6 +443,7 @@ Outcome Run(Sim& s, const Case& c, std::vector<Candidate> host_local, std::vecto
     w.turn = kServer;
     w.turn_ok = c.turn_ok;
     FakeSignal hs(w, false), js(w, true);
+    hs.state = js.state = c.server_state;
     LadderConfig hc;
     hc.joiner = false;
     hc.session = 0x1122334455667788ull;
@@ -574,6 +579,17 @@ void TestSameLan() {
     s.AddPc(r, NetAddress::V4(192, 168, 1, 10, 0));
     s.AddPc(r, NetAddress::V4(192, 168, 1, 11, 0));
     Case c{"same LAN, no server", false, false, true, PathKind::Lan};
+    Expect(c, Run(s, c, Lan(s, 0), Lan(s, 1)));
+}
+
+void TestSameLanServerClosed() {
+    // the meeting server is closed for today: a join code's home network address still links
+    Sim s;
+    const int r = s.AddNat(NatType::PortRestricted, 0, NetAddress::V4(198, 51, 100, 1, 0));
+    s.AddPc(r, NetAddress::V4(192, 168, 1, 10, 0));
+    s.AddPc(r, NetAddress::V4(192, 168, 1, 11, 0));
+    Case c{"same LAN, server closed today", true, false, true, PathKind::Lan};
+    c.server_state = "closed today";
     Expect(c, Run(s, c, Lan(s, 0), Lan(s, 1)));
 }
 
@@ -812,6 +828,127 @@ void TestPeerLoss() {
     CHECK(capped.Done() && !capped.Result().ok, "lobby: 4-minute cap");
 }
 
+// The meeting server refuses / is closed for today / stays busy: lobby sessions end at once with the service's words,
+// a joiner after its first direct seconds, a join-code host keeps waiting for direct paths.
+void TestServiceTrouble() {
+    auto none = [](const NetAddress&, const uint8_t*, size_t) {};
+    for (const char* st : {"closed today", "refused"}) {
+        FakeWorker w;
+        w.stun = kStun;
+        const bool closed = std::string(st) == "closed today";
+        const char* word = closed ? "closed for today" : "refused";
+        // lobby host
+        FakeSignal hs(w, false);
+        LadderConfig hc;
+        hc.session = 11;
+        hc.timeout_us = 0;
+        hc.lobby = true;
+        hc.give_up_on_peer_loss = true;
+        hc.hard_cap_us = 240'000'000;
+        Ladder h(hc, none, &hs);
+        h.Start(0);
+        h.Step(100'000);
+        CHECK(!h.Done(), "%s: lobby host still going while the server is fine", st);
+        hs.state = st;
+        h.Step(200'000);
+        CHECK(h.Done() && !h.Result().ok && h.Result().reason.find(word) != std::string::npos,
+              "%s: lobby host ends at once: %s", st, h.Result().reason.c_str());
+        CHECK(h.Result().reason.find("online service") != std::string::npos, "%s: names the online service", st);
+        // lobby joiner
+        FakeSignal js(w, true);
+        LadderConfig jc;
+        jc.joiner = true;
+        jc.session = 12;
+        jc.lobby = true;
+        jc.give_up_on_peer_loss = true;
+        Ladder j(jc, none, &js);
+        j.Start(0);
+        js.state = st;
+        j.Step(100'000);
+        CHECK(j.Done() && j.Result().reason.find(word) != std::string::npos, "%s: lobby joiner ends at once", st);
+        // join-code joiner: gives the direct paths their first seconds, then the service's words (no firewall advice)
+        FakeSignal cs(w, true);
+        LadderConfig cc;
+        cc.joiner = true;
+        cc.session = 13;
+        cc.give_up_on_peer_loss = true;
+        cc.remote = {C(PathKind::Lan, NetAddress::V4(192, 168, 1, 9, 31415))};
+        Ladder c(cc, none, &cs);
+        c.Start(0);
+        cs.state = st;
+        c.Step(1'000'000);
+        CHECK(!c.Done(), "%s: join-code joiner still probes the code's addresses", st);
+        c.Step(3'000'000);
+        CHECK(c.Done() && c.Result().reason.find(word) != std::string::npos &&
+                  c.Result().reason.find("Firewall") == std::string::npos,
+              "%s: join-code joiner: %s", st, c.Result().reason.c_str());
+        // join-code host keeps waiting: the code's direct paths still work without the server
+        FakeSignal ks(w, false);
+        LadderConfig kc;
+        kc.session = 14;
+        kc.timeout_us = 0;
+        Ladder k(kc, none, &ks);
+        k.Start(0);
+        ks.state = st;
+        k.Step(600'000'000);
+        CHECK(!k.Done(), "%s: join-code host keeps waiting", st);
+    }
+    // busy / unavailable: only after it lasted service_busy_us; an ok answer in between resets the clock
+    FakeWorker w;
+    w.stun = kStun;
+    FakeSignal bs(w, false);
+    LadderConfig bc;
+    bc.session = 15;
+    bc.timeout_us = 0;
+    bc.lobby = true;
+    bc.give_up_on_peer_loss = true;
+    Ladder b(bc, none, &bs);
+    b.Start(0);
+    bs.state = "busy";
+    b.Step(1'000'000);
+    b.Step(20'000'000);
+    CHECK(!b.Done(), "busy for 19 s: still waiting");
+    bs.state = "ok";
+    b.Step(21'000'000);
+    bs.state = "unavailable";
+    b.Step(22'000'000);
+    b.Step(51'000'000);
+    CHECK(!b.Done(), "the clock restarted after an ok answer");
+    b.Step(52'000'000);
+    CHECK(b.Done() && b.Result().reason.find("busy") != std::string::npos, "busy for 30 s: %s",
+          b.Result().reason.c_str());
+    // a direct path that answered wins over the server's trouble (the end-to-end runs cover this: AnyAnswer)
+
+    // A 429 / busy with a long retry_after_s: the 30 s rule waits for that wait to end (the hard cap still holds).
+    FakeSignal ws(w, false);
+    LadderConfig wc = bc;
+    wc.session = 16;
+    wc.hard_cap_us = 240'000'000;
+    Ladder r(wc, none, &ws);
+    r.Start(0);
+    ws.state = "busy";
+    ws.waiting = true; // the server asked for 60 s
+    r.Step(1'000'000);
+    r.Step(45'000'000);
+    CHECK(!r.Done(), "busy 44 s inside the server's 60 s wait: still waiting");
+    ws.waiting = false; // asked again, still busy
+    r.Step(62'000'000);
+    CHECK(r.Done() && r.Result().reason.find("busy") != std::string::npos, "busy after the server's wait: %s",
+          r.Result().reason.c_str());
+    FakeSignal xs(w, false);
+    LadderConfig xc = wc;
+    xc.session = 17;
+    Ladder x(xc, none, &xs);
+    x.Start(0);
+    xs.state = "busy";
+    xs.waiting = true; // a server that keeps asking for more time
+    x.Step(1'000'000);
+    x.Step(239'000'000);
+    CHECK(!x.Done(), "inside the hard cap");
+    x.Step(241'000'000);
+    CHECK(x.Done() && !x.Result().ok, "the hard cap still ends it: %s", x.Result().reason.c_str());
+}
+
 void TestWire() {
     Message m;
     m.h.type = MsgType::Probe;
@@ -859,7 +996,9 @@ int main(int argc, char** argv) {
     TestCodeCandidates();
     TestWrongSessionIgnored();
     TestPeerLoss();
+    TestServiceTrouble();
     TestSameLan();
+    TestSameLanServerClosed();
     TestBroadcastFindsHost();
     TestVpn();
     TestIpv6SimultaneousOpen();

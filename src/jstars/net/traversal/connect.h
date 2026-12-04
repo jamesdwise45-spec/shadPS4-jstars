@@ -39,7 +39,7 @@ struct ConnectOptions {
 
 struct ConnectPlan {
     bool ok = false;
-    uint16_t port = 0;       // open the game's socket on this port (allow no fallback); 0 = any
+    uint16_t port = 0;       // open the game's socket on this port (allow no fallback; relay: the proxy's game port)
     bool loopback = false;   // relay: the game talks to the local proxy only
     bool ipv6 = false;       // the peer is an IPv6 address: open a dual-stack socket
     NetAddress peer;         // joiner: SetPeer(0, peer); host: the game adopts the first handshake sender
@@ -57,6 +57,13 @@ ConnectPlan Connect(const ConnectOptions& opt);
 // At exit: stops the relay proxy, removes the router port mapping, says bye to the Worker when not linked. Blocks at
 // most about 3 s. Safe to call when Connect never ran, and more than once.
 void Shutdown();
+
+// The relay proxy's game-side rule (exposed for the tests): loopback IPv4 only; with the game's port known, only
+// 127.0.0.1:<game_port>; else the first loopback sender and then only that one.
+bool AcceptGameSide(const NetAddress& from, uint16_t game_port, bool have_game, const NetAddress& game);
+// The events.jsonl line written when the relay proxy stops: datagrams dropped from senders other than the TURN server
+// (dropped_relay) and other than the game's socket (dropped_local).
+std::string RelayEndJson(uint64_t dropped_relay, uint64_t dropped_local);
 
 // The events.jsonl line (exposed for the tests).
 std::string EventJson(bool joiner, bool ok, const std::string& path, int rtt_ms, int64_t elapsed_ms,

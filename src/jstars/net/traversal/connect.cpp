@@ -82,10 +82,23 @@ public:
         if (!game_side_.Open(0, true, err)) {
             return false;
         }
+        // The game's own port, chosen here (a free loopback port, released right away for the game to open): the
+        // proxy then accepts only 127.0.0.1:<that port>, so no other local program can take the game's place.
+        LadderSocket probe;
+        if (!probe.Open(0, true, err)) {
+            game_side_.Close();
+            return false;
+        }
+        game_port_ = probe.Port();
+        probe.Close();
         thread_ = std::thread([this] { Run(); });
         return true;
     }
     NetAddress GameSideAddress() const { return NetAddress::Loopback4(game_side_.Port()); }
+    uint16_t GamePort() const { return game_port_; }
+    // After Stop: the datagrams dropped from senders other than the TURN server / the game's own socket.
+    uint64_t DroppedRelay() const { return turn_->DroppedForeign(); }
+    uint64_t DroppedLocal() const { return dropped_game_side_; }
     void Stop() {
         if (!thread_.joinable()) {
             return;
@@ -112,7 +125,8 @@ private:
                     break;
                 }
                 bool has_data = false;
-                if (turn_->OnDatagram(buf.data(), n, now, &from_peer, &payload, &has_data) && has_data &&
+                // Only the TURN server's datagrams (anyone may send to this port): the rest is dropped and counted.
+                if (turn_->OnDatagramFrom(from, buf.data(), n, now, &from_peer, &payload, &has_data) && has_data &&
                     have_game && from_peer == peer_) {
                     game_side_.Send(game, payload.data(), payload.size());
                 }
@@ -122,7 +136,9 @@ private:
                 if (n == 0) {
                     break;
                 }
-                if (!(from.Normalized().ip[0] == 127)) {
+                // The game's own socket only: 127.0.0.1:<the port the game was given>.
+                if (!AcceptGameSide(from, game_port_, have_game, game)) {
+                    ++dropped_game_side_;
                     continue;
                 }
                 game = from;
@@ -138,6 +154,8 @@ private:
     std::unique_ptr<TurnClient> turn_;
     NetAddress peer_;
     RelayRenewer renew_;
+    uint64_t dropped_game_side_ = 0;
+    uint16_t game_port_ = 0;
     LadderSocket game_side_;
     std::thread thread_;
     std::atomic<bool> stop_{false};
@@ -231,6 +249,7 @@ struct Session {
     std::unique_ptr<Mapper> mapper;
     std::unique_ptr<SignalPort> signal;
     std::unique_ptr<RelayProxy> proxy;
+    std::string events_file;
 };
 
 Session& S() {
@@ -239,6 +258,22 @@ Session& S() {
 }
 
 } // namespace
+
+bool AcceptGameSide(const NetAddress& from, uint16_t game_port, bool have_game, const NetAddress& game) {
+    const NetAddress f = from.Normalized();
+    if (f.v6 || f.ip[0] != 127) {
+        return false;
+    }
+    if (game_port != 0) {
+        return f == NetAddress::Loopback4(game_port);
+    }
+    return !have_game || f == game; // port not known: the first loopback sender, then only that one
+}
+
+std::string RelayEndJson(uint64_t dropped_relay, uint64_t dropped_local) {
+    return "{\"src\":\"net\",\"ev\":\"relay_end\",\"dropped_relay\":" + std::to_string(dropped_relay) +
+           ",\"dropped_local\":" + std::to_string(dropped_local) + "}";
+}
 
 std::string EventJson(bool joiner, bool ok, const std::string& path, int rtt_ms, int64_t elapsed_ms,
                       const std::string& tried, bool server, const std::string& reason) {
@@ -360,6 +395,7 @@ ConnectPlan Connect(const ConnectOptions& opt) {
     lc.timeout_us = opt.joiner ? (sig != nullptr ? 20'000'000 : 12'000'000) : 0;
     lc.give_up_on_peer_loss = opt.lobby || opt.joiner;
     lc.hard_cap_us = opt.lobby ? 240'000'000 : 0;
+    lc.lobby = opt.lobby;
     lc.relay_allowed = opt.lobby; // API v1.3: the Worker gives relay credentials to lobby sessions only
     LadderSocket* raw = sock.get();
     Ladder ladder(lc, [raw](const NetAddress& to, const uint8_t* p, size_t n) { raw->Send(to, p, n); }, sig);
@@ -445,11 +481,12 @@ ConnectPlan Connect(const ConnectOptions& opt) {
             RelayRenewer renew(opt.lobby ? sig : nullptr, ladder.TurnCredsAtUs(), ladder.TurnTtlS());
             auto proxy = std::make_unique<RelayProxy>(std::move(sock), std::move(turn), r.peer, renew);
             if (proxy->Start(&err)) {
-                plan.port = 0;
+                plan.port = proxy->GamePort();
                 plan.loopback = true;
                 plan.peer = proxy->GameSideAddress();
                 std::lock_guard lk(ss.mu);
                 ss.proxy = std::move(proxy);
+                ss.events_file = opt.events_file;
             } else {
                 plan.ok = false;
                 plan.reason = err;
@@ -498,14 +535,24 @@ void Shutdown() {
     std::unique_ptr<RelayProxy> proxy;
     std::unique_ptr<Mapper> mapper;
     std::unique_ptr<SignalPort> signal;
+    std::string events_file;
     {
         std::lock_guard lk(ss.mu);
         proxy = std::move(ss.proxy);
+        events_file = std::move(ss.events_file);
+        ss.events_file.clear();
         mapper = std::move(ss.mapper);
         signal = std::move(ss.signal);
     }
     if (signal) {
         signal->Bye(); // ignored after Linked
+    }
+    if (proxy) {
+        proxy->Stop(); // the counters are final once its thread has ended
+        if (!events_file.empty()) {
+            std::ofstream(events_file, std::ios::app) << RelayEndJson(proxy->DroppedRelay(), proxy->DroppedLocal())
+                                                      << "\n";
+        }
     }
     proxy.reset();
     mapper.reset();  // removes the router mapping

@@ -74,6 +74,7 @@ struct Ladder::Impl {
     uint16_t tag = 0;
     bool peer_seen = false;
     int64_t first_direct_ok = -1, first_relay_ok = -1;
+    int64_t service_busy_since = -1; // the meeting server answers busy / unavailable since then (-1 = not now)
     int broadcast_sent = 0;
     int64_t broadcast_next = 0;
     // STUN: 0 = waiting for the servers, 1 = asking, 2 = done
@@ -469,7 +470,40 @@ struct Ladder::Impl {
         }
     }
 
+    // The meeting server's own trouble, in plain words ("" = none). State words: signal.h SignalPort::State.
+    std::string ServiceReason() const {
+        if (sig == nullptr) {
+            return {};
+        }
+        const std::string st = sig->State();
+        if (st == "closed today") {
+            return "The online service is closed for today (its free daily limit is used up). Try again tomorrow, or "
+                   "play on the same home network or through a VPN app.";
+        }
+        if (st == "refused") {
+            return "The online service refused this match. Start it again from the lobby.";
+        }
+        if (st == "busy" || st == "unavailable") {
+            return "The online service is busy. Try again in a few minutes.";
+        }
+        return {};
+    }
+
+    bool AnyAnswer() const {
+        for (const Remote& r : remotes) {
+            if (r.ok) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::string FailReason() const {
+        if (!AnyAnswer()) {
+            if (std::string why = ServiceReason(); !why.empty()) {
+                return why; // a direct path did not answer either: the server is the news, not the firewall
+            }
+        }
         bool any = false;
         for (const Remote& r : remotes) {
             any = any || r.sent > 0;
@@ -584,6 +618,27 @@ void Ladder::Step(int64_t now_us) {
     if (d.chosen < 0 && d.cfg.hard_cap_us > 0 && now_us - d.start >= d.cfg.hard_cap_us) {
         d.Finish(false, now_us, "The other player could not start the match in time.");
         return;
+    }
+    if (d.sig != nullptr && d.chosen < 0 && !d.AnyAnswer()) {
+        // The meeting server refused or closed: a lobby session (which meets only through it) ends at once; a joiner
+        // ends once its direct probes had their first seconds; a join-code host keeps waiting for direct paths.
+        const std::string st = d.sig->State();
+        const bool final_no = st == "closed today" || st == "refused";
+        const bool busy = st == "busy" || st == "unavailable";
+        if (!busy) {
+            d.service_busy_since = -1;
+        } else if (d.service_busy_since < 0) {
+            d.service_busy_since = now_us;
+        }
+        // Busy for service_busy_us, and not inside a wait the server asked for (a long Retry-After is honoured;
+        // the hard cap still bounds it).
+        const bool busy_long =
+            busy && now_us - d.service_busy_since >= d.cfg.service_busy_us && !d.sig->ServerWaiting();
+        const bool joiner_waited = d.cfg.joiner && now_us - d.start >= d.cfg.relay_after_us;
+        if ((final_no && (d.cfg.lobby || joiner_waited)) || (busy_long && (d.cfg.lobby || d.cfg.joiner))) {
+            d.Finish(false, now_us, d.ServiceReason());
+            return;
+        }
     }
     if (d.sig != nullptr && d.chosen < 0 && d.cfg.give_up_on_peer_loss) {
         const SignalPort::PeerInfo pi = d.sig->Peer();

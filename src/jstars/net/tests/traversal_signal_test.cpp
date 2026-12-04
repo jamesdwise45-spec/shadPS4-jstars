@@ -268,15 +268,18 @@ static void TestJson() {
     const std::string js = CandidatesJson(with_peer);
     const json j = json::parse(js, nullptr, false);
     CHECK(j.is_object() && j["cands"].is_array() && j["cands"].size() == 7, "peer kind skipped: %s", js.c_str());
-    if (j.is_object() && j["cands"].size() == 7) {
-        CHECK(j["cands"][0]["k"] == "lan" && j["cands"][0]["ip"] == "192.168.1.20" && j["cands"][0]["port"] == 31400,
-              "lan entry");
-        CHECK(j["cands"][2]["k"] == "ipv6" && j["cands"][2]["ip"] == "2001:db8::1", "RFC 5952 text: %s",
-              j["cands"][2]["ip"].dump().c_str());
-        CHECK(j["cands"][4]["k"] == "router" && j["cands"][5]["k"] == "punch" && j["cands"][6]["k"] == "relay",
-              "kind words");
-        CHECK(j["cands"][6]["ip"] == "2606:4700::abc:10", "v6 text: %s", j["cands"][6]["ip"].dump().c_str());
-    }
+    // Always the same number of checks: a wrong shape fails these too instead of skipping them.
+    const bool shape = j.is_object() && j["cands"].is_array() && j["cands"].size() == 7;
+    const json none = json::object();
+    const json& c0 = shape ? j["cands"][0] : none;
+    const json& c2 = shape ? j["cands"][2] : none;
+    const json& c4 = shape ? j["cands"][4] : none;
+    const json& c5 = shape ? j["cands"][5] : none;
+    const json& c6 = shape ? j["cands"][6] : none;
+    CHECK(shape && c0["k"] == "lan" && c0["ip"] == "192.168.1.20" && c0["port"] == 31400, "lan entry");
+    CHECK(shape && c2["k"] == "ipv6" && c2["ip"] == "2001:db8::1", "RFC 5952 text: %s", c2.dump().c_str());
+    CHECK(shape && c4["k"] == "router" && c5["k"] == "punch" && c6["k"] == "relay", "kind words");
+    CHECK(shape && c6["ip"] == "2606:4700::abc:10", "v6 text: %s", c6.dump().c_str());
     bool has = false;
     std::vector<Candidate> back;
     CHECK(ParsePeerJson(R"({"peer":)" + js + "}", &has, &back) && has && SameCands(back, c), "round trip");
@@ -390,9 +393,11 @@ static void TestResolve() {
             loop_ok = false;
     }
     CHECK(order_ok && loop_ok, "IPv4 first, port set");
+    bool unique = true;
     for (size_t i = 0; i < r.size(); ++i)
         for (size_t k = i + 1; k < r.size(); ++k)
-            CHECK(!(r[i] == r[k]), "no duplicates");
+            unique = unique && !(r[i] == r[k]);
+    CHECK(unique, "no duplicates");
     const auto lit = Resolve("127.0.0.1", 9);
     CHECK(lit.size() == 1 && lit[0] == NetAddress::Loopback4(9), "literal");
     CHECK(Resolve("", 1).empty(), "empty host");
@@ -506,8 +511,8 @@ static void Test429() {
     CHECK(WaitFor([&] { return s->State() == "ok"; }, 1500), "ok after the wait");
     const auto log = w->Log();
     CHECK(log.size() >= 2 && log[0].post && log[1].post, "the POST is retried");
-    if (log.size() >= 2)
-        CHECK(log[1].t_ms - log[0].t_ms >= 380, "retry_after_s honoured: %lld ms", (long long)(log[1].t_ms - log[0].t_ms));
+    const long long gap = log.size() >= 2 ? (long long)(log[1].t_ms - log[0].t_ms) : -1;
+    CHECK(gap >= 380, "retry_after_s honoured: %lld ms", gap);
 }
 
 static void TestTurn() {
@@ -882,8 +887,8 @@ static void TestUnavailable() {
             CHECK(w->Count() == 1, "backed off (%zu requests)", w->Count());
             CHECK(WaitFor([&] { return s->State() == "ok"; }, 1000), "retried after the back-off");
             const auto log = w->Log();
-            if (log.size() >= 2)
-                CHECK(log[1].t_ms - log[0].t_ms >= 580, "60 s back-off: %lld ms", (long long)(log[1].t_ms - log[0].t_ms));
+            const long long gap = log.size() >= 2 ? (long long)(log[1].t_ms - log[0].t_ms) : -1;
+            CHECK(gap >= 580, "60 s back-off: %lld ms", gap);
         }
     }
     // A JSON 503 busy is not "unavailable".
@@ -892,6 +897,56 @@ static void TestUnavailable() {
     auto s = Internal::MakeWorkerSignalScaled(Cfg(30, false), std::make_unique<FakeHttp>(w), 10);
     s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
     CHECK(WaitFor([&] { return s->State() == "busy"; }, 1000), "json 503 busy: %s", s->State().c_str());
+}
+
+// Only the Worker's own JSON refusals mean "refused". Any other 4xx (an edge HTML page such as a Cloudflare 403
+// challenge, a 408, an unknown error word) counts as "unavailable" and is asked again at the normal pace.
+static void TestOdd4xx() {
+    const char* challenge = "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>403</body></html>";
+    struct Case {
+        int status;
+        std::string body;
+    };
+    for (const Case& c : {Case{403, challenge}, Case{408, ""}, Case{499, R"({"error":"client_closed"})"}}) {
+        auto w = std::make_shared<FakeWorker>();
+        w->Force(-1, c.status, c.body);
+        auto s = Internal::MakeWorkerSignalScaled(Cfg(40, false), std::make_unique<FakeHttp>(w), 10);
+        s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        CHECK(WaitFor([&] { return s->State() == "unavailable"; }, 1000), "%d: unavailable, not refused: %s",
+              c.status, s->State().c_str());
+        // Asked again at the normal pace (the 60 s back-off would be 600 ms here), the list POST included.
+        CHECK(WaitFor([&] { return w->Count() >= 3; }, 500), "%d: asked again soon (%zu requests)", c.status,
+              w->Count());
+        CHECK(s->State() == "unavailable", "%d: still unavailable, never refused: %s", c.status, s->State().c_str());
+        w->Force(0, 0, {});
+        CHECK(WaitFor([&] { return s->State() == "ok"; }, 1000), "%d: ok once the edge answers again", c.status);
+        const auto log = w->Log();
+        size_t posts = 0;
+        for (const auto& r : log)
+            posts += r.post ? 1 : 0;
+        const bool reposted = posts >= 2;
+        CHECK(reposted, "%d: the list POST is sent again", c.status);
+    }
+    // The Worker's own JSON refusal: refused, and not asked again.
+    for (const char* word : {"bad_token", "bad_request"}) {
+        auto w = std::make_shared<FakeWorker>();
+        w->Force(-1, word == std::string("bad_token") ? 403 : 400,
+                 std::string(R"({"error":")") + word + R"(","message":"x","retry_after_s":0})");
+        auto s = Internal::MakeWorkerSignalScaled(Cfg(41, false), std::make_unique<FakeHttp>(w), 10);
+        s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        CHECK(WaitFor([&] { return s->State() == "refused"; }, 1000), "%s: refused: %s", word, s->State().c_str());
+    }
+    // A 429 with a long retry_after_s: busy, the server's wait reported until it ends, then asked again.
+    auto w = std::make_shared<FakeWorker>();
+    w->Force(1, 429, R"({"error":"rate_limited","message":"x","retry_after_s":60})"); // 600 ms here
+    auto s = Internal::MakeWorkerSignalScaled(Cfg(42, true), std::make_unique<FakeHttp>(w), 10);
+    CHECK(!s->ServerWaiting(), "no wait before any answer");
+    s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    CHECK(WaitFor([&] { return s->State() == "busy"; }, 1000) && s->ServerWaiting(), "429 60 s: busy, waiting: %s",
+          s->State().c_str());
+    SleepMs(300);
+    CHECK(s->ServerWaiting() && w->Count() == 1, "still inside the server's wait (%zu requests)", w->Count());
+    CHECK(WaitFor([&] { return s->State() == "ok"; }, 1500) && !s->ServerWaiting(), "asked again after the wait");
 }
 
 static void TestToken() {
@@ -990,8 +1045,13 @@ static void TestToken() {
               bye5.find("\"nonce\":\"0123456789abcdef\"") != std::string::npos,
           "bye with the nonce: %s", bye5.c_str());
     // Join codes: no proof header on GETs.
-    for (const auto& r : w2->Log())
-        CHECK(r.proof.empty(), "join code GET without proof");
+    bool no_proof = true;
+    size_t gets2 = 0;
+    for (const auto& r : w2->Log()) {
+        no_proof = no_proof && r.proof.empty();
+        gets2 += r.post ? 0 : 1;
+    }
+    CHECK(no_proof, "join code GETs without proof (%zu GETs)", gets2);
 }
 
 // ------------------------------------------------------------------------------------------------ WinHTTP
@@ -1219,6 +1279,7 @@ int main(int argc, char** argv) {
     TestHeartbeat();
     TestClosedToday();
     TestUnavailable();
+    TestOdd4xx();
     TestToken();
 #ifdef _WIN32
     WSADATA wsa{};
