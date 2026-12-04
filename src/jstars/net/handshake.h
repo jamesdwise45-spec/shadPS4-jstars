@@ -89,9 +89,13 @@ Verdict Compare(const HandshakeInfo& local, const HandshakeInfo& remote);
 std::string RefusalText(Refusal r, const HandshakeInfo& local, const HandshakeInfo& remote);
 // Text for refusals known without the other side's details (Timeout, Session, NetVersion with only their version byte).
 std::string RefusalText(Refusal r, uint8_t their_net_version = 0);
-// The first setting that differs between two config texts, in plain words ("" when none can be named).
+// The first setting that differs between two config texts, in player words ("" when none can be named): the mode, the
+// session save or the build by name; any other (internal) switch as "a different build".
 std::string ConfigDifferenceText(const std::string& local_text, const std::string& remote_text,
                                  bool local_partial = false, bool remote_partial = false);
+// The same difference for logs: "prediction window (window) differs (theirs 4, yours 8)".
+std::string ConfigDifferenceDetail(const std::string& local_text, const std::string& remote_text,
+                                   bool local_partial = false, bool remote_partial = false);
 
 // ---- CPU math digest ----
 // in: 4 floats; out: the reciprocal and reciprocal-square-root approximations of each, exactly as the game computes them.

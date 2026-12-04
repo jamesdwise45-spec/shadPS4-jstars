@@ -1028,7 +1028,7 @@ void TraceConnected(State& s) {
                                                                                          : "differs";
         j.Str("remote_build", r.build_label).Bool("config_same", same_cfg).Str("eboot", eboot);
         if (!same_cfg) {
-            j.Str("remote_config", r.config_text).Str("difference", ConfigDifferenceText(l.config_text, r.config_text));
+            j.Str("remote_config", r.config_text).Str("difference", ConfigDifferenceDetail(l.config_text, r.config_text));
         }
         text += fmt::format("; other PC build {}, config {}, game file {}", r.build_label,
                             same_cfg ? "same" : "differs", eboot);

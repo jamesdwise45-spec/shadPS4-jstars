@@ -130,6 +130,8 @@ int main()
         CHECK(std::string(err_text(Err::Unavailable)).find("00:00 UTC") != std::string::npos &&
               std::string(err_text(Err::Unavailable)).find("launcher") == std::string::npos &&
               std::string(err_text(Err::Unavailable)).find("code") == std::string::npos);
+        // ZIP_REVIEW S1: every way to play goes through the lobby now; no same-network promise
+        CHECK(std::string(err_text(Err::Unavailable)) == "The online lobby is closed for today. It opens again at 00:00 UTC.");
         // F7: our own 429 keeps its wait.
         const Reply busy = parse(429, R"({"error":"busy","message":"x","retry_after_s":150})");
         CHECK(busy.err == Err::Busy && busy.retry_after_s == 150 && reply_text(busy).find("3 minutes") != std::string::npos);
