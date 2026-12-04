@@ -695,6 +695,9 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/diverge.cpp
             src/jstars/net/diverge.h
             src/jstars/net/audio_probe.h
+            src/jstars/net/voice_agree.cpp
+            src/jstars/net/voice_agree.h
+            src/jstars/voice_hook.cpp
             src/jstars/net/fixed_layout.cpp
             src/jstars/net/fixed_layout.h
             src/jstars/net/game_link.cpp

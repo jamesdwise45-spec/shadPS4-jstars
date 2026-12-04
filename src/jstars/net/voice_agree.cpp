@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "jstars/net/voice_agree.h"
+
+#include <algorithm>
+#include <string_view>
+
+namespace JStars::Net::Voice {
+
+uint8_t Agree::Hash(uint64_t id, uint32_t status) {
+    uint64_t x = id * 0x9E3779B97F4A7C15ull ^ (uint64_t(status) + 1) * 0xC2B2AE3D27D4EB4Full;
+    x ^= x >> 29;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 32;
+    const uint8_t h = uint8_t(x);
+    return h == 0 ? 1 : h; // never 0: every end moves the sum
+}
+
+uint32_t Agree::OnStatus(uint64_t id, uint32_t real) {
+    Track& t = track_[id];
+    if (!Terminal(real)) {
+        t.seen_active = true;
+        t.active = real;
+        t.ends.clear();
+        return real;
+    }
+    if (!t.seen_active) {
+        return real; // never active since we started watching (initial STOP)
+    }
+    // What the game sees: the newest end of this player released by this frame, else the last
+    // active status. Released ends form a prefix of the list, so this is monotone in the frame.
+    uint32_t shown = t.active;
+    for (const size_t i : t.ends) {
+        const End& e = ends_[i];
+        if (e.released >= 0 && frame_ >= e.released) {
+            shown = e.status;
+        }
+    }
+    const uint32_t newest = t.ends.empty() ? t.active : ends_[t.ends.back()].status;
+    if (real != newest) {
+        sum_ = uint8_t(sum_ + Hash(id, real));
+        ends_.push_back({id, real, sum_, frame_, -1});
+        t.ends.push_back(ends_.size() - 1);
+        ++stats_.ends_seen;
+    }
+    if (shown != real) {
+        ++stats_.masked_reads;
+    }
+    return shown;
+}
+
+void Agree::OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me) {
+    if (frame <= frame_) {
+        ++stats_.rewinds;
+        for (size_t i = 0; i < ends_.size(); ++i) {
+            if (ends_[i].released >= frame) {
+                ends_[i].released = -1;
+                first_open_ = std::min(first_open_, i);
+            }
+        }
+        if (mismatch_since_ >= frame) {
+            mismatch_since_ = -1;
+        }
+    }
+    frame_ = frame;
+    const uint8_t x0 = uint8_t(aux0 - base0_);
+    const uint8_t x1 = uint8_t(aux1 - base1_);
+    if (x0 == x1) {
+        mismatch_since_ = -1;
+        // The two PCs agree on running sum x0. If that is already the sum of the released ends,
+        // nothing new; else release up to the first unreleased end whose sum is x0 (the first, so a
+        // newer end whose sum happens to repeat an older value is not taken early).
+        size_t open = first_open_;
+        while (open < ends_.size() && ends_[open].released >= 0) {
+            ++open;
+        }
+        const uint8_t agreed = open == 0 ? 0 : uint8_t(ends_[open - 1].sum_after - base_local_);
+        if (agreed != x0) {
+            for (size_t i = open; i < ends_.size(); ++i) {
+                if (uint8_t(ends_[i].sum_after - base_local_) == x0) {
+                    for (size_t k = open; k <= i; ++k) {
+                        ends_[k].released = frame;
+                        ++stats_.ends_released;
+                        stats_.max_wait = std::max(stats_.max_wait, frame - ends_[k].seen_frame);
+                    }
+                    break;
+                }
+            }
+        }
+        AdvanceOpen();
+        return;
+    }
+    if (mismatch_since_ < 0) {
+        mismatch_since_ = frame;
+    }
+    if (frame - mismatch_since_ >= kTimeoutFrames) {
+        for (End& e : ends_) {
+            if (e.released < 0) {
+                e.released = frame;
+                ++stats_.ends_released;
+            }
+        }
+        AdvanceOpen();
+        base0_ = aux0;
+        base1_ = aux1;
+        base_local_ = me == 0 ? aux0 : aux1;
+        mismatch_since_ = -1;
+        ++stats_.timeouts;
+    }
+}
+
+void Agree::AdvanceOpen() {
+    // Ends released more than kKeepFrames ago cannot be un-released by a rewind: skip them.
+    while (first_open_ < ends_.size() && ends_[first_open_].released >= 0 &&
+           ends_[first_open_].released + kKeepFrames < frame_) {
+        ++first_open_;
+    }
+}
+
+bool ParseOn(const char* netplay, const char* det_voice) {
+    if (netplay == nullptr || *netplay == '\0' || std::string_view(netplay) == "0") {
+        return false;
+    }
+    return !(det_voice != nullptr && det_voice[0] == '0');
+}
+
+} // namespace JStars::Net::Voice

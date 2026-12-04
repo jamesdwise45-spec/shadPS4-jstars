@@ -31,6 +31,7 @@
 #include "jstars/net/diverge.h"
 #include "jstars/net/fixed_layout.h"
 #include "jstars/net/media_gate.h"
+#include "jstars/net/voice_agree.h"
 #include "jstars/net/game_link.h"
 #include "jstars/pad_script.h"
 #include "jstars/net/handshake.h"
@@ -85,6 +86,7 @@ struct State {
     std::unique_ptr<HostLoop> loop;
     Netcore::InputFrame current{}; // inputs of the frame being simulated
     Netcore::Input8 local{};       // this PC's pad 1, latest read
+    int64_t resim_run_frame = 0;   // resim: the frame of the newest Run (OnResimRun)
     bool have_frame = false;
     std::mutex status_mutex;
     std::string status;
@@ -561,6 +563,12 @@ bool Setup(State& s) {
     return true;
 }
 
+// The local input as sent: the pad plus the voice-line agreement byte (voice_agree.h).
+Netcore::Input8 WithAux(Netcore::Input8 in) {
+    in.aux = Voice::LocalAux();
+    return in;
+}
+
 Netcore::Input8 ToInput(const OrbisPadData& d) {
     Netcore::Input8 i;
     i.buttons = static_cast<u16>(static_cast<u32>(d.buttons) & 0xFFFF);
@@ -604,6 +612,7 @@ void Finish(State& s) {
         e = s.loop->End();
     }
     LOG_WARNING(Lib_Pad, "jstars netplay: match ended at frame {}: {}", e.frame, e.message);
+    Voice::LogStats();
     if (e.region >= 0 && s.opt.window > 0) {
         LOG_WARNING(Lib_Pad,
                     "jstars netplay: first differing checksum part {} = fight item(s) {} (here {:#018x}, other PC "
@@ -1008,13 +1017,15 @@ void Step(State& s) {
         TickResult r;
         {
             std::lock_guard lk(s.loop_mutex);
-            r = s.loop->Tick(s.local);
+            r = s.loop->Tick(WithAux(s.local));
         }
         s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
         switch (r.kind) {
         case TickKind::Run:
             s.current = r.inputs;
             s.have_frame = true;
+            Voice::Install();
+            Voice::OnFrame(r.frame, r.inputs[0].aux, r.inputs[1].aux, s.opt.role == Role::Host ? 0 : 1);
             SetStatus(s, s.loop->StatusLine());
             if (s.load_barrier) {
                 // Last thing before the game runs the frame: everything loaded so far is finished on both PCs.
@@ -1214,13 +1225,16 @@ bool TakeBoundary(int* player) {
 }
 
 Netcore::Input8 LocalInput() {
-    return Get().local;
+    return WithAux(Get().local);
 }
 
 void SetFrameInputs(const Netcore::InputFrame& inputs) {
     auto& s = Get();
     s.current = inputs;
     s.have_frame = true;
+    // Resim: OnResimRun stored the frame just before (re-runs included: a lower frame is a rewind).
+    Voice::Install();
+    Voice::OnFrame(s.resim_run_frame, inputs[0].aux, inputs[1].aux, s.opt.role == Role::Host ? 0 : 1);
 }
 
 void ApplyInput(const Netcore::Input8& in, OrbisPadData* data, int count) {
@@ -1275,6 +1289,7 @@ bool ResimNet(ResimNetInfo* out) {
 
 void OnResimRun(Netcore::Frame frame, bool resim, bool predicting) {
     auto& s = Get();
+    s.resim_run_frame = frame;
     // Session frame f runs as boundary f + 1 of the frame-derived clock (equal on both PCs, re-runs included).
     DetTime::OnBoundary(static_cast<u64>(frame) + 1);
     if (resim) {
