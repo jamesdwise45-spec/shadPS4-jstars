@@ -69,6 +69,8 @@ struct NetplayProfile {
     std::string host_ip;               // host: the address written into the join code (IPv4)
     std::string code;                  // join: the host's join code
     std::string code_file;             // host: where the game writes its join code (UTF-8 path)
+    std::string status_file;           // both: where the game writes its connection status (traversal/status.h)
+    std::string signal_url;            // both: the meeting server ("" = none)
     // The match settings (both PCs must use the same ones; they are part of the handshake).
     int window = 8;                     // JSTARS_NETPLAY_WINDOW: frames of prediction (0 = none)
     bool det_time = true;               // JSTARS_NETPLAY_DET_TIME

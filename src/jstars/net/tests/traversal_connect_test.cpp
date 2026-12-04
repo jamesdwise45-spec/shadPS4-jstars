@@ -180,7 +180,8 @@ void TestJoinerNoAnswer(const std::filesystem::path& dir) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::filesystem::path dir = argc > 1 ? argv[1] : "connect_test_tmp";
+    const std::filesystem::path dir =
+        std::filesystem::path(argc > 1 && argv[argc - 1][0] != '-' ? argv[argc - 1] : ".") / "connect";
     TestClassify();
     TestStatusFormat();
     TestEventJson();

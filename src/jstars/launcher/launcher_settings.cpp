@@ -94,6 +94,7 @@ Settings ParseSettings(std::string_view text, std::string* note_out) {
         s.keep_sessions = n < 1 ? 1 : n > 1000 ? 1000 : static_cast<int>(n);
     }
     s.online_name = Str(j, "online_name");
+    s.signal_url = Str(j, "signal_url");
     std::string mode_note;
     if (const auto m = Mode::FromLauncherJson(text, &mode_note)) {
         s.mode = *m;
@@ -124,6 +125,7 @@ std::string DumpSettings(const Settings& s, std::string_view previous) {
     j["keep_sessions"] = s.keep_sessions;
     j["art_built"] = s.art_built;
     j["online_name"] = s.online_name;
+    j["signal_url"] = s.signal_url;
     j["mode"] = Mode::Key(s.mode);
     return j.dump(4) + "\n";
 }

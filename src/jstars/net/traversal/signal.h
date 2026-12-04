@@ -96,6 +96,8 @@ struct WorkerSignalConfig {
     bool joiner = false;
     std::string token;         // the lobby room member token ("" for join-code games): sent in the signalling POSTs
                                // when set, and always in the /v1/turn body
+    bool lobby = false;        // a lobby session: with no token, the session nonce goes in those bodies instead (the
+                               // Worker checks SessionId(nonce) == sid)
 };
 // Runs a thread: resolves the STUN server, POSTs on Publish and again every 10 s as a heartbeat, polls GET on the API
 // cadence (1 s for the first minute, 3 s to 10 min, then 10 s), POST /v1/turn on RequestTurn and resolves the TURN host;

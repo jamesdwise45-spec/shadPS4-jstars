@@ -53,6 +53,7 @@
 #include "imgui/renderer/font_stack.h"
 #include "jstars/assets/hub_art_builder.h"
 #include "jstars/assets/hub_art_job.h"
+#include "jstars/launcher/firewall.h"
 #include "jstars/launcher/game_check.h"
 #include "jstars/launcher/join_check.h"
 #include "jstars/launcher/launcher.h"
@@ -596,6 +597,11 @@ private:
     bool text_input_ = false;
     // Check this PC
     std::future<DoctorReport> doctor_;
+    // the connection ladder: the game's status file, the firewall rule
+    fs::path status_file_;
+    double net_t0_ = 0.0;
+    std::future<bool> firewall_check_; // does the rule exist (startup)
+    std::future<bool> firewall_add_;   // the elevated helper ran (after Allow)
 };
 
 void SDLCALL App::OnPicked(void* userdata, const char* const* files, int) {
@@ -653,7 +659,13 @@ void App::LoadState(const char* argv0) {
     }
     c.online_available = flavor != "tb0";
     c.check_code = &JoinCheck;
+    if (const char* l = std::getenv("JSTARS_NETPLAY_LADDER"); l == nullptr || std::string_view(l) != "0") {
+        c.ladder = true;
+    }
     model_ = std::make_unique<Model>(s, c);
+    if (c.online_available && c.ladder) {
+        firewall_check_ = std::async(std::launch::async, [] { return !Firewall::RuleExists(); });
+    }
     if (folder_gone) {
         model_->Notice("The game folder chosen before can't be found. Choose it again.");
     }
@@ -923,6 +935,13 @@ void App::Handle(Action a) {
     case Action::RunDoctor:
         StartDoctor();
         break;
+    case Action::AllowFirewall:
+        if (!firewall_add_.valid()) {
+            model_->SetBusy("Waiting for Windows to confirm...");
+            const std::string exe = Utf8(exe_);
+            firewall_add_ = std::async(std::launch::async, [exe] { return Firewall::AddRule(exe); });
+        }
+        break;
     }
     if (model_->WantsAddresses()) {
         model_->SetAddresses(Session::RankAddresses(ListAdapters()));
@@ -964,6 +983,10 @@ Session::NetplayProfile App::NetplayProfileFor(Session::NetplayProfile::Role rol
         p.code_file = Utf8(code_file_);
     } else if (role == Session::NetplayProfile::Role::Join) {
         p.code = model_->JoinCode();
+    }
+    if (role != Session::NetplayProfile::Role::Off) {
+        p.status_file = Utf8(status_file_);
+        p.signal_url = model_->GetSettings().signal_url;
     }
     return p;
 }
@@ -1044,6 +1067,16 @@ void App::PollJobs() {
             bundle_thread_.join();
         }
         model_->BundleMade(bundle_result_.path, bundle_result_.error);
+    }
+    if (firewall_check_.valid() &&
+        firewall_check_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        model_->SetFirewallNeeded(firewall_check_.get());
+    }
+    if (firewall_add_.valid() && firewall_add_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        const bool ok = firewall_add_.get();
+        LOG_INFO(Frontend, "jstars launcher: firewall rule {}", ok ? "added" : "not added");
+        model_->SetBusy("");
+        Handle(model_->FirewallDone(ok));
     }
     if (doctor_.valid() && doctor_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         const DoctorReport r = doctor_.get();
@@ -1241,6 +1274,9 @@ void App::StartGame(Session::NetplayProfile::Role role) {
     session_since_ = fs::file_time_type::clock::now();
     code_file_ = session_dir_ / "join_code.txt";
     fs::remove(code_file_, ec);
+    status_file_ = session_dir_ / "net_status.txt";
+    fs::remove(status_file_, ec);
+    net_t0_ = Now();
     const Session::NetplayProfile profile = NetplayProfileFor(role);
     if (role != Role::Off && profile.window > 0 && profile.fightstate.empty()) {
         LOG_WARNING(Frontend, "jstars launcher: no fight-state region list for the online match yet");
@@ -1342,6 +1378,11 @@ void App::PollLink() {
                 model_->SetHostCode(code);
                 SDL_RaiseWindow(window_); // the game window opened on top
             }
+        }
+    }
+    if (!session_.netplay.empty()) {
+        if (const auto text = ReadText(status_file_)) {
+            model_->SetNetStatus(JStars::Net::Traversal::ParseNetStatus(*text), static_cast<int>(Now() - net_t0_));
         }
     }
     for (auto& t : log_tails_) {
@@ -1563,6 +1604,12 @@ int App::Run(const char* argv0) {
     }
     if (doctor_.valid()) {
         doctor_.wait();
+    }
+    if (firewall_check_.valid()) {
+        firewall_check_.wait();
+    }
+    if (firewall_add_.valid()) {
+        firewall_add_.wait();
     }
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();

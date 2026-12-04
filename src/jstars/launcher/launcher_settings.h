@@ -13,7 +13,7 @@
 // meaning). Keys this code does not know are kept when it writes the file back. Pure: no files.
 //   { "schema": 1, "game_dir": "...", "game": { "title_id", "app_ver", "eboot_sha256",
 //     "eboot_known", "npbind" } | null, "online": false, "record_perf": true, "keep_sessions": 10,
-//     "art_built": false, "online_name": "", "mode": "base" | "enhanced" }
+//     "art_built": false, "online_name": "", "signal_url": "", "mode": "base" | "enhanced" }
 namespace JStars::Launcher {
 
 struct GameStamp {
@@ -32,6 +32,9 @@ struct Settings {
     int keep_sessions = 10;
     bool art_built = false;
     std::string online_name;
+    // The meeting server (tools/jstars-lobby/cloudflare): "" = none; then online games connect without it (home
+    // network, VPN app, IPv6, router port) and have no hole punching or relay.
+    std::string signal_url;
     Mode::Mode mode = Mode::Mode::Base;
 };
 

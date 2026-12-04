@@ -327,6 +327,7 @@ ConnectPlan Connect(const ConnectOptions& opt) {
             wc.nonce = opt.nonce;
             wc.joiner = opt.joiner;
             wc.token = opt.token;
+            wc.lobby = opt.lobby;
             ss.signal = MakeWorkerSignal(wc, MakeSystemHttpClient());
         }
     }

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -987,12 +988,26 @@ private:
 
     std::string PostBody(const std::vector<Candidate>& cands) const {
         json j = json::parse(CandidatesJson(cands), nullptr, false);
-        if (!cfg_.token.empty())
-            j["token"] = cfg_.token;
+        AddProof(j);
         return j.dump();
     }
 
-    std::string TokenBody() const { return cfg_.token.empty() ? "{}" : json{{"token", cfg_.token}}.dump(); }
+    // Lobby sessions prove membership with the member token or, when the game has none, the session nonce (API v1.2).
+    void AddProof(json& j) const {
+        if (!cfg_.token.empty()) {
+            j["token"] = cfg_.token;
+        } else if (cfg_.lobby) {
+            char hex[17];
+            std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(cfg_.nonce));
+            j["nonce"] = hex;
+        }
+    }
+
+    std::string TokenBody() const {
+        json j = json::object();
+        AddProof(j);
+        return j.dump();
+    }
 
     // Called without the lock.
     void ResolveStun() {
@@ -1087,7 +1102,12 @@ private:
     }
 
     void DoTurn() {
-        const std::string body = json{{"sid", sid_}, {"role", role_}, {"token", cfg_.token}}.dump();
+        json tj = json{{"sid", sid_}, {"role", role_}, {"token", cfg_.token}};
+        if (cfg_.token.empty() && cfg_.lobby) {
+            tj.erase("token");
+            AddProof(tj);
+        }
+        const std::string body = tj.dump();
         const HttpResponse r = http_->Request(base_ + "/v1/turn", body, kTurnTimeoutMs);
         const auto now = Clock::now();
         int retry_s = 0;

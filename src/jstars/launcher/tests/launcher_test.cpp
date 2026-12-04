@@ -133,6 +133,10 @@ int main(int argc, char** argv) {
         const std::string out = DumpSettings(t, ps);
         const auto j = nlohmann::json::parse(out);
         CHECK(j.at("mode") == "enhanced", "mode written");
+        CHECK(s.signal_url.empty() && j.at("signal_url") == "", "no meeting server by default");
+        Settings u = s;
+        u.signal_url = "https://meet.example.workers.dev";
+        CHECK(ParseSettings(DumpSettings(u, ps)).signal_url == u.signal_url, "signal_url kept");
         CHECK(j.at("online") == false, "online written");
         CHECK(j.contains("future_key") && j.at("future_key").at("a").size() == 2, "unknown key kept");
         CHECK(j.at("schema") == 1 && j.at("keep_sessions") == 3, "schema, keep");

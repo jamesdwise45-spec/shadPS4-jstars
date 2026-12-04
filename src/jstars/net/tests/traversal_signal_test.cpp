@@ -835,6 +835,30 @@ static void TestToken() {
     CHECK(WaitFor([&] { return HasReq(*w2, "/v1/s/" + SessionId(32) + "/host", true, &post); }, 1000) &&
               post.find("token") == std::string::npos,
           "no token key for join codes: %s", post.c_str());
+
+    // A lobby session without a token proves itself with the session nonce (API v1.2), in every body.
+    auto w3 = std::make_shared<FakeWorker>();
+    w3->turn_body = w->turn_body;
+    WorkerSignalConfig c3 = Cfg(0x0123456789abcdefull, true);
+    c3.lobby = true;
+    auto s3 = Internal::MakeWorkerSignalScaled(c3, std::make_unique<FakeHttp>(w3), 10);
+    s3->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    s3->RequestTurn();
+    CHECK(WaitFor([&] { return s3->TakeTurn(&tc) != 0; }, 1000), "lobby turn answered");
+    std::string post3, turn3;
+    const std::string sid3 = SessionId(0x0123456789abcdefull);
+    CHECK(HasReq(*w3, "/v1/s/" + sid3 + "/join", true, &post3) && HasReq(*w3, "/v1/turn", true, &turn3),
+          "lobby requests made");
+    const json jp3 = json::parse(post3, nullptr, false), jt3 = json::parse(turn3, nullptr, false);
+    CHECK(jp3.is_object() && jp3["nonce"] == "0123456789abcdef" && !jp3.contains("token"), "lobby POST nonce: %s",
+          post3.c_str());
+    CHECK(jt3.is_object() && jt3["nonce"] == "0123456789abcdef" && !jt3.contains("token") && jt3["role"] == "join",
+          "lobby turn nonce: %s", turn3.c_str());
+    s3->Bye();
+    std::string bye3;
+    CHECK(WaitFor([&] { return HasReq(*w3, "/v1/s/" + sid3 + "/join/bye", true, &bye3); }, 1000) &&
+              bye3.find("\"nonce\":\"0123456789abcdef\"") != std::string::npos,
+          "lobby bye nonce: %s", bye3.c_str());
 }
 
 // ------------------------------------------------------------------------------------------------ WinHTTP

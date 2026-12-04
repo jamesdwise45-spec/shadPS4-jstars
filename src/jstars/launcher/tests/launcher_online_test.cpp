@@ -20,6 +20,8 @@
 
 // the game's own join code reader and writer (pure; no other launcher test links it)
 #include "jstars/net/join_code.cpp"
+#include "jstars/net/traversal/ladder_code.cpp"
+#include "jstars/net/traversal/wire.cpp"
 
 using namespace JStars::Launcher;
 namespace S = JStars::Launcher::Session;
@@ -444,6 +446,130 @@ int main(int argc, char** argv) {
         CHECK(m.Feed(Input::Back) == Action::None && m.GetPage() == Page::Settings &&
                   Focused(m.BuildView()) == RowId::CheckPc,
               "Back to the settings");
+    }
+
+    // ---- the connection ladder: no address row, firewall asked once, Connecting... / Connected ---------
+    {
+        namespace T = JStars::Net::Traversal;
+        // format 2 codes check and come back the same; format 1 still checks
+        T::LadderCode lc;
+        lc.nonce = 0x1122334455667788ull;
+        lc.cands = {{T::PathKind::Lan, JStars::Net::NetAddress::V4(192, 168, 1, 20, 31415)},
+                    {T::PathKind::Vpn, JStars::Net::NetAddress::V4(100, 101, 102, 103, 31415)}};
+        const std::string code2 = T::EncodeLadderCode(lc);
+        std::string pretty;
+        CHECK(!code2.empty() && JoinCheck(code2, &pretty).empty() && pretty == code2, "format 2 code: %s",
+              code2.c_str());
+        std::string lower = code2;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        CHECK(JoinCheck(lower, &pretty).empty() && pretty == code2, "format 2, lower case");
+        const std::string code1 = HostCode(10, 0, 0, 5, 31415, 99);
+        CHECK(JoinCheck(code1, &pretty).empty() && pretty == code1, "format 1 still good");
+        T::LadderCode big;
+        big.nonce = 5;
+        for (int i = 0; i < 8; ++i) {
+            JStars::Net::NetAddress a;
+            a.v6 = true;
+            a.ip[0] = 0x24;
+            a.ip[15] = uint8_t(i + 1);
+            a.port = uint16_t(40000 + i);
+            big.cands.push_back({T::PathKind::Ipv6, a});
+        }
+        const std::string longest = T::EncodeLadderCode(big);
+        ModelConfig c = Config();
+        c.ladder = true;
+        Settings st = Ready();
+        st.online = true;
+        {
+            Model m(st, c);
+            m.PasteText(longest); // not on the Join page: ignored, fine
+            const View mv = m.BuildView();
+            m.Click(RowIndex(mv, RowId::JoinMatch));
+            CHECK(m.GetPage() == Page::Join, "join page");
+            m.PasteText(longest);
+            CHECK(m.JoinCode().size() >= 300 && JoinCheck(m.JoinCode(), nullptr).empty(),
+                  "the longest code fits the box (%zu)", m.JoinCode().size());
+        }
+        Model m(st, c);
+        m.SetFirewallNeeded(true);
+        View v = m.BuildView();
+        CHECK(m.Click(RowIndex(v, RowId::HostMatch)) == Action::None && m.GetPage() == Page::Host, "host page");
+        CHECK(!m.WantsAddresses(), "no adapter list needed");
+        v = m.BuildView();
+        CHECK(RowIndex(v, RowId::HostAddress) < 0 && RowIndex(v, RowId::HostPort) < 0 && v.rows.size() == 2,
+              "no address or port row");
+        CHECK(m.Click(RowIndex(v, RowId::StartHosting)) == Action::None && m.GetDialog() == DialogKind::ConfirmFirewall,
+              "firewall asked before hosting");
+        v = m.BuildView();
+        CHECK(v.dialog_title == "Allow J-Stars through Windows Firewall?" && v.buttons.size() == 2 &&
+                  v.buttons[0].label == "Allow",
+              "one clear prompt");
+        CHECK(m.Feed(Input::Confirm) == Action::AllowFirewall, "Allow runs the helper");
+        CHECK(m.FirewallDone(true) == Action::HostStart, "then hosting starts");
+        m.NetplayStarted(true);
+        CHECK(m.GetPage() == Page::Hosting && m.BuildView().title == "Connecting...", "Connecting...");
+        CHECK(Row(m.BuildView(), RowId::LinkPath)->value == "Connecting...", "connection row");
+        m.SetHostCode(code2);
+        T::NetStatus ns;
+        ns.state = "waiting";
+        ns.code_ready = true;
+        ns.detail = "lan none; router ok";
+        m.SetNetStatus(ns, 10);
+        v = m.BuildView();
+        CHECK(Contains(v.body, code2.c_str()) && !Contains(v.body, "Still waiting"), "code shown");
+        m.SetNetStatus(ns, 95);
+        CHECK(Contains(m.BuildView().body, "VPN app"), "hint after a while without a server");
+        m.Point(RowIndex(m.BuildView(), RowId::LinkPath));
+        CHECK(Contains(m.BuildView().help, "Paths: lan none"), "detail line in the help band");
+        ns.state = "connected";
+        ns.path = "punch";
+        ns.rtt_ms = 41;
+        m.SetNetStatus(ns, 99);
+        v = m.BuildView();
+        CHECK(v.title == "Connected" && Row(v, RowId::LinkPath)->value == "Direct through both routers, 41 ms",
+              "Connected: %s", Row(v, RowId::LinkPath)->value.c_str());
+        m.NetplayEnded("", true);
+        // joining: firewall not asked again after Allow; a failure keeps the plain reason
+        v = m.BuildView();
+        m.Click(RowIndex(v, RowId::JoinMatch));
+        m.PasteText(code2);
+        v = m.BuildView();
+        CHECK(m.Click(RowIndex(v, RowId::Connect)) == Action::JoinStart, "join starts at once");
+        m.NetplayStarted(true);
+        T::NetStatus f;
+        f.state = "failed";
+        f.reason = "Could not reach the other player.";
+        m.SetNetStatus(f, 15);
+        CHECK(m.BuildView().body == f.reason, "reason shown");
+        m.NetplayEnded("", false);
+        CHECK(m.GetDialog() == DialogKind::NetplayEnded && m.BuildView().dialog_text[0] == f.reason,
+              "the reason in the end dialog");
+        // Not now: carries on without the rule, asked again next time
+        Model n(st, c);
+        n.SetFirewallNeeded(true);
+        n.Click(RowIndex(n.BuildView(), RowId::HostMatch));
+        n.Click(RowIndex(n.BuildView(), RowId::StartHosting));
+        CHECK(n.Feed(Input::Back) == Action::HostStart, "Not now still hosts");
+        Model d(st, c);
+        d.SetFirewallNeeded(true);
+        d.Click(RowIndex(d.BuildView(), RowId::HostMatch));
+        d.Click(RowIndex(d.BuildView(), RowId::StartHosting));
+        d.Feed(Input::Confirm);
+        CHECK(d.FirewallDone(false) == Action::HostStart && Contains(d.BuildView().help, "not changed"),
+              "UAC refused: hosts anyway, says so");
+        // the environment: status file and server URL; lobby switches cleared
+        S::NetplayProfile p = S::TestNetplayDefaults();
+        p.role = S::NetplayProfile::Role::Join;
+        p.code = code2;
+        p.status_file = "C:\\s\\net_status.txt";
+        p.signal_url = "https://meet.example.workers.dev";
+        auto e = EnvMap(p);
+        CHECK(e["JSTARS_NETPLAY"] == "join:" + code2 && e["JSTARS_NETPLAY_STATUS_FILE"] == p.status_file &&
+                  e["JSTARS_SIGNAL_URL"] == p.signal_url,
+              "ladder environment");
+        CHECK(e.count("JSTARS_NETPLAY_SID") && e["JSTARS_NETPLAY_SID"].empty() && e["JSTARS_NETPLAY_NONCE"].empty() &&
+                  e["JSTARS_NETPLAY_TOKEN"].empty(),
+              "lobby switches cleared");
     }
 
     return Check::Finish("launcher_online_test");

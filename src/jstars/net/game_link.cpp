@@ -934,7 +934,7 @@ bool RunLadder(State& s, UdpConfig& cfg, NetAddress* peer) {
     LOG_INFO(Lib_Pad, "jstars netplay: paths: {}", plan.detail);
     LOG_INFO(Lib_Pad, "jstars net event: {}", plan.event_json);
     if (!plan.ok) {
-        LOG_ERROR(Lib_Pad, "jstars netplay: could not connect: {}", plan.reason);
+        LOG_ERROR(Lib_Pad, "jstars netplay: {}", plan.reason); // the launcher shows this line as is
         SetStatus(s, plan.reason);
         return false;
     }
