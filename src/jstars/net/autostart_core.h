@@ -64,6 +64,10 @@ struct Tuning {
     // frames, Cross only this many frames after the Left (tests/pad/boot_to_menu.txt: prompt, ~1 s, LEFT, ~1 s, CROSS;
     // 20 boundaries after the Left was too soon, pair 9155107). Without a flip count: 2 boundaries per frame (2P).
     int save_yes_frames = 32;  // save screen -> "Press any button" this often (No on the new-save prompt): give up
+    // Yes on the new-save prompt shows "Press any button" again while a job thread writes the new save (about 2-5 s,
+    // pair 20261204-153602); a Cross there before the save exists sends the game back to the prompt, so the route
+    // leaves that screen alone this many game frames after a save screen.
+    int save_settle_frames = 240;
     int join_after = 30;       // character select: the joiner's join press this long after it read ready
     int hand_over = 120;       // character select without a "joined" probe: both PCs hand the pads back this long
                                // after it read ready (with the probe: as soon as player 2 has joined)
@@ -127,6 +131,7 @@ private:
     int backs_ = 0;
     int save_bounces_ = 0; // the game went from the save screen back to "Press any button"
     bool saw_save_ = false;
+    bool after_save_ = false; // this "Press any button" came straight after a save screen (save_settle_frames)
     uint64_t screen_flips_ = 0, left_at_ = 0, left_flips_ = 0;   // the save screen's last Left (game frames)
     int save_lefts_ = 0;                                          // Lefts since the last Cross on this visit
     bool FramesPassed(const Observation& obs, uint64_t since_b, uint64_t since_f, int frames) const; // the save screen came up since the last "Press any button"

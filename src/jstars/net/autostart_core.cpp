@@ -184,6 +184,7 @@ Output Route::StepProbe(const Observation& obs) {
         if (s == Screen::Save) {
             saw_save_ = true;
         }
+        after_save_ = s == Screen::Press && saw_save_;
         if (s == Screen::Press && std::exchange(saw_save_, false) && ++save_bounces_ >= t_.max_save_bounces) {
             screen_ = s;
             Fail("the game keeps asking to create save data (it went back to Press any button " +
@@ -298,8 +299,13 @@ Output Route::StepProbe(const Observation& obs) {
     };
     switch (s) {
     case Screen::Title:
-    case Screen::Press:
         confirm();
+        break;
+    case Screen::Press:
+        // straight after the save screen: wait for the new save to be written before moving on (save_settle_frames)
+        if (!after_save_ || FramesPassed(obs, screen_since_, screen_flips_, t_.save_settle_frames)) {
+            confirm();
+        }
         break;
     case Screen::Save:
         // "Save data loaded successfully" (OK only: Left does nothing) or, with no save, "create save data?" whose
