@@ -1553,6 +1553,7 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
                 lobby_link ? LB::ApStart::Link : lobby_start_ ? LB::ApStart::Lobby : LB::ApStart::Return;
             if (kind == LB::ApStart::Link) {
                 ap_.last_sid = lobby->sid;
+                ap_.last_host = lobby->host;
             } else if (kind == LB::ApStart::Return) {
                 ++ap_.returns;
             }

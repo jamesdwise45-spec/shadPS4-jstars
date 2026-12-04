@@ -29,6 +29,7 @@ using namespace JStars::Online::Lobby;
 static MockWorker::Server g_srv;
 static int64_t g_now = 0;
 static std::optional<std::string> g_code_file;   // the shared <dir>/code.txt
+static std::optional<std::string> g_room_file;   // the shared <dir>/room.txt (list)
 
 using Env = std::map<std::string, std::string>;
 
@@ -53,7 +54,12 @@ struct Game {
                                                                   g_code_file = code + "\n";
                                                                   return true;
                                                               },
-                                                              [] { return g_code_file; }}) {}
+                                                              [] { return g_code_file; },
+                                                              [](const std::string& id) {
+                                                                  g_room_file = id + "\r\n";
+                                                                  return true;
+                                                              },
+                                                              [] { return g_room_file; }}) {}
     void pump()
     {
         if (!flow) return;
@@ -94,6 +100,8 @@ struct Game {
         case ApDo::OpenCreate: open(Entry::CreateRoom); break;
         case ApDo::OpenJoin: open(Entry::JoinCode); break;
         case ApDo::OpenRematch: open(Entry::Recent, ap.config().sid); break;
+        case ApDo::OpenQuick: open(Entry::QuickMatch); break;
+        case ApDo::OpenList: open(Entry::RoomList); break;
         default: break;
         }
         pump();
@@ -295,6 +303,102 @@ int main()
         Game v(pb, "B", jc);
         run({&v}, 3000);
         CHECK(!v.ap.done() && !v.flow, "an unreadable code.txt is not used (waits on)");
+    }
+
+    // ---- quick: both sides Quick Match (Enhanced), paired, Ready, session start ---------------------------------------
+    {
+        const ApConfig qa = config_of({{kEnvAutopilot, "quick"}, {kEnvAutopilotDir, "d"}, {kEnvAutopilotSide, "host"}});
+        const ApConfig qb = config_of({{kEnvAutopilot, "quick"}, {kEnvAutopilotDir, "d"}, {kEnvAutopilotSide, "join"}});
+        CHECK(qa.entry == ApEntry::Quick && qa.role == ApRole::Host && qb.role == ApRole::Join, "quick: config with sides");
+        CHECK(config_of({{kEnvAutopilot, "quick"}, {kEnvAutopilotDir, "d"}}).role == ApRole::Host, "quick: no side = host");
+        Game a("aaaa3333aaaa3333aaaa3333aaaa3333", "A", qa), b("bbbb4444bbbb4444bbbb4444bbbb4444", "B", qb);
+        run({&a}, 2000);
+        run({&a, &b}, 30000);
+        CHECK(has(a.log, "step 1: Quick Match (host side)") && has(b.log, "step 1: Quick Match (join side)"), "quick: both opened Quick Match");
+        CHECK(has(a.log, "quick matched: room") && has(b.log, "quick matched: room"), "quick: paired (log line)");
+        CHECK(a.flow && b.flow && a.flow->room().id == b.flow->room().id, "quick: one room");
+        CHECK(a.handoffs.size() == 1 && b.handoffs.size() == 1 && a.handoffs[0].sid == b.handoffs[0].sid &&
+                  a.handoffs[0].host != b.handoffs[0].host,
+              "quick: one session, opposite roles");
+        CHECK(a.ap.done() && b.ap.done() && !a.ap.failed() && !b.ap.failed(), "quick: done");
+        CHECK(has(a.log, "session start (") && has(b.log, "session start ("), "quick: session start logged");
+        CHECK(!has(a.log, "Create Room") && !has(b.log, "Join by Code") && !has(a.log, "code.txt"), "quick: no room by code");
+
+        // nobody else looking: the logged failure after 180 s
+        Game lone("cccc5555cccc5555cccc5555cccc5555", "C", qa);
+        run({&lone}, 179000);
+        CHECK(!lone.ap.done(), "quick: still looking at 179 s");
+        run({&lone}, 2000);
+        CHECK(lone.ap.failed() && has(lone.log, "FAILED: Quick Match found nobody within 180 s"), "quick: gives up at 180 s");
+
+        // the launcher passes quick on with the side; the rematch side follows the session's real role
+        ApLauncher l;
+        l.cfg = qb;
+        auto e = autopilot_env(l, ApStart::Lobby, false);
+        CHECK(val(e, kEnvAutopilot) == "quick" && val(e, kEnvAutopilotSide) == "join" && val(e, kEnvAutopilotStep) == "1",
+              "launcher: quick and the side for the first lobby game");
+        l.cfg.rematch = true;
+        l.returns = 1;
+        l.last_sid = "0123456789abcdef0123456789abcdef";
+        l.last_host = true;
+        e = autopilot_env(l, ApStart::Return, false);
+        CHECK(val(e, kEnvAutopilot) == "quick" && val(e, kEnvAutopilotSide) == "host" && val(e, kEnvAutopilotStep) == "2",
+              "launcher: quick rematch uses the session's role (host)");
+        CHECK(config_of([&] { Env m; for (auto& kv : e) m[kv.first] = kv.second; m[kEnvAutopilotDir] = "d"; return m; }()).role ==
+                  ApRole::Host,
+              "the step-2 game reads that side");
+    }
+
+    // ---- list: the host makes a public room, the joiner finds it in Room List and joins it ----------------------------
+    {
+        CHECK(config_of({{kEnvAutopilot, "list"}, {kEnvAutopilotDir, "d"}}).role == ApRole::Off, "list without a side: off");
+        const ApConfig la_ = config_of({{kEnvAutopilot, "list"}, {kEnvAutopilotDir, "d"}, {kEnvAutopilotSide, "host"}});
+        const ApConfig lb_ = config_of({{kEnvAutopilot, "list"}, {kEnvAutopilotDir, "d"}, {kEnvAutopilotSide, "join"}});
+        CHECK(la_.entry == ApEntry::List && la_.role == ApRole::Host && lb_.role == ApRole::Join, "list: config");
+        // another public room is listed already: the joiner must pick the host's, not the first row
+        Game other("eeee7777eeee7777eeee7777eeee7777", "E", la_);
+        other.open(Entry::CreateRoom);
+        other.flow->input(In::Cross);   // Anyone can join
+        other.pump();
+        CHECK(other.flow->in_room(), "list: a decoy public room exists");
+        g_room_file.reset();
+        Game a("aaaa6666aaaa6666aaaa6666aaaa6666", "A", la_), b("bbbb6666bbbb6666bbbb6666bbbb6666", "B", lb_);
+        run({&b}, 3000);
+        CHECK(!b.flow && !b.ap.done() && b.log.empty(), "list: the joiner waits quietly for room.txt");
+        run({&a, &b}, 30000);
+        CHECK(has(a.log, "step 1: Create Room (anyone can join, \"autotest\")") && has(a.log, "privacy: anyone can join"),
+              "list: host made a public room");
+        CHECK(a.flow && g_room_file && g_room_file->find(a.flow->room().id) == 0, "list: room.txt holds the room id");
+        CHECK(has(a.log, "written to room.txt"), "list: host logged room.txt");
+        CHECK(has(b.log, "step 1: room ") && has(b.log, "; Room List"), "list: joiner read room.txt");
+        CHECK(has(b.log, "listed after") && has(b.log, "; join"), "list: joiner found the room (log line)");
+        CHECK(b.flow && a.flow && b.flow->room().id == a.flow->room().id && b.flow->room().id != other.flow->room().id,
+              "list: joined the host's room, not the decoy");
+        CHECK(a.handoffs.size() == 1 && b.handoffs.size() == 1 && a.handoffs[0].host && !b.handoffs[0].host,
+              "list: session start, host is host");
+        CHECK(a.ap.done() && b.ap.done() && !a.ap.failed() && !b.ap.failed(), "list: done");
+        CHECK(!has(a.log, "code.txt") && !has(b.log, "Join by Code"), "list: no code used");
+
+        // the room shows up late: the joiner refreshes until it is listed
+        g_room_file = std::string("0123456789ab\n");
+        Game late("bbbb8888bbbb8888bbbb8888bbbb8888", "L", lb_);
+        run({&late}, 12000);
+        CHECK(has(late.log, "room not listed yet") && !late.ap.done(), "list: refreshes while the room is missing");
+        run({&late}, 110000);
+        CHECK(late.ap.failed() && has(late.log, "FAILED: room 0123456789ab not listed within 120 s"), "list: gives up at 120 s");
+        g_room_file.reset();
+        Game none("bbbb9999bbbb9999bbbb9999bbbb9999", "N", lb_);
+        run({&none}, 121000);
+        CHECK(none.ap.failed() && has(none.log, "FAILED: no room id in room.txt after 120 s") && !none.flow,
+              "list: no room.txt in 120 s");
+        // the launcher passes list on with the side
+        ApLauncher l;
+        l.cfg = la_;
+        const auto e = autopilot_env(l, ApStart::Lobby, true);
+        CHECK(val(e, kEnvAutopilot) == "list" && val(e, kEnvAutopilotSide) == "host", "launcher: list and the side");
+        bool listed = false;
+        CHECK(val(autopilot_env(ApLauncher{}, ApStart::Lobby, true), kEnvAutopilotSide, &listed).empty() && listed,
+              "off: the side variable is cleared too");
     }
 
     // ---- the log lines name steps, rooms and codes only --------------------------------------------------------------

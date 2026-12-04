@@ -718,8 +718,8 @@ void AutopilotTick() {
         const L::ApConfig c = L::autopilot_config([](const char* k) { return Env(k); });
         if (c.role != L::ApRole::Off) {
             LOG_WARNING(Lib_Pad,
-                        "jstars lobby autopilot: TEST ONLY autopilot on: {} step {}, folder {}, rematch {}",
-                        L::ap_role_key(c.role), c.step, c.dir, c.rematch ? "yes" : "no");
+                        "jstars lobby autopilot: TEST ONLY autopilot on: {} {} step {}, folder {}, rematch {}",
+                        L::ap_entry_key(c.entry), L::ap_role_key(c.role), c.step, c.dir, c.rematch ? "yes" : "no");
             const fs::path file =
                 fs::path(std::u8string(reinterpret_cast<const char8_t*>(c.dir.c_str()))) / L::kAutopilotCodeFile;
             L::Autopilot::Files files;
@@ -728,18 +728,28 @@ void AutopilotTick() {
                 fs::create_directories(file.parent_path(), ec);
                 return Profile::WriteFileAtomic(file, code + "\n");
             };
-            files.read_code = [file]() -> std::optional<std::string> {
-                std::ifstream in(file, std::ios::binary);
+            const auto read_file = [](const fs::path& f) -> std::optional<std::string> {
+                std::ifstream in(f, std::ios::binary);
                 if (!in) {
                     return std::nullopt;
                 }
                 std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
                 return text;
             };
+            files.read_code = [file, read_file]() { return read_file(file); };
+            const fs::path room_file = file.parent_path() / L::kAutopilotRoomFile;
+            files.write_room = [room_file](const std::string& id) {
+                std::error_code ec;
+                fs::create_directories(room_file.parent_path(), ec);
+                return Profile::WriteFileAtomic(room_file, id + "\n");
+            };
+            files.read_room = [room_file, read_file]() { return read_file(room_file); };
             s.ap = std::make_unique<L::Autopilot>(c, std::move(files));
         } else if (Env(L::kEnvAutopilot) != nullptr) {
-            LOG_WARNING(Lib_Pad, "jstars lobby autopilot: {} is set but unusable (host or join, and {} needed); off",
-                        L::kEnvAutopilot, L::kEnvAutopilotDir);
+            LOG_WARNING(Lib_Pad,
+                        "jstars lobby autopilot: {} is set but unusable (host, join, quick or list with {} host|join, "
+                        "and {} needed); off",
+                        L::kEnvAutopilot, L::kEnvAutopilotSide, L::kEnvAutopilotDir);
         }
     }
     if (s.ap == nullptr || s.ap->done()) {
@@ -757,6 +767,12 @@ void AutopilotTick() {
         break;
     case L::ApDo::OpenJoin:
         Open(static_cast<int>(L::Entry::JoinCode), player);
+        break;
+    case L::ApDo::OpenQuick:
+        Open(static_cast<int>(L::Entry::QuickMatch), player);
+        break;
+    case L::ApDo::OpenList:
+        Open(static_cast<int>(L::Entry::RoomList), player);
         break;
     case L::ApDo::OpenRematch:
         s.rematch_tried = true; // the hub's own JSTARS_LOBBY_REMATCH path stays out of the way
