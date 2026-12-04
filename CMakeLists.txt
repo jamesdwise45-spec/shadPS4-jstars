@@ -597,6 +597,7 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/telemetry.cpp
             src/jstars/telemetry.h
             src/jstars/frame_clock.cpp
+            src/jstars/main_sampler.cpp
             src/jstars/frame_clock.h
             src/jstars/gfx/dds.cpp
             src/jstars/gfx/dds.h

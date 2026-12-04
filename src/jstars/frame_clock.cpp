@@ -23,6 +23,7 @@
 
 #include "common/logging/log.h"
 #include "jstars/frame_clock.h"
+#include "jstars/main_sampler.h"
 
 namespace JStars::FrameClock {
 
@@ -162,6 +163,7 @@ bool OnPadRead(s32 handle) {
         s->last_cpu_ms = ThisThreadCpuMs();
         LOG_INFO(Lib_Pad, "jstars frame clock: main thread {} (first pad read, handle {})", tid,
                  handle);
+        MainSampler::OnMainThread(tid);
     }
     if (tid != s->main_tid) {
         ++s->other_reads;
@@ -184,6 +186,7 @@ bool OnPadRead(s32 handle) {
     s->flips = 0;
     s->pad_reads = 0;
     s->other_reads = 0;
+    MainSampler::OnFrame(frame);
     if (frame % 30 == 0 && s->out.is_open()) {
         s->out.flush();
     }

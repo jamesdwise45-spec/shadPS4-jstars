@@ -8,8 +8,8 @@
 // each other's inputs, so the real time between two boundaries differs between them; if the game turns that read into
 // a time step or a random value, the copies drift with identical inputs. With this on, the main thread (the thread
 // that reads the pad at the frame boundary) sees
-//     process time = base + frame x period + calls since the boundary (1 us each; strictly increasing, so a loop
-//                    polling for a deadline still reaches it)
+//     process time = base + frame x period + calls since the boundary (1 us each for the first 32, then 250 us each;
+//                    strictly increasing, so a loop polling for a deadline still reaches it, quickly)
 // and sceKernelReadTsc / sceKernelGetProcessTimeCounter on that thread move by the same amount in TSC ticks (anchored
 // at the process-start TSC, so only deltas are equal between copies). Every other thread keeps the real clock (audio,
 // streaming, the GPU thread pace themselves with it). Before the first boundary the main thread is not known yet and
@@ -28,6 +28,10 @@ inline constexpr int64_t kDefaultPeriodUs = 33333;      // one 30 Hz frame
 inline constexpr uint64_t kDefaultBaseUs = 60'000'000;  // 60 s
 
 // The deterministic clock of one thread.
+// Reads of one frame: the first kExactCalls advance 1 us each, later ones kFastStepUs each (see Clock::Now).
+inline constexpr uint64_t kExactCalls = 32;
+inline constexpr uint64_t kFastStepUs = 250;
+
 class Clock {
 public:
     Clock(int64_t period_us = kDefaultPeriodUs, uint64_t base_us = kDefaultBaseUs)
@@ -38,6 +42,22 @@ public:
     uint64_t Base() const { return base_; }
     uint64_t Period() const { return period_; }
     uint32_t BaseMoves() const { return base_moves_; }
+    // The whole clock state, for a resim that rewinds to a frame boundary and must see the same values again.
+    struct State {
+        uint64_t base, frame, calls, last;
+        bool started, started_twice;
+        uint32_t base_moves;
+    };
+    State Save() const { return {base_, frame_, calls_, last_, started_, started_twice_, base_moves_}; }
+    void Restore(const State& st) {
+        base_ = st.base;
+        frame_ = st.frame;
+        calls_ = st.calls;
+        last_ = st.last;
+        started_ = st.started;
+        started_twice_ = st.started_twice;
+        base_moves_ = st.base_moves;
+    }
 
 private:
     uint64_t period_;
@@ -67,6 +87,14 @@ uint64_t FrameTimeUs();
 bool ProcessTimeUs(uint64_t real_us, uint64_t& out);
 bool Tsc(uint64_t initial_tsc, uint64_t tsc_freq, uint64_t& out);
 uint64_t DeterministicReads(); // reads answered from the frame clock (all kinds)
+// Resim (synctest dettime=1): the main thread's clock at a boundary, and putting it back at a rewind to that
+// boundary (also sets the current frame). Main thread only.
+struct MainState {
+    Clock::State clock;
+    uint64_t frame;
+};
+MainState SaveMain();
+void RestoreMain(const MainState& st);
 uint32_t BaseMoves();
 
 // ---- wall clock (date and time of day) under netplay ----

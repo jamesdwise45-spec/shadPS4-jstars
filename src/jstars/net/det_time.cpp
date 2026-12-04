@@ -45,9 +45,13 @@ uint64_t Clock::Now(uint64_t frame, uint64_t floor_us) {
         frame_ = frame;
         calls_ = 0;
     }
-    // 1 us per call within a frame, never capped: a loop that polls the clock until a deadline still gets there
-    // (deterministically, since the values depend only on the call sequence). Strictly increasing.
-    uint64_t t = base_ + frame * period_ + calls_;
+    // 1 us per call for the first kExactCalls reads of a frame, then kFastStepUs per call, never capped: a loop that
+    // polls the clock until a deadline still gets there, in about 130 calls for a 33 ms deadline instead of 33,000
+    // (at 1 us per call the fight's frame limiter spun ~37 ms of CPU per frame and missed display slots, pair run
+    // 20261204-021125). Deterministic: the values depend only on the call sequence. Strictly increasing.
+    const uint64_t offset =
+        calls_ < kExactCalls ? calls_ : kExactCalls + (calls_ - kExactCalls) * kFastStepUs;
+    uint64_t t = base_ + frame * period_ + offset;
     ++calls_;
     if (started_twice_)
         t = std::max(t, last_ + 1);
@@ -111,6 +115,15 @@ bool Tsc(uint64_t initial_tsc, uint64_t tsc_freq, uint64_t& out) {
     g_reads.fetch_add(1, std::memory_order_relaxed);
     out = initial_tsc + UsToTicks(us, tsc_freq);
     return true;
+}
+
+MainState SaveMain() {
+    return {MainClock().Save(), g_frame.load(std::memory_order_relaxed)};
+}
+
+void RestoreMain(const MainState& st) {
+    MainClock().Restore(st.clock);
+    g_frame.store(st.frame, std::memory_order_relaxed);
 }
 
 uint64_t DeterministicReads() {

@@ -35,18 +35,32 @@ int main(int argc, char** argv) {
         CHECK(va.front() == DetTime::kDefaultBaseUs + 33333, "frame 1 = base + one period (%llu)",
               (unsigned long long)va.front());
     }
-    { // calls within a frame advance 1 us each; a polling loop passes the frame's end, the next frame stays monotonic
+    { // calls within a frame: 1 us each for the first 32, then 250 us each; a polling loop passes the frame's end,
+      // the next frame stays monotonic
         DetTime::Clock c(1000, 0);
         uint64_t last = 0;
-        for (int k = 0; k < 5000; ++k)
+        for (int k = 0; k < 100; ++k) {
             last = c.Now(10);
-        CHECK(last == 10 * 1000 + 4999, "a polling loop keeps advancing (%llu)", (unsigned long long)last);
+            if (k == 31)
+                CHECK(last == 10 * 1000 + 31, "first 32 reads: 1 us apart (%llu)", (unsigned long long)last);
+            if (k == 32)
+                CHECK(last == 10 * 1000 + 32, "read 33: still exact (%llu)", (unsigned long long)last);
+            if (k == 33)
+                CHECK(last == 10 * 1000 + 32 + 250, "read 34: fast step (%llu)", (unsigned long long)last);
+        }
+        CHECK(last == 10 * 1000 + 32 + 67 * 250, "a polling loop keeps advancing (%llu)", (unsigned long long)last);
         CHECK(c.Now(11) == last + 1, "next frame after a long poll: still increasing");
-        CHECK(c.Now(20) == 20 * 1000, "later frames start on their period again");
+        CHECK(c.Now(200) == 200 * 1000, "later frames start on their period again");
         DetTime::Clock d(1000, 0);
-        for (int k = 0; k < 5000; ++k)
+        for (int k = 0; k < 100; ++k)
             d.Now(10);
         CHECK(d.Now(11) == last + 1, "same call pattern, same values");
+        DetTime::Clock e(33333, 0);
+        int polls = 0;
+        const uint64_t deadline = 5 * 33333 + 33333;
+        while (e.Now(5) < deadline)
+            ++polls;
+        CHECK(polls < 200, "a 33 ms deadline is reached in %d polls", polls);
     }
     { // real time before the takeover already past the base: base moves up, still monotonic
         DetTime::Clock c(33333, 60'000'000);

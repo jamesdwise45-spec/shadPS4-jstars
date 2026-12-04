@@ -241,7 +241,37 @@ bool GuestRead(u64 addr, void* dst, size_t n) {
         return false;
     }
 #ifdef _WIN32
+    // Readable ranges seen this frame (VirtualQuery is slow over the emulator's huge reservation: answering every
+    // small read with it cost the main thread ~35 ms per fight frame, pair run 20261204-033424). A range that gets
+    // protected later in the frame (GPU tracking) faults into the emulator's handler like a game read would.
+    struct Readable {
+        u64 lo, hi;
+    };
+    thread_local u64 cache_frame = UINT64_MAX;
+    thread_local std::vector<Readable> cache;
+    const u64 frame = JStars::FrameClock::Frame();
+    if (frame != cache_frame) {
+        cache_frame = frame;
+        cache.clear();
+    }
+    for (const Readable& r : cache) {
+        if (addr >= r.lo && addr + n <= r.hi) {
+            std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
+            return true;
+        }
+    }
     if (HostAccessible(addr, n, false)) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) != 0) {
+            const u64 lo = reinterpret_cast<u64>(mbi.BaseAddress);
+            const u64 hi = lo + mbi.RegionSize;
+            if (addr + n <= hi) {
+                if (cache.size() >= 64) {
+                    cache.erase(cache.begin());
+                }
+                cache.push_back({lo, hi});
+            }
+        }
         std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
         return true;
     }
