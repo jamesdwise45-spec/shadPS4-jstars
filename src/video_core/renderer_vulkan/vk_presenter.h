@@ -101,6 +101,10 @@ public:
     void Present(Frame* frame, bool is_reusing_frame = false, bool is_game_frame = true);
     Frame* PrepareLastFrame();
 
+    /// JStars (jstars/gfx/lowlat.h): blocks until a frame's GPU work (its ready_semaphore reached ready_tick) is done.
+    /// Takes the values, not the Frame, so a frame recycled meanwhile does not matter. Any thread.
+    void WaitFrameReady(vk::Semaphore ready_semaphore, u64 ready_tick) const;
+
 private:
     Frame* GetRenderFrame();
 

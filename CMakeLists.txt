@@ -605,6 +605,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/frame_clock.h
             src/jstars/gfx/dds.cpp
             src/jstars/gfx/dds.h
+            src/jstars/gfx/lowlat.cpp
+            src/jstars/gfx/lowlat.h
             src/jstars/gfx/tex_budget.cpp
             src/jstars/gfx/tex_budget.h
             src/jstars/gfx/tex_formats.cpp

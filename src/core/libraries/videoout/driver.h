@@ -7,7 +7,9 @@
 #include "common/polyfill_thread.h"
 #include "core/libraries/videoout/video_out.h"
 
+#include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <queue>
 
@@ -99,25 +101,36 @@ private:
         s64 flip_arg;
         s32 index;
         bool eop;
+        u64 seq = 0;        // JStars: flip number (telemetry / latency stages)
+        bool early = false; // JStars: already handed to the host present worker (JSTARS_LOWLAT_EARLY)
 
         operator bool() const noexcept {
             return frame != nullptr;
         }
     };
 
-    void Flip(const Request& req);
+    // Stock Flip, split in two (JStars): the host present (returns how long Present took, ms) and the guest-visible
+    // part (flip status, flip events, display buffer labels).
+    double PresentRequest(const Request& req);
+    void FinishFlip(const Request& req);
     // Re-run frame (JStars::Resim::PresentGate): Flip's bookkeeping without presenting, plus one
     // frame's worth of vblanks.
     void CompleteFlipNow(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop);
     void DrawBlankFrame(); // Video port out not open
     void DrawLastFrame();  // Used when there is no flip request
-    void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
+    void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop, u64 seq);
     void PresentThread(std::stop_token token);
 
     std::mutex mutex;
     VideoOutPort main_port{};
     std::jthread present_thread;
     std::queue<Request> requests;
+
+    // JStars low-latency present / per-frame stage timing (jstars/gfx/lowlat.h). Null unless JSTARS_LOWLAT_EARLY or
+    // telemetry (JSTARS_PERF_FILE) is on; null = the stock path unchanged.
+    struct LowLatWorker;
+    std::unique_ptr<LowLatWorker> lowlat;
+    std::atomic<u64> flip_seq{0};
 };
 
 } // namespace Libraries::VideoOut

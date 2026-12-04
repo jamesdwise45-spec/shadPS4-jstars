@@ -66,6 +66,10 @@ public:
         return image_count;
     }
 
+    /// Presenter frames / ImGui render buffers to create: the swapchain image count, never below the stock count
+    /// (JSTARS_LOWLAT_IMAGES may make the swapchain itself smaller; see jstars/gfx/lowlat.h).
+    u32 GetFramePoolCount() const;
+
     u32 GetFrameIndex() const {
         return frame_index;
     }
@@ -129,6 +133,8 @@ private:
     u32 width = 0;
     u32 height = 0;
     u32 image_count = 0;
+    u32 surface_min_images = 0; // surface capabilities, for GetFramePoolCount
+    u32 surface_max_images = 0;
     u32 image_index = 0;
     u32 frame_index = 0;
     bool needs_recreation = true;
