@@ -13,7 +13,8 @@
 // meaning). Keys this code does not know are kept when it writes the file back. Pure: no files.
 //   { "schema": 1, "game_dir": "...", "game": { "title_id", "app_ver", "eboot_sha256",
 //     "eboot_known", "npbind" } | null, "online": false, "record_perf": true, "keep_sessions": 10,
-//     "art_built": false, "online_name": "", "mode": "base" | "enhanced" }
+//     "art_built": false, "online_name": "", "mode": "base" | "enhanced", "signal_url": "",
+//     "install_id": "" }
 namespace JStars::Launcher {
 
 struct GameStamp {
@@ -33,6 +34,11 @@ struct Settings {
     bool art_built = false;
     std::string online_name;
     Mode::Mode mode = Mode::Mode::Base;
+    // The meeting Worker (rooms, quick match, signalling; research LOBBY_ROOMS_API.md). Empty by default: no rooms,
+    // no quick match. Only https:// (or http://127.0.0.1 for local tests) is kept.
+    std::string signal_url;
+    // Anonymous install id for the meeting Worker (32 lower-case hex, made once; not a secret, never shown).
+    std::string install_id;
 };
 
 /// Reads launcher.json text. Missing or bad values take their defaults; `note` (optional) says what

@@ -683,6 +683,12 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/overlay/hub_controller.cpp
             src/jstars/overlay/hub_controller.h
             src/jstars/online/hub_model.h
+            src/jstars/online/lobby_flow.h
+            src/jstars/online/lobby_handoff.h
+            src/jstars/online/lobby_wire.h
+            src/jstars/online/mini_json.h
+            src/jstars/overlay/lobby_controller.cpp
+            src/jstars/overlay/lobby_controller.h
             src/jstars/profile/profile_store.cpp
             src/jstars/profile/profile_store.h
             src/jstars/overlay/hub_bridge.cpp

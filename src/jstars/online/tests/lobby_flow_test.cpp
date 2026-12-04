@@ -350,6 +350,36 @@ int main()
         CHECK(r2.flow.screen() == Screen::Closed);
     }
 
+    // ---- 7. pushed room updates (a WebSocket transport): heartbeats become keep-alives, pushes bring changes ----
+    {
+        FlowConfig pc = cfg("dddd1111dddd1111dddd1111dddd1111", "Light");
+        pc.pushed_updates = true;
+        Client a(pc), b(cfg("eeee1111eeee1111eeee1111eeee1111", "L"));
+        a.flow.tick(g_now);   // as the glue does: the clock first
+        a.flow.open(Entry::CreateRoom);
+        pump(a);
+        press(a, In::Cross);
+        b.flow.open(Entry::RoomList);
+        pump(b);
+        press(b, In::Cross);
+        const int calls = g_srv.calls;
+        advance({&a}, 15000);
+        CHECK(g_srv.calls == calls && a.flow.room().players() == 1);   // no heartbeat within 20 s
+        // the server pushes A's member view
+        auto& r = g_srv.rooms[a.flow.room().id];
+        a.flow.push_room("{\"room\":" + g_srv.room_json(r, 0) + "}");
+        CHECK(a.flow.room().players() == 2);
+        a.flow.push_room("{\"room\":" + g_srv.room_json(r, -1) + "}");   // a public view (no "you"): ignored
+        CHECK(a.flow.room().you == 0);
+        a.flow.push_room("garbage");
+        CHECK(a.flow.room().players() == 2 && a.flow.screen() == Screen::Room);
+        advance({&a}, 6000);
+        CHECK(g_srv.calls == calls + 1);   // the keep-alive at 20 s
+        press(b, In::Cross);
+        press(a, In::Cross);   // A ready -> starting: A's own answer carries the session
+        CHECK(a.handoffs.size() == 1 && a.handoffs[0].host);
+    }
+
     // ---- 7. no text says rollback ----
     for (Entry e : {Entry::QuickMatch, Entry::CreateRoom, Entry::RoomList, Entry::JoinCode, Entry::Recent}) {
         CHECK(std::string(entry_desc(e)).find("ollback") == std::string::npos);

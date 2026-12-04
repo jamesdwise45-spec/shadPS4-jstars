@@ -250,18 +250,40 @@ int main(int, char**)
         CHECK(s.page() == Page::Settings);
     }
 
-    // ---- disabled items skipped; Rank Match; Coming soon ---------------------------------------------------------------------------
+    // ---- the lobby home (Play page); disabled items skipped; Coming soon ---------------------------------------------------------
     {
         Model m = online_model();
         View v = m.view();
-        CHECK(v.cols == 2 && v.items.size() == 4 && focused(v) == ItemId::RankMatch);
-        CHECK(item(v, ItemId::QuickPlay)->soon && !item(v, ItemId::QuickPlay)->enabled && item(v, ItemId::QuickPlay)->value_id == Text::ValComingSoon);
-        for (Input i : {Input::Up, Input::Down, Input::Left, Input::Right}) {
-            m.input(i);
-            CHECK(focused(m.view()) == ItemId::RankMatch);
-        }
+        CHECK(v.cols == 1 && v.items.size() == 5 && focused(v) == ItemId::QuickMatch);
+        for (const auto& it : v.items) CHECK(it.enabled && !it.soon);
+        m.input(Input::Down);
+        m.input(Input::Down);
+        CHECK(focused(m.view()) == ItemId::RoomList);
         Action a = m.input(Input::Cross);
-        CHECK(a.kind == ActionKind::OpenGameRankMatch && m.page() == Page::Play);
+        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 2 && m.page() == Page::Play);
+        m.input(Input::Up);
+        m.input(Input::Up);
+        m.input(Input::Up);   // wraps to Recent Players
+        CHECK(focused(m.view()) == ItemId::RecentPlayers && m.input(Input::Cross).lobby == 4);
+        // Base: Quick Match and the room list greyed with the reason; Create Room first
+        Config bc;
+        bc.online = true;
+        bc.lobby_enhanced = false;
+        Model b(bc);
+        v = b.view();
+        CHECK(focused(v) == ItemId::CreateRoom && !item(v, ItemId::RoomList)->enabled && item(v, ItemId::RoomList)->desc == Text::DescLobbyEnhanced);
+        CHECK(!item(v, ItemId::QuickMatch)->enabled && item(v, ItemId::QuickMatch)->value_id == Text::ValEnhancedOnly);
+        b.input(Input::Down);
+        CHECK(focused(b.view()) == ItemId::JoinByCode);
+        b.input(Input::Down);
+        CHECK(focused(b.view()) == ItemId::RecentPlayers);
+        b.input(Input::Down);
+        CHECK(focused(b.view()) == ItemId::CreateRoom);
+        b.set_lobby(false, true, true);   // owner switch: Quick Match in Base
+        CHECK(item(b.view(), ItemId::QuickMatch)->enabled);
+        b.set_lobby(true, false, false);  // no server: only Recent Players
+        v = b.view();
+        CHECK(focused(v) == ItemId::RecentPlayers && !item(v, ItemId::CreateRoom)->enabled && item(v, ItemId::CreateRoom)->desc == Text::DescLobbyNoServer);
         // Profile page: only Switch profile and Create profile are focusable; wrap
         m.input(Input::R1);
         v = m.view();
@@ -283,15 +305,13 @@ int main(int, char**)
         CHECK(focused(m.view()) == ItemId::InputDelay);
         press(m, {Input::R1, Input::R1});   // About: nothing focusable
         CHECK(focused(m.view()) == ItemId::None && item(m.view(), ItemId::Build)->value_id == Text::ValUnknown);
-        // soon_focusable: Cross opens Coming soon
+        // soon_focusable: Cross on a coming-soon item (Profile page) opens Coming soon
         Config c;
         c.online = true;
         c.soon_focusable = true;
         Model s(c);
-        s.input(Input::Left);
-        CHECK(focused(s.view()) == ItemId::QuickPlay);
-        s.input(Input::Down);
-        CHECK(focused(s.view()) == ItemId::JoinWithCode);
+        s.input(Input::R1);
+        CHECK(focused(s.view()) == ItemId::PlayerCard);
         CHECK(s.input(Input::Cross).kind == ActionKind::None && s.view().dialog.kind == Dialog::ComingSoon);
         s.input(Input::Cross);
         CHECK(s.view().dialog.kind == Dialog::None);
@@ -659,7 +679,7 @@ int main(int, char**)
         CHECK(run(999, k3, bad3) != h1 && bad3 == 0);
         // every action the hub produced is one of the hand-off-by-data kinds: none presses a game button
         const std::set<ActionKind> allowed = {ActionKind::None, ActionKind::Close, ActionKind::EnableOnline, ActionKind::DisableOnline,
-                                              ActionKind::SaveSettings, ActionKind::OpenGameRankMatch, ActionKind::CreateProfile,
+                                              ActionKind::SaveSettings, ActionKind::OpenGameRankMatch, ActionKind::OpenLobby, ActionKind::CreateProfile,
                                               ActionKind::SelectProfile};
         for (ActionKind k : k1) CHECK(allowed.count(k) == 1);
         CHECK(k1.count(ActionKind::SaveSettings) && k1.count(ActionKind::EnableOnline) && k1.count(ActionKind::Close));

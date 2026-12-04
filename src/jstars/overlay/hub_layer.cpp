@@ -15,6 +15,7 @@
 #include "jstars/overlay/hub_controller.h"
 #include "jstars/overlay/hub_layer.h"
 #include "jstars/overlay/hub_painter.h"
+#include "jstars/overlay/lobby_controller.h"
 
 namespace JStars::Overlay::Hub {
 
@@ -63,6 +64,8 @@ void HubLayer::Draw() {
         recent_.clear();
         if (open) {
             HubPainter::Reset();
+        } else {
+            LobbyController::Shutdown(); // the hub closed: leave the room / give the search back
         }
     }
     if (!open) {
@@ -83,11 +86,14 @@ void HubLayer::Draw() {
         if (recent_.size() > 8) {
             recent_.pop_front();
         }
-        if (HubController::Feed(input)) {
+        if (LobbyController::Active()) {
+            LobbyController::Feed(input); // the lobby's screens own the pad until the flow closes
+        } else if (HubController::Feed(input)) {
             Bridge::RequestClose();
         }
     }
     HubController::Poll();
+    LobbyController::Poll();
 
     namespace H = Online::Hub;
     const H::View v = HubController::View();
@@ -95,6 +101,9 @@ void HubLayer::Draw() {
     // The pages in the game's own art and font, once the art folder is prepared
     // (jsassets.py hub-art). Pieces whose art is missing draw nothing.
     Art::Load();
+    if (LobbyController::Paint(ImGui::GetTime())) {
+        return;
+    }
     if (HubPainter::Ready()) {
         if (HubPainter::NetplayActive()) {
             HubPainter::PaintNetplay(ImGui::GetTime());

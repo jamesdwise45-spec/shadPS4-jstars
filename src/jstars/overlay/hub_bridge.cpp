@@ -10,6 +10,7 @@
 #include "common/logging/log.h"
 #include "core/libraries/pad/pad.h"
 #include "jstars/overlay/hub_bridge.h"
+#include "jstars/overlay/lobby_controller.h"
 
 namespace JStars::Overlay::Bridge {
 
@@ -21,6 +22,7 @@ constexpr int kOpenHoldReads = 15;    // touchpad held this many pad reads (0.5 
 constexpr int kRepeatDelayReads = 12; // a held direction repeats after 0.4 s ...
 constexpr int kRepeatEveryReads = 4;  // ... then every 0.13 s
 constexpr size_t kMaxQueued = 64;
+constexpr int kAutoOpenReads = 30;    // JSTARS_LOBBY_OPEN=1: the hub opens by itself after 1 s of pad reads
 
 struct Map {
     OrbisPadButtonDataOffset bit;
@@ -49,6 +51,8 @@ struct State {
     bool close_requested = false;
     bool wait_release = false; // after opening/closing, ignore buttons until all are released
     int touch_held = 0;
+    int reads = 0;
+    bool auto_open_done = false;
     u32 prev = 0;
     std::array<int, kMap.size()> held{};
     std::vector<Input> queue;
@@ -104,6 +108,18 @@ bool OnPadRead(u32 raw_buttons) {
     }
 
     const u32 touch = static_cast<u32>(OrbisPadButtonDataOffset::TouchPad);
+    // After a "return" relaunch (INGAME_LOBBY_DESIGN 1b) the hub opens once by itself, at the lobby home.
+    if (!s.open && !s.auto_open_done && ++s.reads >= kAutoOpenReads) {
+        s.auto_open_done = true;
+        if (LobbyController::AutoOpen()) {
+            s.open = true;
+            s.wait_release = true;
+            s.held.fill(0);
+            s.queue.clear();
+            LOG_INFO(Lib_Pad, "jstars hub: opened for the lobby (JSTARS_LOBBY_OPEN)");
+            return true;
+        }
+    }
     if (!s.open) {
         s.touch_held = (raw_buttons & touch) ? s.touch_held + 1 : 0;
         if (s.touch_held >= kOpenHoldReads) {

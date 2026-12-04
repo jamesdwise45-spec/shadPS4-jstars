@@ -16,6 +16,7 @@
 #include "common/path_util.h"
 #include "common/scm_rev.h"
 #include "jstars/overlay/hub_controller.h"
+#include "jstars/overlay/lobby_controller.h"
 #include "jstars/profile/profile_store.h"
 
 #ifdef _WIN32
@@ -244,6 +245,18 @@ void Handle(const Hub::Action& a) {
         }
         break;
     }
+    case Hub::ActionKind::OpenLobby: {
+        LobbyController::Player player;
+        const auto bindings = s.store->Bindings();
+        for (const auto& p : ProfileList(*s.store)) {
+            if (!bindings[0].empty() && p.id == bindings[0]) {
+                player.name = p.name;
+            }
+        }
+        LOG_INFO(Lib_Pad, "jstars hub: lobby entry {}", a.lobby);
+        LobbyController::Open(a.lobby, player);
+        break;
+    }
     case Hub::ActionKind::OpenGameRankMatch:
         LOG_INFO(Lib_Pad, "jstars hub: Rank Match requested (not connected yet)");
         break;
@@ -341,6 +354,9 @@ void Init() {
                (cps[0] == U' ' || Profile::IsNameChar(cps[0]));
     };
     c.hooks.name_max = Profile::kNameMaxChars;
+    c.lobby_enhanced = LobbyController::Enhanced();
+    c.lobby_server = LobbyController::ServerSet();
+    c.lobby_quick_in_base = LobbyController::QuickInBase();
     s.model = std::make_unique<Hub::Model>(std::move(c));
     LOG_INFO(Lib_Pad, "jstars hub: {} profiles, online {}", ProfileList(*s.store).size(),
              s.saved.online ? "on" : "off");

@@ -75,12 +75,15 @@ struct FlowConfig {
     bool quick_in_base = false;  // owner decision D2
     bool recent_on = false;      // Recent Players is opt-in
     std::vector<RecentRow> recent;
+    // The transport pushes room updates (a WebSocket to the room's Durable Object, planned by the traversal lane):
+    // the heartbeat then only keeps the membership alive (kHeartbeatPushedMs) and push_room() brings the changes.
+    bool pushed_updates = false;
 };
 
-// Timings (ms). Heartbeat: LOBBY_ROOMS_API asks for 10 s and never faster than 5 s; with two members we use 5 s so the other
-// player's Ready shows sooner (an API change to 3 s is requested through the coordinator).
+// Timings (ms). Heartbeat (LOBBY_ROOMS_API v1.1): 10 s alone, 3-5 s with two members (the server refuses < 5 s / < 3 s).
 inline constexpr int64_t kHeartbeatAloneMs = 10000;
-inline constexpr int64_t kHeartbeatFullMs = 5000;
+inline constexpr int64_t kHeartbeatFullMs = 4000;
+inline constexpr int64_t kHeartbeatPushedMs = 20000;   // pushed updates: keep-alive only (the server drops at 30 s)
 inline constexpr int64_t kQuickPollMs = 3000;
 inline constexpr int64_t kListRefreshMs = 15000;
 inline constexpr int kHeartbeatMisses = 3;   // network failures in a row before "lost contact" (the server drops at 30 s)
@@ -160,6 +163,9 @@ public:
     void reply(int id, int status, const std::string& body);
     // The hub is closing or the game quits: leave the room / cancel the search (fire and forget), then Closed.
     void shutdown();
+    // A room update the transport pushed (same JSON as a heartbeat answer: {"room": {...}} with the member view). Ignored
+    // unless it is the room this client is in.
+    void push_room(const std::string& body);
     std::vector<Out> take() { std::vector<Out> o; o.swap(out_); return o; }
 
     // ---- reading ---------------------------------------------------------------------------------------------------------
@@ -230,10 +236,15 @@ private:
         screen_ = Screen::Room;
         focus_ = 0;
         hb_misses_ = 0;
-        next_hb_ = now_ + (r.players() == 2 ? kHeartbeatFullMs : kHeartbeatAloneMs);
+        next_hb_ = now_ + hb_interval(r);
         busy_.clear();
         log("room_enter", {{"room", r.id}, {"slot", std::to_string(r.you)}, {"mode", mode_key(r.mode)}});
         check_start();
+    }
+    int64_t hb_interval(const Room& r) const
+    {
+        if (cfg_.pushed_updates) return kHeartbeatPushedMs;
+        return r.players() == 2 ? kHeartbeatFullMs : kHeartbeatAloneMs;
     }
     void update_room(const Room& r)
     {
@@ -366,12 +377,20 @@ inline void Flow::shutdown()
     busy_.clear();
 }
 
+inline void Flow::push_room(const std::string& body)
+{
+    if (screen_ != Screen::Room || !in_room()) return;
+    const Reply r = parse(200, body);
+    if (!r.ok() || !r.has_room || r.room.id != room_.id || r.room.you < 0) return;
+    update_room(r.room);
+}
+
 inline void Flow::tick(int64_t now_ms)
 {
     now_ = now_ms;
     if (screen_ == Screen::Room && in_room() && now_ >= next_hb_ && !waiting(Purpose::Heartbeat)) {
         send(Purpose::Heartbeat, req_heartbeat(room_.id, token_));
-        next_hb_ = now_ + (room_.players() == 2 ? kHeartbeatFullMs : kHeartbeatAloneMs);
+        next_hb_ = now_ + hb_interval(room_);
     }
     if (screen_ == Screen::Quick && !ticket_.empty() && now_ >= next_poll_ && !waiting(Purpose::QuickPoll) && dlg_ == Dlg::None) {
         send(Purpose::QuickPoll, req_quick_poll(ticket_, token_));
