@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+﻿// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // protocol_test.cpp -- wire format round trips, input coding, and a 1,000,000-packet fuzz of the parser (random bytes and
@@ -281,8 +281,109 @@ static void LiveFuzz(int frames) {
     RESULT("live_fuzz_bad_packets_counted", "%llu", (unsigned long long)s0.Stats().bad_packets);
 }
 
+// The largest Game packet the session can build (every section full, 8 blocks of 64 changing frames) fits in
+// kMaxPacket (1200, under a WireGuard tunnel's MTU): the tail sections all survive, the input blocks are cut to fit,
+// and what is carried decodes to the same inputs.
+static void WorstCaseFits() {
+    CHECK(Proto::kMaxPacket <= 1200, "packet cap %zu", Proto::kMaxPacket);
+    auto pkt = std::make_unique<Proto::Packet>();
+    auto back = std::make_unique<Proto::Packet>();
+    Proto::Game& g = pkt->game;
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    const auto rnd = [&x] {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    size_t largest = 0;
+    for (int round = 0; round < 50; ++round) {
+        g.Clear();
+        g.ts = uint32_t(rnd());
+        g.echo_ts = uint32_t(rnd());
+        g.echo_hold = 65535;
+        g.flags = 3;
+        g.frame = 50000000 + round;
+        g.adv = -32767;
+        g.num_acks = uint8_t(kMaxPlayers);
+        for (int p = 0; p < kMaxPlayers; ++p)
+            g.acks[size_t(p)] = g.frame - 5000;
+        g.num_blocks = uint8_t(Proto::kMaxBlocks);
+        for (int b = 0; b < Proto::kMaxBlocks; ++b) {
+            Proto::InputBlock& blk = g.blocks[size_t(b)];
+            blk.player = uint8_t(b % kMaxPlayers);
+            blk.start = g.frame - 64 * (b + 1);
+            blk.count = uint8_t(Proto::kMaxBlockFrames);
+            for (int k = 0; k < Proto::kMaxBlockFrames; ++k) {
+                Input8 in;
+                in.buttons = uint16_t(rnd());
+                in.lx = uint8_t(rnd());
+                in.ly = uint8_t(rnd());
+                in.rx = uint8_t(rnd());
+                in.ry = uint8_t(rnd());
+                in.flags = 1;
+                in.aux = uint8_t(rnd());
+                blk.inputs[size_t(k)] = in;
+            }
+        }
+        g.num_checks = uint8_t(Proto::kMaxChecks);
+        for (int i = 0; i < Proto::kMaxChecks; ++i)
+            g.checks[size_t(i)] = {g.frame - 16 * i, rnd()};
+        g.num_queries = uint8_t(Proto::kMaxQueries);
+        for (int i = 0; i < Proto::kMaxQueries; ++i)
+            g.queries[size_t(i)] = g.frame - 100 * i;
+        g.num_answers = uint8_t(Proto::kMaxAnswers);
+        for (int i = 0; i < Proto::kMaxAnswers; ++i) {
+            Proto::Answer& a = g.answers[size_t(i)];
+            a.frame = g.frame - 3 * i;
+            a.checksum = rnd();
+            a.chain = rnd();
+            a.num_regions = uint8_t(kMaxRegions);
+            for (int k = 0; k < kMaxRegions; ++k)
+                a.regions[size_t(k)] = rnd();
+        }
+        g.has_delay = true;
+        g.delay = {255, 8, g.frame + 10};
+        g.has_stats = true;
+        g.num_votes = uint8_t(kMaxPlayers);
+        g.num_leaves = uint8_t(kMaxPlayers);
+        for (int p = 0; p < kMaxPlayers; ++p) {
+            g.votes[size_t(p)] = {uint8_t(p), g.frame};
+            g.leaves[size_t(p)] = {uint8_t(p), g.frame};
+        }
+        g.bye = true;
+        g.bye_frame = g.frame;
+        uint8_t buf[Proto::kMaxPacket];
+        const size_t n = Proto::EncodeGame(Hdr(Proto::Type::Game), g, buf, sizeof buf);
+        largest = n > largest ? n : largest;
+        CHECK(n > 0 && n <= 1200, "round %d: worst-case Game packet encodes in %zu bytes", round, n);
+        if (n == 0)
+            continue;
+        const Proto::ParseError pe = Proto::Decode({buf, n}, *back);
+        CHECK(pe == Proto::ParseError::Ok, "round %d decodes (%s)", round, Proto::ToString(pe));
+        const Proto::Game& d = back->game;
+        CHECK(d.num_answers == Proto::kMaxAnswers && d.num_checks == Proto::kMaxChecks && d.bye && d.has_delay &&
+                  d.has_stats && d.num_votes == kMaxPlayers && d.num_leaves == kMaxPlayers,
+              "round %d: every tail section kept", round);
+        CHECK(d.answers[3].regions[7] == g.answers[3].regions[7], "answer regions intact");
+        CHECK(d.num_blocks >= 1 && d.blocks[0].count >= 1, "round %d: inputs still carried (%d blocks)", round,
+              int(d.num_blocks));
+        bool same = true;
+        for (int b = 0; b < d.num_blocks; ++b) {
+            const Proto::InputBlock& db = d.blocks[size_t(b)];
+            const Proto::InputBlock& ob = g.blocks[size_t(b)];
+            same = same && db.player == ob.player && db.start == ob.start && db.count <= ob.count;
+            for (int k = 0; same && k < db.count; ++k)
+                same = db.inputs[size_t(k)] == ob.inputs[size_t(k)];
+        }
+        CHECK(same, "round %d: carried inputs equal the originals", round);
+    }
+    RESULT("protocol_worst_case_game_bytes", "%zu", largest);
+}
+
 int main(int argc, char** argv) {
     Check::Init(argc, argv);
+    WorstCaseFits();
     RoundTrips();
     Fuzz(1'000'000);
     LiveFuzz(Check::g_long ? 3000 : 600);

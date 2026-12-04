@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cctype>
 
 #include "jstars/launcher/launcher_model.h"
 
@@ -15,7 +16,14 @@ const char* OnOff(bool on) {
 
 bool IsToggle(RowId id) {
     return id == RowId::Online || id == RowId::Enhanced || id == RowId::RecordPerf ||
-           id == RowId::Fullscreen;
+           id == RowId::Fullscreen || id == RowId::HostAddress;
+}
+
+constexpr size_t kMaxCode = 64; // an IPv6 code is 46 symbols + dashes
+constexpr size_t kMaxIp = 15;
+
+std::string PortText() {
+    return std::to_string(Session::kNetplayPort);
 }
 
 } // namespace
@@ -33,24 +41,78 @@ std::vector<RowId> Model::Rows() const {
     case Page::Welcome:
         return {RowId::ChooseFolder, RowId::Quit};
     case Page::Main:
+        if (c_.online_available) {
+            return {RowId::Play,     RowId::HostMatch,  RowId::JoinMatch,
+                    RowId::Online,   RowId::Enhanced,   RowId::GameFolder,
+                    RowId::OpenSettings, RowId::Bundle, RowId::Quit};
+        }
         return {RowId::Play,         RowId::Online, RowId::Enhanced, RowId::GameFolder,
                 RowId::OpenSettings, RowId::Bundle, RowId::Quit};
     case Page::Settings:
-        return {RowId::RecordPerf, RowId::Fullscreen, RowId::RebuildArt, RowId::Back};
+        return {RowId::RecordPerf, RowId::Fullscreen, RowId::RebuildArt, RowId::CheckPc,
+                RowId::Back};
+    case Page::Host:
+        return {RowId::HostAddress, RowId::HostPort, RowId::StartHosting, RowId::Back};
+    case Page::Join:
+        return {RowId::JoinCode, RowId::PasteCode, RowId::Connect, RowId::Back};
+    case Page::Hosting:
+        return {RowId::CopyCode, RowId::ShowGame, RowId::StopGame};
+    case Page::Joining:
+        return {RowId::ShowGame, RowId::StopGame};
+    case Page::Doctor:
+        return {RowId::CheckGame, RowId::CheckVulkan, RowId::CheckUdp, RowId::CheckAgain,
+                RowId::Back};
     }
     return {};
 }
 
 bool Model::Enabled(RowId id) const {
-    if (id == RowId::Play) {
+    switch (id) {
+    case RowId::Play:
+    case RowId::HostMatch:
+    case RowId::JoinMatch:
         return !s_.game_dir.empty();
+    case RowId::StartHosting:
+        return !HostIp().empty();
+    case RowId::Connect:
+        return CodeProblem().empty();
+    case RowId::CopyCode:
+        return !host_code_.empty();
+    case RowId::CheckAgain:
+        return !doctor_running_;
+    default:
+        return true;
     }
-    return true;
+}
+
+RowId Model::FocusedRow() const {
+    const auto rows = Rows();
+    if (focus_ < 0 || focus_ >= static_cast<int>(rows.size())) {
+        return RowId::Back;
+    }
+    return rows[static_cast<size_t>(focus_)];
 }
 
 void Model::Open(Page p) {
     page_ = p;
     focus_ = 0;
+    const auto rows = Rows();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (Enabled(rows[i])) {
+            focus_ = static_cast<int>(i);
+            break;
+        }
+    }
+}
+
+void Model::FocusRow(RowId id) {
+    const auto rows = Rows();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] == id) {
+            focus_ = static_cast<int>(i);
+            return;
+        }
+    }
 }
 
 void Model::OpenDialog(DialogKind k, std::string title, std::vector<std::string> text,
@@ -81,10 +143,185 @@ void Model::SetBusy(std::string text) {
     busy_ = std::move(text);
 }
 
+// ---- online 1v1 ---------------------------------------------------------------------------------
+
+Action Model::OpenOnline(Page target) {
+    if (!c_.online_available) {
+        notice_ = "Online play comes in a later test build.";
+        return Action::None;
+    }
+    if (!s_.online) {
+        online_target_ = target;
+        OpenDialog(DialogKind::ConfirmOnline, "Turn online on?",
+                   {"Hosting and joining a match use online play. While it is on, the game "
+                    "opens a network port."},
+                   {"Turn on", "Cancel"}, 1);
+        return Action::None;
+    }
+    return OpenOnlinePage(target);
+}
+
+Action Model::OpenOnlinePage(Page target) {
+    if (page_ == Page::Main) {
+        main_focus_ = focus_;
+    }
+    if (target == Page::Host) {
+        wants_addresses_ = true;
+    }
+    Open(target);
+    return Action::None;
+}
+
+bool Model::TypedAddress() const {
+    return address_ >= static_cast<int>(addresses_.size());
+}
+
+std::string Model::HostIp() const {
+    if (!TypedAddress()) {
+        return addresses_[static_cast<size_t>(address_)].ip;
+    }
+    return Session::IsIpv4(typed_ip_) ? typed_ip_ : std::string();
+}
+
+void Model::SetAddresses(std::vector<Session::AddressChoice> choices) {
+    addresses_ = std::move(choices);
+    wants_addresses_ = false;
+    address_ = 0;
+    // never start on this PC's own address: with nothing else, the player types one
+    if (!addresses_.empty() && addresses_[0].kind == Session::AddressKind::ThisPc) {
+        address_ = static_cast<int>(addresses_.size());
+    }
+}
+
+std::string Model::CodeProblem(std::string* pretty) const {
+    if (code_typed_.empty()) {
+        return "Type or paste the host's join code.";
+    }
+    if (c_.check_code == nullptr) {
+        if (pretty != nullptr) {
+            *pretty = code_typed_;
+        }
+        return {};
+    }
+    return c_.check_code(code_typed_, pretty);
+}
+
+bool Model::Typing() const {
+    if (dialog_ != DialogKind::None || Busy()) {
+        return false;
+    }
+    const RowId id = FocusedRow();
+    return (page_ == Page::Join && id == RowId::JoinCode) ||
+           (page_ == Page::Host && id == RowId::HostAddress && TypedAddress());
+}
+
+void Model::TypeText(const std::string& text) {
+    if (!Typing()) {
+        return;
+    }
+    notice_.clear();
+    for (char c : text) {
+        if (page_ == Page::Join) {
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '-') {
+                if (code_typed_.size() < kMaxCode) {
+                    code_typed_.push_back(
+                        static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+                }
+            }
+        } else if ((c >= '0' && c <= '9') || c == '.') {
+            if (typed_ip_.size() < kMaxIp) {
+                typed_ip_.push_back(c);
+            }
+        }
+    }
+}
+
+void Model::Erase() {
+    if (!Typing()) {
+        return;
+    }
+    notice_.clear();
+    std::string& s = page_ == Page::Join ? code_typed_ : typed_ip_;
+    if (!s.empty()) {
+        s.pop_back();
+    }
+}
+
+void Model::PasteText(const std::string& text) {
+    if (page_ == Page::Join) {
+        code_typed_.clear();
+        FocusRow(RowId::JoinCode);
+    } else if (page_ == Page::Host && Typing()) {
+        typed_ip_.clear();
+    } else {
+        return;
+    }
+    TypeText(text);
+    if (page_ == Page::Join) {
+        std::string pretty;
+        const std::string problem = CodeProblem(&pretty);
+        notice_ = problem.empty() ? "Code pasted. It looks right: choose Connect." : problem;
+        if (problem.empty()) {
+            FocusRow(RowId::Connect);
+        }
+    }
+}
+
+void Model::NetplayStarted(bool ok) {
+    if (!ok) {
+        return;
+    }
+    host_code_.clear();
+    link_ = {};
+    Open(page_ == Page::Host ? Page::Hosting : Page::Joining);
+}
+
+void Model::SetHostCode(std::string code) {
+    const bool first = host_code_.empty() && !code.empty();
+    host_code_ = std::move(code);
+    if (first && page_ == Page::Hosting) {
+        FocusRow(RowId::CopyCode);
+    }
+}
+
+void Model::SetLink(const Session::NetplayLog& log) {
+    link_ = log;
+}
+
+void Model::NetplayEnded(const std::string& text, bool stopped_by_player) {
+    const bool hosting = page_ == Page::Hosting;
+    const bool linked = link_.linked;
+    if (page_ == Page::Hosting || page_ == Page::Joining) {
+        Open(Page::Main);
+        focus_ = main_focus_;
+    }
+    host_code_.clear();
+    link_ = {};
+    if (stopped_by_player) {
+        notice_ = hosting ? "Hosting stopped." : "Joining cancelled.";
+        return;
+    }
+    if (!text.empty()) {
+        OpenDialog(DialogKind::NetplayEnded,
+                   linked ? "The online match ended" : "The match could not start", {text}, {"OK"});
+    }
+}
+
+void Model::DoctorDone(const DoctorReport& r) {
+    doctor_ = r;
+    doctor_running_ = false;
+}
+
+// ---- input ----------------------------------------------------------------------------------------
+
 Action Model::Activate(RowId id, int dir) {
     switch (id) {
     case RowId::Play:
         return dir == 0 && Enabled(id) ? Action::Play : Action::None;
+    case RowId::HostMatch:
+        return dir == 0 && Enabled(id) ? OpenOnline(Page::Host) : Action::None;
+    case RowId::JoinMatch:
+        return dir == 0 && Enabled(id) ? OpenOnline(Page::Join) : Action::None;
     case RowId::Online:
         if (!c_.online_available) {
             notice_ = "Online play comes in a later test build.";
@@ -94,6 +331,7 @@ Action Model::Activate(RowId id, int dir) {
             s_.online = false;
             return Action::SaveSettings;
         }
+        online_target_ = Page::Main;
         OpenDialog(DialogKind::ConfirmOnline, "Turn online on?",
                    {"Online lets you play friends over the internet. While it is on, the game "
                     "opens a network port."},
@@ -127,8 +365,82 @@ Action Model::Activate(RowId id, int dir) {
         if (dir != 0) {
             return Action::None;
         }
-        Open(Page::Main);
-        focus_ = main_focus_;
+        if (page_ == Page::Doctor) {
+            Open(Page::Settings);
+            FocusRow(RowId::CheckPc);
+        } else {
+            Open(Page::Main);
+            focus_ = main_focus_;
+        }
+        return Action::None;
+    case RowId::HostAddress: {
+        if (dir == 0 && TypedAddress()) {
+            return Action::None; // typing
+        }
+        const int n = static_cast<int>(addresses_.size()) + 1; // + the typed one
+        address_ = (address_ + (dir == 0 ? 1 : dir) + n) % n;
+        return Action::None;
+    }
+    case RowId::HostPort:
+        return Action::None;
+    case RowId::StartHosting: {
+        if (dir != 0) {
+            return Action::None;
+        }
+        const std::string ip = HostIp();
+        if (ip.empty()) {
+            notice_ = "Choose or type the address your friend can reach first.";
+            return Action::None;
+        }
+        if (ip.rfind("127.", 0) == 0) {
+            OpenDialog(DialogKind::ConfirmThisPc, "Only this PC can join",
+                       {"This address works only for a second copy of the game on this PC. To play "
+                        "a friend, choose your Tailscale, ZeroTier or home network address, or type "
+                        "your internet address."},
+                       {"Host anyway", "Back"}, 1);
+            return Action::None;
+        }
+        return Action::HostStart;
+    }
+    case RowId::JoinCode:
+    case RowId::Connect: {
+        if (dir != 0) {
+            return Action::None;
+        }
+        const std::string problem = CodeProblem();
+        if (!problem.empty()) {
+            notice_ = problem;
+            return Action::None;
+        }
+        return Action::JoinStart;
+    }
+    case RowId::PasteCode:
+        return dir == 0 ? Action::PasteCode : Action::None;
+    case RowId::CopyCode:
+        if (dir != 0 || host_code_.empty()) {
+            return Action::None;
+        }
+        notice_ = "Join code copied. Paste it into a chat with your friend.";
+        return Action::CopyCode;
+    case RowId::ShowGame:
+        return dir == 0 ? Action::ShowGame : Action::None;
+    case RowId::StopGame:
+        return dir == 0 ? Action::StopGame : Action::None;
+    case RowId::CheckPc:
+    case RowId::CheckAgain:
+        if (dir != 0 || doctor_running_) {
+            return Action::None;
+        }
+        if (page_ != Page::Doctor) {
+            Open(Page::Doctor);
+        }
+        doctor_ = {};
+        doctor_running_ = true;
+        FocusRow(RowId::Back);
+        return Action::RunDoctor;
+    case RowId::CheckGame:
+    case RowId::CheckVulkan:
+    case RowId::CheckUdp:
         return Action::None;
     }
     return Action::None;
@@ -138,16 +450,24 @@ Action Model::DialogPick(int b) {
     const DialogKind k = dialog_;
     dialog_ = DialogKind::None;
     switch (k) {
-    case DialogKind::ConfirmOnline:
+    case DialogKind::ConfirmOnline: {
+        const Page target = online_target_;
+        online_target_ = Page::Main;
         if (b == 0) {
             s_.online = true;
+            if (target == Page::Host || target == Page::Join) {
+                OpenOnlinePage(target);
+            }
             return Action::SaveSettings;
         }
         return Action::None;
+    }
     case DialogKind::FolderProblems:
         return b == 0 ? Action::PickFolder : Action::None;
     case DialogKind::Crashed:
         return b == 0 ? Action::MakeBundle : Action::None;
+    case DialogKind::ConfirmThisPc:
+        return b == 0 ? Action::HostStart : Action::None;
     default:
         return Action::None;
     }
@@ -191,10 +511,25 @@ Action Model::Feed(Input in) {
     case Input::Confirm:
         return Activate(id, 0);
     case Input::Back:
-        if (page_ == Page::Settings) {
+        switch (page_) {
+        case Page::Settings:
+        case Page::Host:
+        case Page::Join:
             Open(Page::Main);
             focus_ = main_focus_;
             return Action::None;
+        case Page::Doctor:
+            Open(Page::Settings);
+            FocusRow(RowId::CheckPc);
+            return Action::None;
+        case Page::Hosting:
+        case Page::Joining:
+            // the game is running: Back only walks to Stop, a stray press never closes it
+            FocusRow(RowId::StopGame);
+            return Action::None;
+        case Page::Welcome:
+        case Page::Main:
+            break;
         }
         // Back walks to Quit first, so a stray press never closes the launcher
         if (id == RowId::Quit) {
@@ -295,10 +630,126 @@ void Model::BundleMade(const std::string& path, const std::string& error) {
     }
 }
 
+// ---- the view -------------------------------------------------------------------------------------
+
+void Model::BuildOnlineRow(RowView& r) const {
+    const bool typing = r.focused && Typing();
+    const std::string caret = typing ? "_" : "";
+    const std::string mode = Mode::Name(s_.mode);
+    switch (r.id) {
+    case RowId::HostAddress:
+        r.label = "Your address";
+        if (wants_addresses_) {
+            r.value = "Looking...";
+            r.desc = "Looking for this PC's network addresses.";
+        } else if (TypedAddress()) {
+            r.value = (typed_ip_.empty() && !typing ? std::string("Type an address") : typed_ip_) +
+                      caret;
+            r.desc = !typed_ip_.empty() && !Session::IsIpv4(typed_ip_)
+                         ? "That is not an address like 203.0.113.25. Check it."
+                         : "Type the address your friend can reach, for example your internet "
+                           "address after you forwarded the port on your router. Left / Right "
+                           "picks a found address.";
+        } else {
+            const auto& a = addresses_[static_cast<size_t>(address_)];
+            r.value = a.label;
+            switch (a.kind) {
+            case Session::AddressKind::Tailscale:
+            case Session::AddressKind::ZeroTier:
+            case Session::AddressKind::Radmin:
+                r.desc = std::string("Your ") + Session::AddressKindName(a.kind) +
+                         " address. Your friend must be on the same " +
+                         Session::AddressKindName(a.kind) + " network. Best choice.";
+                break;
+            case Session::AddressKind::Lan:
+                r.desc = "Your home network address. It works when your friend is on the same "
+                         "network (same router). Left / Right picks another.";
+                break;
+            case Session::AddressKind::Internet:
+                r.desc = "An internet address of this PC. Your friend can reach it if UDP port " +
+                         PortText() + " is open.";
+                break;
+            case Session::AddressKind::ThisPc:
+                r.desc = "Only a second copy of the game on this PC can join (for testing).";
+                break;
+            case Session::AddressKind::Typed:
+                break;
+            }
+        }
+        break;
+    case RowId::HostPort:
+        r.label = "Port";
+        r.value = PortText() + " (UDP)";
+        r.desc = "Over the internet without Tailscale or ZeroTier, forward UDP port " + PortText() +
+                 " on your router to this PC. Only the host needs to.";
+        break;
+    case RowId::StartHosting:
+        r.label = "Start hosting";
+        r.desc = "Starts the game and shows your join code. Both players need the same mode (you "
+                 "are in " + mode + " mode).";
+        break;
+    case RowId::JoinCode: {
+        r.label = "Join code";
+        r.value = (code_typed_.empty() && !typing ? std::string("Type or paste it") : code_typed_) +
+                  caret;
+        const std::string problem = CodeProblem();
+        r.desc = code_typed_.empty() ? "Type the code your friend sent you, or paste it (Ctrl+V)."
+                 : problem.empty()   ? "The code looks right. Choose Connect."
+                                     : problem;
+        break;
+    }
+    case RowId::PasteCode:
+        r.label = "Paste the code";
+        r.desc = "Pastes the code you copied from the chat.";
+        break;
+    case RowId::Connect:
+        r.label = "Connect";
+        r.desc = r.enabled ? "Starts the game and connects to the host. Both players need the "
+                             "same mode (you are in " + mode + " mode)."
+                           : CodeProblem();
+        break;
+    case RowId::CopyCode:
+        r.label = "Copy the join code";
+        r.value = host_code_.empty() ? std::string("Waiting for the game") : host_code_;
+        r.desc = host_code_.empty() ? "The code appears when the game has started."
+                                    : "Copies the code. Paste it into a chat with your friend.";
+        break;
+    case RowId::ShowGame:
+        r.label = "Go to the game";
+        r.desc = "Hides this window. It comes back when the game closes.";
+        break;
+    case RowId::StopGame:
+        r.label = page_ == Page::Hosting ? "Stop hosting" : "Cancel";
+        r.desc = "Closes the game.";
+        break;
+    case RowId::CheckGame:
+    case RowId::CheckVulkan:
+    case RowId::CheckUdp: {
+        const DoctorLine& d = r.id == RowId::CheckGame     ? doctor_.game
+                              : r.id == RowId::CheckVulkan ? doctor_.vulkan
+                                                           : doctor_.udp;
+        r.label = r.id == RowId::CheckGame     ? "Game files"
+                  : r.id == RowId::CheckVulkan ? "Graphics (Vulkan)"
+                                               : "Network port";
+        r.value = d.text.empty() ? (doctor_running_ ? "Checking..." : "") : (d.ok ? "OK" : "Problem");
+        r.desc = d.text.empty() ? "Checking..." : d.text;
+        break;
+    }
+    case RowId::CheckAgain:
+        r.label = "Check again";
+        r.desc = "Runs the checks again.";
+        break;
+    default:
+        break;
+    }
+}
+
 View Model::BuildView() const {
     View v;
     v.page = page_;
     v.status = c_.build_label;
+    const std::string mode = Mode::Name(s_.mode);
+    const std::string problem = Session::NetplayEndText(link_, mode);
     switch (page_) {
     case Page::Welcome:
         v.key = "welcome";
@@ -315,6 +766,55 @@ View Model::BuildView() const {
         v.key = "settings";
         v.title = "Settings";
         break;
+    case Page::Host:
+        v.key = "host";
+        v.title = "Host a match";
+        v.body = "Your friend connects to this PC. Choose the address they can reach: your "
+                 "Tailscale or ZeroTier address if you both use one, your home network address on "
+                 "the same router, or your internet address after a port forward.";
+        break;
+    case Page::Join:
+        v.key = "join";
+        v.title = "Join a match";
+        v.body = "Type or paste the join code your friend sent you. The code holds the host's "
+                 "address and port, so nothing else is needed. Wait until the host's launcher "
+                 "shows the code before you connect.";
+        break;
+    case Page::Hosting:
+        v.key = "hosting";
+        v.title = link_.linked ? "Opponent connected" : "Waiting for opponent";
+        if (!problem.empty()) {
+            v.body = problem;
+        } else if (link_.linked) {
+            v.body = "Your friend is connected and the match is running. Go to the game.";
+        } else if (host_code_.empty()) {
+            v.body = "Starting the game. Your join code appears here in a few seconds.";
+        } else {
+            v.body = "Your join code: " + host_code_ + " . Send it to your friend (copy it into a "
+                     "chat). It holds your address and port (UDP " + PortText() + "), so only "
+                     "send it to the friend you play with. Leave the game running: the match "
+                     "starts when your friend connects.";
+        }
+        break;
+    case Page::Joining:
+        v.key = "joining";
+        v.title = link_.linked ? "Connected" : "Connecting";
+        if (!problem.empty()) {
+            v.body = problem;
+        } else if (link_.linked) {
+            v.body = "Connected to the host. The match is running. Go to the game.";
+        } else {
+            v.body = "Connecting to the host. The game starts, then waits up to 15 seconds for the "
+                     "host's game to answer.";
+        }
+        break;
+    case Page::Doctor:
+        v.key = "doctor";
+        v.title = "Check this PC";
+        v.body = doctor_running_ ? "Checking this PC..."
+                                 : "Checks your game files, the graphics driver and the game's "
+                                   "network port. Nothing is sent anywhere.";
+        break;
     }
     const bool enhanced = s_.mode == Mode::Mode::Enhanced;
     const auto rows = Rows();
@@ -330,12 +830,21 @@ View Model::BuildView() const {
             r.desc = std::string("Start the game in ") + Mode::Name(s_.mode) + " mode" +
                      (s_.online ? ", online on." : ".");
             break;
+        case RowId::HostMatch:
+            r.label = "Host a match";
+            r.desc = "Play a friend online: you host, your friend joins with your code.";
+            break;
+        case RowId::JoinMatch:
+            r.label = "Join a match";
+            r.desc = "Join a friend's match with the join code they sent you.";
+            break;
         case RowId::Online:
             r.label = "Online";
             r.value = c_.online_available ? OnOff(s_.online) : "Not in this build";
             r.enabled = true;
             r.desc = !c_.online_available ? "Online play comes in a later test build."
-                     : s_.online ? "On: host or join a match with a friend from the online menu."
+                     : s_.online ? "On: host or join a match with a friend (Host a match, Join a "
+                                   "match)."
                                  : "Off: the game opens no network ports.";
             break;
         case RowId::Enhanced:
@@ -352,7 +861,7 @@ View Model::BuildView() const {
             break;
         case RowId::OpenSettings:
             r.label = "Settings";
-            r.desc = "Frame timing, full screen and the menu art.";
+            r.desc = "Frame timing, full screen, the menu art and a check of this PC.";
             break;
         case RowId::Bundle:
             r.label = "Make a support bundle";
@@ -380,10 +889,20 @@ View Model::BuildView() const {
             r.label = "Rebuild the menu art";
             r.desc = "Makes the menu art again from your game copy (about a minute).";
             break;
+        case RowId::CheckPc:
+            r.label = "Check this PC";
+            r.desc = "Checks the game files, the graphics driver and the network port.";
+            break;
         case RowId::Back:
             r.label = "Back";
-            r.desc = "Back to the main page.";
+            r.desc = page_ == Page::Doctor ? "Back to the settings." : "Back to the main page.";
             break;
+        default:
+            BuildOnlineRow(r);
+            break;
+        }
+        if (r.id == RowId::CheckGame || r.id == RowId::CheckVulkan || r.id == RowId::CheckUdp) {
+            r.enabled = true;
         }
         if (r.focused) {
             v.help = r.desc;
@@ -403,6 +922,7 @@ View Model::BuildView() const {
         }
     }
     v.busy = busy_;
+    v.typing = Typing();
     if (busy_.empty()) {
         bool toggle = false;
         for (const auto& r : v.rows) {

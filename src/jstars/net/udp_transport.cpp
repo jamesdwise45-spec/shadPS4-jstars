@@ -173,6 +173,8 @@ bool UdpTransport::Open(const UdpConfig& cfg, std::string* error) {
             s4->sin_family = AF_INET;
             s4->sin_port = htons(uint16_t(port));
             s4->sin_addr.s_addr = htonl(cfg.online ? INADDR_ANY : INADDR_LOOPBACK);
+            if (cfg.online && cfg.has_bind && !cfg.bind.v6)
+                std::memcpy(&s4->sin_addr.s_addr, cfg.bind.ip.data(), 4); // one adapter only (ip[] is network order)
             len = SockLen(sizeof(sockaddr_in));
         }
         if (::bind(s, reinterpret_cast<sockaddr*>(&ss), len) != 0) {
@@ -270,6 +272,9 @@ void UdpTransport::Send(int to, std::span<const uint8_t> data) {
         ++stats_.dropped_oversize;
         return;
     }
+    stats_.largest_sent = std::max<uint64_t>(stats_.largest_sent, data.size());
+    if (data.size() > kVpnSafeDatagram)
+        ++stats_.over_vpn_size;
     const Slot* slot = nullptr;
     if (to >= 0 && to < kSlots)
         slot = &slots_[size_t(to)];

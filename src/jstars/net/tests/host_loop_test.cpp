@@ -141,6 +141,24 @@ int main(int argc, char** argv) {
     Refusal("core_version", [](Net::HandshakeInfo& i) { i.core_protocol = 99; }, Net::Refusal::CoreVersion,
             "different netplay version");
 
+    // eboot hash unknown on one PC (or both): the handshake skips the game file check AND the netcore manifest
+    // agrees, so the match runs (N3a). A known, different hash is still refused (case "eboot" above).
+    for (int which = 0; which < 3; ++which) {
+        SimRun r = Pair::DefaultSim();
+        r.frames = 600;
+        if (which != 1)
+            r.info0.eboot_sha256 = Net::kEbootUnknown;
+        if (which != 0)
+            r.info1.eboot_sha256 = Net::kEbootUnknown;
+        const auto res = Pair::RunSim(r);
+        const char* name = which == 0 ? "host" : which == 1 ? "joiner" : "both";
+        CHECK(res.finished, "eboot unknown on %s: match ran (host %s '%s', reached %d/%d)", name,
+              Net::EndKindName(res.s0->loop->End().kind), res.s0->loop->End().message.c_str(), res.s0->reached,
+              res.s1->reached);
+        const auto o = Pair::Compare(*res.s0, *res.s1);
+        CHECK(o.same_inputs && o.same_checksums && o.ownership, "eboot unknown on %s: %s", name, o.why.c_str());
+    }
+
     { // nobody there
         SimRun r = Pair::DefaultSim();
         r.only_side1 = true;

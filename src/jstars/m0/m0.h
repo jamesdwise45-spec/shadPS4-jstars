@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <string>
 
 #include "common/types.h"
 #include "jstars/net/load_hooks.h"
@@ -75,6 +76,11 @@ enum class Wait : u8 {
 };
 
 extern std::atomic<bool> g_probes_on;
+// Guest file reads so far (always counted; the pad script's "quiet" gate watches it).
+extern std::atomic<u64> g_file_reads;
+// Reads the guest value at `spec` (ResolveSpec syntax) as `type` (u8|u16|u32|s32|f32). False if the
+// spec does not resolve (a null pointer on the way, unknown module).
+bool ReadWatchValue(const std::string& spec, const std::string& type, double* out);
 
 void CountSlow(Ev ev, u64 bytes, s32 fd);
 void WaitBegin(Wait kind, const char* what, Wait* prev);
@@ -82,6 +88,9 @@ void WaitEnd(Wait prev);
 
 /// Counts one event (create/destroy/map/read...). `bytes` and `fd` only matter for file reads.
 inline void Count(Ev ev, u64 bytes = 0, s32 fd = -1) {
+    if (ev == Ev::FileRead) {
+        g_file_reads.fetch_add(1, std::memory_order_relaxed);
+    }
     if (g_probes_on.load(std::memory_order_relaxed)) [[unlikely]] {
         CountSlow(ev, bytes, fd);
     }

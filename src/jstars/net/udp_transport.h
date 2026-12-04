@@ -41,12 +41,20 @@ struct UdpConfig {
     bool online = false;          // false: bind loopback only (the default until the player clicks Host/Join)
     bool ipv6 = false;            // IPv6 socket (dual-stack when online)
     bool allow_fallback = true;   // port busy (second instance on this PC): try the next 16 ports
+    bool has_bind = false;        // online + IPv4 socket: bind this one address instead of every adapter
+    NetAddress bind;
 };
 
 struct UdpStats {
     uint64_t sent = 0, received = 0, bytes_sent = 0, bytes_received = 0;
     uint64_t send_errors = 0, dropped_oversize = 0, dropped_no_slot = 0, unknown_senders = 0;
+    uint64_t largest_sent = 0;  // bytes of the largest datagram handed to Send
+    uint64_t over_vpn_size = 0; // datagrams above kVpnSafeDatagram (sent anyway; would fragment inside a VPN tunnel)
 };
+
+// Every netplay datagram stays at or below this (netcore kMaxPacket, state sync kSyncPacketCap): WireGuard tunnels
+// (Tailscale) carry 1280-byte IP packets, so anything larger is fragmented on the VPN route.
+inline constexpr size_t kVpnSafeDatagram = 1200;
 
 class UdpTransport final : public Netcore::Transport, public AddressAdopter {
 public:

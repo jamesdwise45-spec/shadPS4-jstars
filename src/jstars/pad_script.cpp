@@ -20,6 +20,7 @@
 #include "common/logging/log.h"
 #include "core/libraries/pad/pad.h"
 #include "jstars/pad_script.h"
+#include "jstars/pad_script_core.h"
 #include "jstars/frame_clock.h"
 #include "jstars/latency_probe.h"
 #include "jstars/m0/m0.h"
@@ -32,29 +33,8 @@ namespace {
 
 using Libraries::Pad::OrbisPadButtonDataOffset;
 
-// A time is seconds since the first pad read ("12.5"), or gameplay frames since FRAMEZERO
-// ("f120"). Frame times need the frame clock (JSTARS_FRAME_LOG) and stay inactive until a
-// FRAMEZERO line fires. For a step whose start is a frame time the duration is in frames too.
-struct Time {
-    double value = 0;
-    bool frames = false;
-};
-
-bool ParseTime(const std::string& text, Time* out) {
-    try {
-        size_t used = 0;
-        if (!text.empty() && (text[0] == 'f' || text[0] == 'F')) {
-            out->frames = true;
-            out->value = static_cast<double>(std::stoll(text.substr(1), &used));
-            return used == text.size() - 1;
-        }
-        out->frames = false;
-        out->value = std::stod(text, &used);
-        return used == text.size();
-    } catch (...) {
-        return false;
-    }
-}
+using Core::ParseTime;
+using Core::Time;
 
 struct Step {
     Time start;
@@ -64,6 +44,7 @@ struct Step {
     std::optional<std::pair<u8, u8>> stick;
     bool announced = false;
     bool probe = false; // "probe": a tagged press for the latency probe
+    int segment = -1;   // FRAMEZERO segment of a frame-timed start (-1: seconds)
 };
 
 // Test-runner markers: "<t> MARK <name>", "<t> END" and "<t> FRAMEZERO". When the script clock
@@ -76,6 +57,8 @@ struct Mark {
     bool fired = false;
     bool dump = false;
     bool window = false;
+    int segment = -1; // FRAMEZERO segment of a frame time (-1: seconds)
+    int opens = -1;   // FRAMEZERO lines: the segment this line opens (its gate arms when the line fires)
 };
 
 // One pad's input on one gameplay frame (frames since FRAMEZERO). inputs.bin is the 8-byte
@@ -96,11 +79,14 @@ struct Script {
     std::chrono::steady_clock::time_point t0{};
     bool started = false;
     bool has_frame_times = false;
-    std::optional<u64> frame_zero;
-    // With JSTARS_ZERO_WATCH set, FRAMEZERO only arms; the M0 probes set frame 0 when the
-    // watched guest value says the fight has started (ZeroNow).
+    // FRAMEZERO segments (pad_script_core.h). The last one is the script's frame 0 for the input
+    // log, replay and FramesSinceZero (the only one in a one-FRAMEZERO script).
+    std::vector<Core::Segment> segments;
+    // With JSTARS_ZERO_WATCH set, a plain FRAMEZERO only arms; the M0 probes set its frame 0 when
+    // the watched guest value says the fight has started (ZeroAtNextFrame).
     bool zero_watch = false;
-    bool zero_armed = false;
+    int watch_segment = -1;
+    u64 last_poll_frame = ~u64{0};
     std::unordered_map<s32, int> pad_of_handle;
     int next_pad = 1;
     std::mutex mutex;
@@ -111,7 +97,7 @@ struct Script {
     s64 replay_last = -1;
 };
 
-// True once the clock (seconds or frames since FRAMEZERO) has reached `at`.
+// True once the clock (seconds, or frames since the line's segment zero) has reached `at`.
 bool Reached(const Time& at, double t, std::optional<u64> f) {
     if (!at.frames) {
         return t >= at.value;
@@ -171,6 +157,7 @@ Script* Load() {
     int line_no = 0;
     u32 probe_buttons = 0;
     int probe_steps = 0;
+    Core::Binder binder;
     while (std::getline(in, line)) {
         ++line_no;
         if (line.empty() || line[0] == '#') {
@@ -195,9 +182,35 @@ Script* Load() {
                 }
                 script->has_frame_times |= at.frames;
                 Mark mark{at, name};
+                if (at.frames) {
+                    mark.segment = binder.Bind();
+                }
+                std::vector<std::string> words;
                 for (std::string word; ms >> word;) {
-                    mark.dump |= word == "dump";
-                    mark.window |= word == "window";
+                    words.push_back(word);
+                }
+                if (kind == "FRAMEZERO") {
+                    Core::Segment seg;
+                    std::string error;
+                    if (!Core::ParseGate(words, &seg.gate, &error)) {
+                        LOG_ERROR(Lib_Pad, "jstars pad script: line {}: {}: {}", line_no, error,
+                                  line);
+                        continue;
+                    }
+                    if (at.frames && binder.current < 0) {
+                        LOG_ERROR(Lib_Pad,
+                                  "jstars pad script: line {}: the first FRAMEZERO needs a "
+                                  "seconds time: {}",
+                                  line_no, line);
+                        continue;
+                    }
+                    mark.opens = binder.Open();
+                    script->segments.push_back(seg);
+                } else {
+                    for (const auto& word : words) {
+                        mark.dump |= word == "dump";
+                        mark.window |= word == "window";
+                    }
                 }
                 script->marks.push_back(mark);
                 continue;
@@ -216,6 +229,9 @@ Script* Load() {
         }
         script->has_frame_times |= start.frames;
         Step step{start, duration.value, pad, 0, std::nullopt};
+        if (start.frames) {
+            step.segment = binder.Bind();
+        }
         if (buttons != "-") {
             std::istringstream bs(buttons);
             std::string name;
@@ -258,8 +274,12 @@ Script* Load() {
     if (const char* mark_path = std::getenv("JSTARS_MARK_FILE"); mark_path && *mark_path) {
         script->mark_out.open(mark_path, std::ios::out | std::ios::trunc);
     }
-    LOG_INFO(Lib_Pad, "jstars pad script: {} steps, {} marks loaded from {}", script->steps.size(),
-             script->marks.size(), path);
+    LOG_INFO(Lib_Pad, "jstars pad script: {} steps, {} marks, {} FRAMEZERO segments loaded from {}",
+             script->steps.size(), script->marks.size(), script->segments.size(), path);
+    if (script->has_frame_times && script->segments.empty()) {
+        LOG_ERROR(Lib_Pad, "jstars pad script: frame times (f<N>) but no FRAMEZERO line; those "
+                           "lines will never fire");
+    }
     if (const char* w = std::getenv("JSTARS_ZERO_WATCH"); w && *w) {
         script->zero_watch = true;
     }
@@ -325,23 +345,66 @@ void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num) {
     const int pad = it->second;
     const double t = std::chrono::duration<double>(now - script->t0).count();
     const u64 clock_frame = JStars::FrameClock::Frame();
-    const auto frames_since_zero = [&]() -> std::optional<u64> {
-        if (!script->frame_zero || clock_frame < *script->frame_zero) {
-            return std::nullopt;
+    auto& segs = script->segments;
+    const auto frames_since = [&](int segment) -> std::optional<u64> {
+        return Core::FramesSince(segs, segment, clock_frame);
+    };
+    const auto report_gate = [&](int index, Core::GateResult r) {
+        if (r == Core::GateResult::Fired) {
+            LOG_INFO(Lib_Pad,
+                     "jstars pad script: t={:.2f}s segment {} gate {} fired at frame {} "
+                     "(armed at {}), frame 0 = {}",
+                     t, index, segs[index].gate.Describe(), clock_frame, segs[index].armed_frame,
+                     segs[index].zero);
+        } else if (r == Core::GateResult::TimedOut) {
+            LOG_ERROR(Lib_Pad,
+                      "jstars pad script: t={:.2f}s segment {} gate {} TIMED OUT at frame {} "
+                      "(armed at {}); going on from here",
+                      t, index, segs[index].gate.Describe(), clock_frame, segs[index].armed_frame);
         }
-        return clock_frame - *script->frame_zero;
     };
 
+    // Gates: once per frame boundary, every armed segment that has not fired yet.
+    if (clock_frame != script->last_poll_frame) {
+        script->last_poll_frame = clock_frame;
+        const u64 reads = JStars::M0::g_file_reads.load(std::memory_order_relaxed);
+        for (int i = 0; i < static_cast<int>(segs.size()); ++i) {
+            auto& seg = segs[i];
+            if (!seg.armed || seg.fired || i == script->watch_segment) {
+                continue;
+            }
+            std::optional<double> watched;
+            if (seg.gate.kind == Core::GateKind::When) {
+                double v = 0;
+                if (JStars::M0::ReadWatchValue(seg.gate.spec, seg.gate.type, &v)) {
+                    watched = v;
+                }
+            }
+            report_gate(i, Core::Poll(seg, clock_frame, reads, watched));
+        }
+    }
+
     for (auto& mark : script->marks) {
-        if (mark.fired || !Reached(mark.at, t, frames_since_zero())) {
+        if (mark.fired || !Reached(mark.at, t, frames_since(mark.segment))) {
             continue;
         }
         mark.fired = true;
-        if (mark.name == "FRAMEZERO") {
-            if (script->zero_watch) {
-                script->zero_armed = true;
+        if (mark.opens >= 0) {
+            auto& seg = segs[mark.opens];
+            if (seg.gate.kind == Core::GateKind::Plain && script->zero_watch) {
+                // Old rule: JSTARS_ZERO_WATCH turns a plain FRAMEZERO into the M0 watch.
+                seg.armed = true;
+                seg.armed_frame = clock_frame;
+                script->watch_segment = mark.opens;
             } else {
-                script->frame_zero = clock_frame;
+                const auto r = Core::Arm(seg, clock_frame,
+                                         JStars::M0::g_file_reads.load(std::memory_order_relaxed));
+                if (r == Core::GateResult::Wait) {
+                    LOG_INFO(Lib_Pad, "jstars pad script: t={:.2f}s segment {} gate {} armed at frame {}",
+                             t, mark.opens, seg.gate.Describe(), clock_frame);
+                } else {
+                    report_gate(mark.opens, r);
+                }
             }
         }
         LOG_INFO(Lib_Pad, "jstars pad script: t={:.2f}s frame {} mark {}", t, clock_frame,
@@ -366,17 +429,23 @@ void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num) {
         }
     }
 
-    const auto f = frames_since_zero();
+    // The last segment is the script's frame 0 (input log, replay, M0 script_frame).
+    const auto f = frames_since(static_cast<int>(segs.size()) - 1);
     u32 buttons = 0;
     std::optional<std::pair<u8, u8>> stick;
     for (auto& step : script->steps) {
         if (step.pad != pad) {
             continue;
         }
-        const double now_value = step.start.frames ? (f ? static_cast<double>(*f) : -1.0) : t;
-        if (step.start.frames && !f) {
-            continue;
+        std::optional<u64> sf;
+        if (step.start.frames) {
+            sf = frames_since(step.segment);
+            // Not started yet, or a later segment fired (its screen is gone): skip.
+            if (!sf || Core::Superseded(segs, step.segment)) {
+                continue;
+            }
         }
+        const double now_value = step.start.frames ? static_cast<double>(*sf) : t;
         if (now_value < step.start.value || now_value >= step.start.value + step.length) {
             continue;
         }
@@ -455,11 +524,10 @@ s64 FramesSinceZero() {
         return -1;
     }
     std::scoped_lock lock{script->mutex};
-    const u64 frame = JStars::FrameClock::Frame();
-    if (!script->frame_zero || frame < *script->frame_zero) {
-        return -1;
-    }
-    return static_cast<s64>(frame - *script->frame_zero);
+    const auto f = Core::FramesSince(script->segments,
+                                     static_cast<int>(script->segments.size()) - 1,
+                                     JStars::FrameClock::Frame());
+    return f ? static_cast<s64>(*f) : -1;
 }
 
 bool ZeroArmed() {
@@ -468,7 +536,7 @@ bool ZeroArmed() {
         return false;
     }
     std::scoped_lock lock{script->mutex};
-    return script->zero_armed;
+    return script->watch_segment >= 0 && !script->segments[script->watch_segment].fired;
 }
 
 void ZeroAtNextFrame() {
@@ -477,10 +545,14 @@ void ZeroAtNextFrame() {
         return;
     }
     std::scoped_lock lock{script->mutex};
-    script->zero_armed = false;
-    script->frame_zero = JStars::FrameClock::Frame() + 1;
-    LOG_INFO(Lib_Pad, "jstars pad script: watch fired, frame 0 = gameplay frame {}",
-             *script->frame_zero);
+    if (script->watch_segment < 0) {
+        return;
+    }
+    auto& seg = script->segments[script->watch_segment];
+    seg.fired = true;
+    seg.zero = JStars::FrameClock::Frame() + 1;
+    LOG_INFO(Lib_Pad, "jstars pad script: watch fired, segment {} frame 0 = gameplay frame {}",
+             script->watch_segment, seg.zero);
 }
 
 } // namespace JStars::PadScript
