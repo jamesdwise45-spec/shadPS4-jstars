@@ -36,6 +36,7 @@
 #include "core/tls.h"
 #include "jstars/frame_clock.h"
 #include "jstars/m0/m0_internal.h"
+#include "jstars/net/state_sync.h"
 #include "jstars/resim/park.h"
 #include "jstars/resim/synctest_glue.h"
 #include "jstars/resim/synctest_regions.h"
@@ -75,6 +76,7 @@ struct Options {
     // ignore=<region>+<offset>;...: 4 KiB blocks the replay check may differ in (still rewound),
     // for values other threads keep on real time (diagnostic clocks, vblank counters).
     std::vector<std::pair<std::string, u64>> ignore;
+    bool fightcheck = false; // pass a replay frame whose memory differs if the fight state matches
     bool dettime = false; // frame-derived main-thread clock, rewound with the window (det_time.h)
     std::string regions_path;
 };
@@ -93,6 +95,7 @@ struct FrameRecord {
     u64 checksum = 0;
     std::vector<u64> regions;
     std::vector<PadRead> reads; // every pad read of this frame (after the boundary read)
+    std::vector<u64> fight;     // fightcheck=1: hash of each fight-state item (0 = not resolvable)
 };
 
 // Mismatch localisation: block digests of every first-pass frame plus the bytes of the blocks
@@ -169,6 +172,7 @@ struct State {
     };
     std::vector<SavedStack> stack_copy; // stackcheck=3: guest part of each parked stack at the window start
     u64 stacks_restored = 0, stack_restore_refused = 0;
+    u64 fight_only_frames = 0; // replay frames whose memory differed but the fight state matched
     u64 ignored_frames = 0; // replay frames that differed only in ignore= blocks
     Net::DetTime::MainState det_at_start{}; // dettime=1: the clock at the window start
     std::string stack_note;                      // threads whose stack differs at the rewind
@@ -227,6 +231,8 @@ Options ParseOptions() {
                                           std::strtoull(one.c_str() + plus + 1, nullptr, 0) & ~0xfffull);
                 }
             }
+        } else if (k == "fightcheck") {
+            o.fightcheck = n != 0;
         } else if (k == "dettime") {
             o.dettime = n != 0;
         } else if (k == "windows") {
@@ -998,6 +1004,71 @@ void DetailAtRewind(State& s) {
 
 // Compares the live (replayed) frame k with the first pass block by block. Returns the first
 // location ("<region>+<off> (guest <addr>)") and logs up to four differing words.
+// ---- fight state (fightcheck=1): the items the netplay sync check compares ----
+
+const std::vector<Net::SyncItem>& FightItems() {
+    static const std::vector<Net::SyncItem> items = Net::DefaultItemsV102();
+    return items;
+}
+
+bool FightRead(u64 addr, void* dst, size_t n) {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (addr == 0 || VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) == 0 ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
+        addr + n > reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize) {
+        return false;
+    }
+#endif
+    std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
+    return true;
+}
+
+bool FightModuleBase(const std::string& mod, u64& base) {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    for (s32 i = 0;; ++i) {
+        Core::Module* m = linker->GetModule(i);
+        if (m == nullptr) {
+            return false;
+        }
+        if (m->name == mod || m->file.stem().string() == mod || m->file.filename().string() == mod) {
+            base = m->GetBaseAddress();
+            return true;
+        }
+    }
+}
+
+std::vector<u64> FightHashes() {
+    Net::GuestAccess g;
+    g.module_base = &FightModuleBase;
+    g.read = &FightRead;
+    std::vector<u64> out;
+    std::vector<u8> bytes;
+    for (const auto& it : FightItems()) {
+        Net::Chain c;
+        u64 a = 0;
+        bytes.resize(it.size);
+        if (!Net::ParseChain(it.chain, c) || !Net::ResolveChain(c, g, a) ||
+            !FightRead(a, bytes.data(), bytes.size())) {
+            out.push_back(0);
+            continue;
+        }
+        out.push_back(Snapshot::Hash64(bytes.data(), bytes.size(), 0x5eed) | 1);
+    }
+    return out;
+}
+
+std::string FightDiff(const std::vector<u64>& a, const std::vector<u64>& b) {
+    std::string out;
+    const auto& items = FightItems();
+    for (size_t i = 0; i < items.size() && i < a.size() && i < b.size(); ++i) {
+        if (a[i] != b[i]) {
+            out += (out.empty() ? "" : ", ") + items[i].name;
+        }
+    }
+    return out;
+}
+
 bool Ignored(const State& s, const std::string& region, u64 offset) {
     for (const auto& [name, off] : s.opt.ignore) {
         if (name == region && off == (offset & ~0xfffull)) {
@@ -1232,6 +1303,11 @@ void EndWindow(State& s) {
             LOG_INFO(Lib_Pad, "jstars synctest: dettime: {} main-thread time reads answered from the frame clock",
                      Net::DetTime::DeterministicReads());
         }
+        if (s.opt.fightcheck) {
+            LOG_INFO(Lib_Pad, "jstars synctest: fightcheck: {} items; {} replay frames differed in memory but "
+                              "matched in the fight state",
+                     FightItems().size(), s.fight_only_frames);
+        }
         if (!s.opt.ignore.empty()) {
             LOG_INFO(Lib_Pad, "jstars synctest: ignore: {} blocks listed; {} replay frames differed only in them",
                      s.opt.ignore.size(), s.ignored_frames);
@@ -1335,7 +1411,8 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         s.probes = 0;
         s.pass1.assign(1, FrameRecord{res.checksum,
                                       {res.region_hashes, res.region_hashes + res.region_count},
-                                      {}});
+                                      {},
+                                      s.opt.fightcheck ? FightHashes() : std::vector<u64>{}});
         s.detail.Clear();
         DetailRecord(s, 0);
         parked.Release(); // the probe watches the other threads run
@@ -1367,7 +1444,8 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         }
         s.pass1.push_back(FrameRecord{res.checksum,
                                       {res.region_hashes, res.region_hashes + res.region_count},
-                                      {}});
+                                      {},
+                                      s.opt.fightcheck ? FightHashes() : std::vector<u64>{}});
         DetailRecord(s, static_cast<u32>(s.frame - s.window_start));
         parked.Release();
         Probe(s);
@@ -1496,9 +1574,22 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
             return;
         }
         const auto& want = s.pass1[k];
+        std::string fight_diff;
+        bool fight_same = false;
+        if (res.checksum != want.checksum && s.opt.fightcheck && !want.fight.empty()) {
+            const auto now = FightHashes();
+            fight_diff = FightDiff(want.fight, now);
+            fight_same = fight_diff.empty();
+        }
         if (res.checksum != want.checksum && OnlyIgnoredDiffer(s, static_cast<u32>(k))) {
             ++s.ignored_frames;
+        } else if (fight_same) {
+            ++s.fight_only_frames;
         } else if (res.checksum != want.checksum) {
+            if (!fight_diff.empty()) {
+                LOG_ERROR(Lib_Pad, "jstars synctest: frame {}: fight state differs in {}", s.frame,
+                          fight_diff);
+            }
             std::string which;
             for (u32 i = 0; i < res.region_count && i < want.regions.size(); ++i) {
                 if (res.region_hashes[i] != want.regions[i]) {
@@ -1518,6 +1609,13 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         }
         if (k >= s.opt.depth) {
             GpuCompare(s);
+            if (s.opt.fightcheck && !s.pass1.empty() && !s.pass1.front().fight.empty()) {
+                // Proof the check compared something live: the fight items that changed over the window.
+                const std::string moved = FightDiff(s.pass1.front().fight, s.pass1[k].fight);
+                LOG_INFO(Lib_Pad, "jstars synctest: window at frame {} passed; fight items that changed over "
+                                  "the window: {}",
+                         s.window_start, moved.empty() ? std::string("none") : moved);
+            }
             ++s.passed;
             EndWindow(s);
         }
