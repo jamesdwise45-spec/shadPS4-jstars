@@ -899,6 +899,56 @@ static void TestUnavailable() {
     CHECK(WaitFor([&] { return s->State() == "busy"; }, 1000), "json 503 busy: %s", s->State().c_str());
 }
 
+// Only the Worker's own JSON refusals mean "refused". Any other 4xx (an edge HTML page such as a Cloudflare 403
+// challenge, a 408, an unknown error word) counts as "unavailable" and is asked again at the normal pace.
+static void TestOdd4xx() {
+    const char* challenge = "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>403</body></html>";
+    struct Case {
+        int status;
+        std::string body;
+    };
+    for (const Case& c : {Case{403, challenge}, Case{408, ""}, Case{499, R"({"error":"client_closed"})"}}) {
+        auto w = std::make_shared<FakeWorker>();
+        w->Force(-1, c.status, c.body);
+        auto s = Internal::MakeWorkerSignalScaled(Cfg(40, false), std::make_unique<FakeHttp>(w), 10);
+        s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        CHECK(WaitFor([&] { return s->State() == "unavailable"; }, 1000), "%d: unavailable, not refused: %s",
+              c.status, s->State().c_str());
+        // Asked again at the normal pace (the 60 s back-off would be 600 ms here), the list POST included.
+        CHECK(WaitFor([&] { return w->Count() >= 3; }, 500), "%d: asked again soon (%zu requests)", c.status,
+              w->Count());
+        CHECK(s->State() == "unavailable", "%d: still unavailable, never refused: %s", c.status, s->State().c_str());
+        w->Force(0, 0, {});
+        CHECK(WaitFor([&] { return s->State() == "ok"; }, 1000), "%d: ok once the edge answers again", c.status);
+        const auto log = w->Log();
+        size_t posts = 0;
+        for (const auto& r : log)
+            posts += r.post ? 1 : 0;
+        const bool reposted = posts >= 2;
+        CHECK(reposted, "%d: the list POST is sent again", c.status);
+    }
+    // The Worker's own JSON refusal: refused, and not asked again.
+    for (const char* word : {"bad_token", "bad_request"}) {
+        auto w = std::make_shared<FakeWorker>();
+        w->Force(-1, word == std::string("bad_token") ? 403 : 400,
+                 std::string(R"({"error":")") + word + R"(","message":"x","retry_after_s":0})");
+        auto s = Internal::MakeWorkerSignalScaled(Cfg(41, false), std::make_unique<FakeHttp>(w), 10);
+        s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        CHECK(WaitFor([&] { return s->State() == "refused"; }, 1000), "%s: refused: %s", word, s->State().c_str());
+    }
+    // A 429 with a long retry_after_s: busy, the server's wait reported until it ends, then asked again.
+    auto w = std::make_shared<FakeWorker>();
+    w->Force(1, 429, R"({"error":"rate_limited","message":"x","retry_after_s":60})"); // 600 ms here
+    auto s = Internal::MakeWorkerSignalScaled(Cfg(42, true), std::make_unique<FakeHttp>(w), 10);
+    CHECK(!s->ServerWaiting(), "no wait before any answer");
+    s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    CHECK(WaitFor([&] { return s->State() == "busy"; }, 1000) && s->ServerWaiting(), "429 60 s: busy, waiting: %s",
+          s->State().c_str());
+    SleepMs(300);
+    CHECK(s->ServerWaiting() && w->Count() == 1, "still inside the server's wait (%zu requests)", w->Count());
+    CHECK(WaitFor([&] { return s->State() == "ok"; }, 1500) && !s->ServerWaiting(), "asked again after the wait");
+}
+
 static void TestToken() {
     const std::string token = "fedcba9876543210fedcba9876543210";
     auto w = std::make_shared<FakeWorker>();
@@ -1229,6 +1279,7 @@ int main(int argc, char** argv) {
     TestHeartbeat();
     TestClosedToday();
     TestUnavailable();
+    TestOdd4xx();
     TestToken();
 #ifdef _WIN32
     WSADATA wsa{};

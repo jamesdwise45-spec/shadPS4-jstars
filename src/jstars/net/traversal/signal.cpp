@@ -814,7 +814,21 @@ constexpr int kTurnMaxRetryAfterS = 30;
 constexpr int kHeartbeatS = 10;         // re-POST of this PC's list, so the peer's age_s stays fresh
 constexpr int kUnavailableBackoffS = 60;
 
-enum class Answer { Ok, RateLimited, ClosedToday, Unavailable, Busy, NoRelay, Expired, Refused, NoAnswer, ServerError };
+// Refused = the Worker's own JSON refusal (retrying the same request will not help). Odd = any other 4xx: an HTML
+// page from the edge (a Cloudflare 403 challenge, a 408), or an error word this client does not know.
+enum class Answer {
+    Ok, RateLimited, ClosedToday, Unavailable, Busy, NoRelay, Expired, Refused, Odd, NoAnswer, ServerError
+};
+
+// The Worker's JSON refusal words (worker.js STATUS, the 4xx ones that are not 404 / 410 / 429).
+bool IsWorkerRefusal(const std::string& err) {
+    static const char* const kWords[] = {"bad_request", "bad_token",  "room_full", "incompatible",
+                                         "wrong_state", "save_differs", "too_large"};
+    for (const char* w : kWords)
+        if (err == w)
+            return true;
+    return false;
+}
 
 // What an HTTP answer from the Worker means. retry_after_s is set for RateLimited / Busy.
 Answer Classify(const HttpResponse& r, int* retry_after_s) {
@@ -831,7 +845,7 @@ Answer Classify(const HttpResponse& r, int* retry_after_s) {
         if (r.status == 429 || r.status >= 500)
             return Answer::Unavailable;
         return r.status == 404 || r.status == 410 ? Answer::Expired
-                                                  : (r.status < 500 ? Answer::Refused : Answer::ServerError);
+                                                  : (r.status < 500 ? Answer::Odd : Answer::ServerError);
     }
     std::string err;
     if (const auto e = j.find("error"); e != j.end() && e->is_string())
@@ -851,7 +865,9 @@ Answer Classify(const HttpResponse& r, int* retry_after_s) {
     if (r.status == 404 || r.status == 410)
         return Answer::Expired;
     if (r.status >= 400 && r.status < 500)
-        return Answer::Refused;
+        return IsWorkerRefusal(err) ? Answer::Refused : Answer::Odd;
+    if (r.status < 400)
+        return Answer::Odd; // 1xx / 3xx: not the Worker
     return Answer::ServerError;
 }
 
@@ -965,6 +981,11 @@ public:
     std::string State() const override {
         std::lock_guard lk(mu_);
         return state_;
+    }
+
+    bool ServerWaiting() const override {
+        std::lock_guard lk(mu_);
+        return Clock::now() < server_wait_until_;
     }
 
     void Bye() override { Finish(Final::Bye); }
@@ -1103,6 +1124,7 @@ private:
         case Answer::RateLimited:
             state_ = "busy";
             backoff_until_ = now + Units(retry_s);
+            server_wait_until_ = backoff_until_; // honoured: the ladder does not give up while it runs
             break;
         case Answer::ClosedToday:
             CloseToday();
@@ -1115,6 +1137,13 @@ private:
         case Answer::Busy:
             state_ = "busy";
             backoff_until_ = now + std::max(Units(retry_s), Interval(now));
+            server_wait_until_ = now + Units(retry_s);
+            break;
+        case Answer::Odd:
+            // Not the Worker's own refusal: count it as the service being unavailable (the ladder's busy rule), but
+            // ask again at the normal pace, since one stray edge page should not cost a minute.
+            state_ = "unavailable";
+            backoff_until_ = now + Interval(now);
             break;
         case Answer::Expired:
             // The session's lists expired on the Worker: publish ours again (a POST should not 404: no loop).
@@ -1341,6 +1370,7 @@ private:
     int stun_result_ = 0;
     std::vector<NetAddress> stun_;
     Clock::time_point backoff_until_{};
+    Clock::time_point server_wait_until_{}; // a 429 / 503 busy retry_after_s still running
     Final final_kind_ = Final::None;
     bool final_done_ = false;
     bool closed_ = false;

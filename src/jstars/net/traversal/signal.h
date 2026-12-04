@@ -80,6 +80,9 @@ public:
     virtual int TakeStun(std::vector<NetAddress>* out) = 0;
     // Plain words for the support line ("ok", "no answer", "not set", "bad address", "closed today", ...).
     virtual std::string State() const = 0;
+    // True while a wait the server asked for (429 / 503 busy retry_after_s) is still running: the ladder does not end
+    // a match for "busy" before the client has asked again.
+    virtual bool ServerWaiting() const { return false; }
 
     // Best effort POST .../bye (1.5 s timeout), then no more requests. Non-blocking; the destructor waits (at most about
     // 2 s) for it to go out. Safe when the URL is not set, and after Linked (then ignored).

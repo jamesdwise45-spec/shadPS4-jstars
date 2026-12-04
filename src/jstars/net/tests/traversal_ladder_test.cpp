@@ -113,7 +113,9 @@ public:
         return 1;
     }
     std::string State() const override { return state; }
+    bool ServerWaiting() const override { return waiting; }
     std::string state = "ok";
+    bool waiting = false;
     void Bye() override { bye = true; }
     void Linked() override { linked = true; }
     PeerInfo Peer() const override { return peer; }
@@ -916,6 +918,35 @@ void TestServiceTrouble() {
     CHECK(b.Done() && b.Result().reason.find("busy") != std::string::npos, "busy for 30 s: %s",
           b.Result().reason.c_str());
     // a direct path that answered wins over the server's trouble (the end-to-end runs cover this: AnyAnswer)
+
+    // A 429 / busy with a long retry_after_s: the 30 s rule waits for that wait to end (the hard cap still holds).
+    FakeSignal ws(w, false);
+    LadderConfig wc = bc;
+    wc.session = 16;
+    wc.hard_cap_us = 240'000'000;
+    Ladder r(wc, none, &ws);
+    r.Start(0);
+    ws.state = "busy";
+    ws.waiting = true; // the server asked for 60 s
+    r.Step(1'000'000);
+    r.Step(45'000'000);
+    CHECK(!r.Done(), "busy 44 s inside the server's 60 s wait: still waiting");
+    ws.waiting = false; // asked again, still busy
+    r.Step(62'000'000);
+    CHECK(r.Done() && r.Result().reason.find("busy") != std::string::npos, "busy after the server's wait: %s",
+          r.Result().reason.c_str());
+    FakeSignal xs(w, false);
+    LadderConfig xc = wc;
+    xc.session = 17;
+    Ladder x(xc, none, &xs);
+    x.Start(0);
+    xs.state = "busy";
+    xs.waiting = true; // a server that keeps asking for more time
+    x.Step(1'000'000);
+    x.Step(239'000'000);
+    CHECK(!x.Done(), "inside the hard cap");
+    x.Step(241'000'000);
+    CHECK(x.Done() && !x.Result().ok, "the hard cap still ends it: %s", x.Result().reason.c_str());
 }
 
 void TestWire() {

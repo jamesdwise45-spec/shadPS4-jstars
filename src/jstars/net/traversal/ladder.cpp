@@ -630,7 +630,10 @@ void Ladder::Step(int64_t now_us) {
         } else if (d.service_busy_since < 0) {
             d.service_busy_since = now_us;
         }
-        const bool busy_long = busy && now_us - d.service_busy_since >= d.cfg.service_busy_us;
+        // Busy for service_busy_us, and not inside a wait the server asked for (a long Retry-After is honoured;
+        // the hard cap still bounds it).
+        const bool busy_long =
+            busy && now_us - d.service_busy_since >= d.cfg.service_busy_us && !d.sig->ServerWaiting();
         const bool joiner_waited = d.cfg.joiner && now_us - d.start >= d.cfg.relay_after_us;
         if ((final_no && (d.cfg.lobby || joiner_waited)) || (busy_long && (d.cfg.lobby || d.cfg.joiner))) {
             d.Finish(false, now_us, d.ServiceReason());
