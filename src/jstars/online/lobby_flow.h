@@ -195,6 +195,15 @@ public:
     void input(In in);
     // Join by Code with a whole code at once (the code page's Done with `code` typed). Ignored off that page or while busy.
     void submit_code(const std::string& code);
+    // Join by Code from a PC keyboard (UX review A9): letters and digits as typed or pasted (spaces and dashes skipped, O
+    // reads as 0, I and L as 1, anything else dropped), up to 6; a full code puts the cursor on Done. Ignored off that
+    // page, under a dialog or while busy.
+    void type_code(const std::string& text);
+    void code_backspace();
+    // The room's code went to the clipboard: the room page says so.
+    void code_copied() { copied_room_ = room_.id; }
+    // The room code a host can copy ("" when not in a room or the code is not valid).
+    std::string room_code() const { return in_room() && code_valid(room_.code) ? room_.code : std::string(); }
     void tick(int64_t now_ms);
     // The answer to Http out `id`: HTTP status (0 = no answer) and body. Ignored when `id` is not one of this flow's.
     void reply(int id, int status, const std::string& body) { reply(id, parse(status, body)); }
@@ -384,6 +393,7 @@ private:
     bool rm_host_ = false, rm_offered_ = false, rm_peek_ok_ = true;
     std::string rm_other_;           // the other player's name (peek)
     int64_t rm_next_peek_ = 0, rm_send_at_ = 0;   // rm_send_at_: the joiner's delayed rematch request (0 = none)
+    std::string copied_room_;        // the room whose code is on the clipboard
     bool join_mode_known_ = false;   // the listed room being joined: its mode (for an "incompatible" answer)
     Mode join_mode_ = Mode::Base;
     std::string dlg_title_, dlg_text_;
@@ -808,6 +818,30 @@ inline void Flow::list_input(In in)
     }
 }
 
+inline void Flow::type_code(const std::string& text)
+{
+    if (screen_ != Screen::JoinCode || dlg_ != Dlg::None || !busy_.empty()) return;
+    const auto& k = code_keys();
+    const int rows = static_cast<int>(k.size());
+    code_msg_.clear();
+    for (const char ch : normalize_code(text)) {
+        bool key = false;
+        for (int r = 0; r < rows - 1 && !key; r++)
+            for (const auto& g : k[r]) key = key || g == std::string(1, ch);
+        if (!key) continue;   // not a code character (U, punctuation, a pasted URL's slashes)
+        if (static_cast<int>(code_.size()) >= kCodeLen) { code_msg_ = "A code has 6 characters."; break; }
+        code_ += ch;
+        if (static_cast<int>(code_.size()) == kCodeLen) key_row_ = rows - 1, key_col_ = 1;   // on Done
+    }
+}
+
+inline void Flow::code_backspace()
+{
+    if (screen_ != Screen::JoinCode || dlg_ != Dlg::None || !busy_.empty()) return;
+    code_msg_.clear();
+    if (!code_.empty()) code_.pop_back();
+}
+
 inline void Flow::code_input(In in)
 {
     const auto& k = code_keys();
@@ -936,14 +970,15 @@ inline FlowView Flow::view() const
         v.code = code_;
         v.keys = code_keys();
         v.key_row = key_row_, v.key_col = key_col_;
-        v.help = code_msg_.empty() ? "Cross: type.  Square: delete.  OPTIONS: join.  Circle: back." : code_msg_;
+        v.help = code_msg_.empty() ? "Cross: type.  Square: delete.  OPTIONS: join.  Circle: back.  Keyboard: type or paste (Ctrl+V), Enter joins." : code_msg_;
         v.notice = !code_msg_.empty();
         break;
     case Screen::Room: {
         v.key = "lobby_room";
         v.title = display_name(room_.name, kRoomNameMax, "Room");
         const std::string code = code_valid(room_.code) ? room_.code : std::string();   // server text, checked (N3)
-        if (!code.empty()) v.status = "Code " + code + "   " + mode_name(room_.mode);
+        if (!code.empty())
+            v.status = "Code " + code + (copied_room_ == room_.id ? " (copied)" : "") + "   " + mode_name(room_.mode);
         const bool two = room_.players() == 2;
         if (in_room())
             v.body = two ? "Both players press Ready to start. The game restarts into the online match."

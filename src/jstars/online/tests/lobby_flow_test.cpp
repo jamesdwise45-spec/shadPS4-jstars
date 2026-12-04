@@ -8,6 +8,7 @@
 // log lines carry no names. No game, no network.
 #include "../lobby_flow.h"
 #include "mock_worker.h"
+#include <cctype>
 #include <cstdio>
 #include <string>
 
@@ -810,6 +811,37 @@ int main()
     // ---- 9. no text names the netcode technique (the "resim" word stays out of the UI too) ----
     for (Entry e : {Entry::QuickMatch, Entry::CreateRoom, Entry::RoomList, Entry::JoinCode, Entry::Recent}) {
         CHECK(std::string(entry_desc(e)).find("ollback") == std::string::npos);
+    }
+
+    // ---- a PC keyboard on Join by Code (UX review A9): typed and pasted codes, the host's code copied ----
+    {
+        Client h(cfg("9a9a00009a9a00009a9a00009a9aaaaa", "Yamato", Mode::Base)), j(cfg("9b9b00009b9b00009b9b00009b9bbbbb", "Carrot", Mode::Base));
+        h.flow.open(Entry::CreateRoom);
+        pump(h);
+        const std::string code = h.flow.room_code();
+        CHECK(code_valid(code) && h.flow.view().status.find("(copied)") == std::string::npos);
+        h.flow.code_copied();
+        CHECK(h.flow.view().status == "Code " + code + " (copied)   Base");
+        h.flow.type_code("ABC");   // not on the code page: ignored
+        j.flow.type_code("ABC");
+        CHECK(j.flow.screen() == Screen::Closed && j.flow.room_code().empty());
+        j.flow.open(Entry::JoinCode);
+        pump(j);
+        std::string lower = code;
+        for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        j.flow.type_code(" " + lower.substr(0, 3) + "-");   // as pasted: spaces, dash, lower case
+        CHECK(j.flow.view().code == code.substr(0, 3));
+        j.flow.type_code("u/");   // not code characters: dropped
+        CHECK(j.flow.view().code == code.substr(0, 3));
+        j.flow.code_backspace();
+        CHECK(j.flow.view().code == code.substr(0, 2));
+        j.flow.type_code(code.substr(2) + "ZZ");   // too long: the first 6 only, a note
+        CHECK(j.flow.view().code == code && j.flow.view().key_row == 4 && j.flow.view().key_col == 1);
+        CHECK(j.flow.view().help == "A code has 6 characters.");
+        press(j, In::Options);   // Enter
+        CHECK(j.flow.in_room() && j.flow.room().id == h.flow.room().id && j.flow.room_code() == code);
+        j.flow.type_code("1");   // in the room now: ignored
+        CHECK(j.flow.room().id == h.flow.room().id);
     }
 
     // ---- Rematch after a normal end (UX review A2 + the 2026-12-04 regression: each side made its own room) ----

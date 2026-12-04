@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -14,7 +16,9 @@
 #include <random>
 #include <thread>
 
+#include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_keyboard.h>
 #include <httplib.h>
 #include <imgui.h>
 
@@ -178,7 +182,22 @@ struct State {
     std::unique_ptr<L::Autopilot> ap;    // TEST ONLY (lobby_autopilot.h): null unless JSTARS_LOBBY_AUTOPILOT is set
     bool ap_checked = false;
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    std::string copied_room;             // the room whose code went to the clipboard (once per room, A9)
 };
+
+// Typed keys for Join by Code (A9): written on SDL's event thread, read on the render thread.
+struct Typed {
+    std::mutex m;
+    std::string text;      // letters / digits / pasted text, in order
+    int backspaces = 0;
+    bool back = false;     // Esc
+    std::vector<int> held; // keycodes whose key-down was swallowed (their key-up is too; nothing sticks in the game)
+};
+Typed& GetTyped() {
+    static Typed t;
+    return t;
+}
+std::atomic<bool> g_code_screen{false};   // Join by Code is on screen with the hub open
 
 State& Get() {
     static State s;
@@ -777,11 +796,46 @@ void Feed(Bridge::Input input) {
     Poll();
 }
 
+// A9: the keys typed on Join by Code (OnKeyEvent), and the new room's code to the clipboard.
+void TypedAndClipboard() {
+    auto& s = Get();
+    g_code_screen.store(s.flow->screen() == L::Screen::JoinCode && s.notice.empty() && Bridge::IsOpen());
+    std::string text;
+    int backspaces = 0;
+    bool back = false;
+    {
+        auto& t = GetTyped();
+        std::scoped_lock lock{t.m};
+        text.swap(t.text);
+        std::swap(backspaces, t.backspaces);
+        std::swap(back, t.back);
+    }
+    for (int i = 0; i < backspaces; ++i) {
+        s.flow->code_backspace();
+    }
+    if (!text.empty()) {
+        s.flow->type_code(text);
+    }
+    if (back) {
+        s.flow->input(L::In::Circle);
+    }
+    const std::string code = s.flow->room_code();
+    if (!code.empty() && s.flow->room().you == 0 && s.copied_room != s.flow->room().id) {
+        s.copied_room = s.flow->room().id;
+        if (SDL_SetClipboardText(code.c_str())) {
+            s.flow->code_copied();
+            LOG_INFO(Lib_Pad, "jstars lobby: room code copied to the clipboard");
+        }
+    }
+}
+
 void Poll() {
     auto& s = Get();
     if (s.flow == nullptr) {
+        g_code_screen.store(false);
         return;
     }
+    TypedAndClipboard();
     TryHandoff();
     s.flow->tick(NowMs());
     if (s.http) {
@@ -881,7 +935,57 @@ bool Paint(double now) {
     return true;
 }
 
+bool OnKeyEvent(const void* sdl_event) {
+    const auto& e = *static_cast<const SDL_Event*>(sdl_event);
+    if (e.type != SDL_EVENT_KEY_DOWN && e.type != SDL_EVENT_KEY_UP) {
+        return false;
+    }
+    auto& t = GetTyped();
+    const int id = static_cast<int>(e.key.key);
+    std::scoped_lock lock{t.m};
+    if (e.type == SDL_EVENT_KEY_UP) {
+        const auto it = std::find(t.held.begin(), t.held.end(), id);
+        if (it == t.held.end()) {
+            return false;
+        }
+        t.held.erase(it);
+        return true; // its key-down never reached the game either
+    }
+    if (!g_code_screen.load() || !Bridge::IsOpen()) {
+        return false;
+    }
+    const SDL_Keycode k = e.key.key;
+    const bool ctrl = (e.key.mod & SDL_KMOD_CTRL) != 0;
+    if (ctrl && k == SDLK_V) {
+        if (!e.key.repeat) {
+            if (char* clip = SDL_GetClipboardText()) {
+                t.text += std::string(clip).substr(0, 64);
+                SDL_free(clip);
+            }
+        }
+    } else if (!ctrl && k >= SDLK_A && k <= SDLK_Z) {
+        if (!e.key.repeat) {
+            t.text += static_cast<char>('A' + (k - SDLK_A));
+        }
+    } else if (!ctrl && k >= SDLK_0 && k <= SDLK_9) {
+        if (!e.key.repeat) {
+            t.text += static_cast<char>('0' + (k - SDLK_0));
+        }
+    } else if (k == SDLK_BACKSPACE) {
+        t.backspaces++;
+    } else if (k == SDLK_ESCAPE) {
+        t.back = !e.key.repeat || t.back;
+    } else {
+        return false; // arrows, Enter (Done), the pad keys: as always
+    }
+    if (std::find(t.held.begin(), t.held.end(), id) == t.held.end()) {
+        t.held.push_back(id);
+    }
+    return true;
+}
+
 void Shutdown() {
+    g_code_screen.store(false);
     auto& s = Get();
     if (s.flow != nullptr && !s.handed_off) {
         s.flow->shutdown();

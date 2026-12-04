@@ -28,6 +28,7 @@
 #include "input/input_handler.h"
 #include "input/input_mouse.h"
 #include "input/late_input.h"
+#include "jstars/overlay/lobby_controller.h"
 #include "sdl_window.h"
 #include "video_core/renderdoc.h"
 
@@ -212,6 +213,11 @@ void WindowSDL::WaitEvent() {
         return;
     }
     Input::LateInput::LogHostEvent(event); // JSTARS_INPUT_EDGE_LOG only
+
+    // J-Stars: keys typed on the lobby's Join by Code page go to the code, never to the game's buttons
+    if (JStars::Overlay::LobbyController::OnKeyEvent(&event)) {
+        return;
+    }
 
     if (Libraries::Mouse::PushSDLEvent(event) || Libraries::Keyboard::PushSDLEvent(event)) {
         return;

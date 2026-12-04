@@ -36,6 +36,10 @@ void AutopilotTick();
 bool Paint(double now);
 /// The hub closed or the game quits: leave the room / cancel the search.
 void Shutdown();
+/// SDL's event thread, before the game's keyboard mapping (UX review A9): while Join by Code is on screen, typed letters
+/// and digits, Backspace, Ctrl+V and Esc go to the code (Esc = back) and never act as game buttons. True = swallowed.
+/// `sdl_event` is a const SDL_Event* (kept opaque here).
+bool OnKeyEvent(const void* sdl_event);
 /// The lobby home's gating for the hub: mode Enhanced, a server set, Quick Match in Base (owner switch).
 bool Enhanced();
 bool ServerSet();
