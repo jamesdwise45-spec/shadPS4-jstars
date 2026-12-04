@@ -203,6 +203,17 @@ int main(int argc, char** argv) {
         CHECK(line.rfind("Delay-based - delay ", 0) == 0 && line.find("sync OK") != std::string::npos,
               "status line '%s'", line.c_str());
         std::printf("  status line: %s\n", line.c_str());
+        // the on-screen line: plain words, no method / delay / sync jargon (walkthrough Top 10 #1)
+        const std::string p0 = res.s0->loop->PlayerLine("same network");
+        const std::string p1 = res.s1->loop->PlayerLine();
+        CHECK(p0 == "Connected, same network - You are player 1 (host)", "host player line '%s'", p0.c_str());
+        CHECK(p1 == "Connected - You are player 2", "joiner player line '%s'", p1.c_str());
+        for (const std::string& l : {p0, p1}) {
+            CHECK(l.find("esim") == std::string::npos && l.find("elay") == std::string::npos &&
+                      l.find("sync") == std::string::npos && l.find("ollback") == std::string::npos,
+                  "jargon in '%s'", l.c_str());
+        }
+        std::printf("  player lines: %s | %s\n", p0.c_str(), p1.c_str());
     }
     return Check::Finish("host_loop_test");
 }

@@ -700,7 +700,13 @@ void TestRelayUnavailable() {
     Sim s;
     TwoHomes(s, NatType::Symmetric, NatType::Symmetric);
     Case c{"symmetric both, relay unavailable", true, false, false, PathKind::Relay};
-    Expect(c, Run(s, c, Lan(s, 0), Lan(s, 1)));
+    const auto o = Run(s, c, Lan(s, 0), Lan(s, 1));
+    Expect(c, o);
+    // a lobby match that found no path: plain words, the connection type named, no relay word
+    CHECK(o.reason.rfind("Could not reach the other player. ", 0) == 0 &&
+              o.reason.find("mobile and shared internet connections") != std::string::npos &&
+              o.reason.find("relay") == std::string::npos,
+          "no-path reason: %s", o.reason.c_str());
 }
 
 // API v1.3: a join-code session gets no relay. Two symmetric NATs then cannot meet: the ladder never asks for TURN,
@@ -853,7 +859,11 @@ void TestServiceTrouble() {
         h.Step(200'000);
         CHECK(h.Done() && !h.Result().ok && h.Result().reason.find(word) != std::string::npos,
               "%s: lobby host ends at once: %s", st, h.Result().reason.c_str());
-        CHECK(h.Result().reason.find("online service") != std::string::npos, "%s: names the online service", st);
+        // closed today: the lobby's own words, no promise of a path outside the lobby
+        CHECK(h.Result().reason.find(closed ? "online lobby" : "online service") != std::string::npos &&
+                  h.Result().reason.find("VPN") == std::string::npos &&
+                  h.Result().reason.find("home network") == std::string::npos,
+              "%s: names the online service: %s", st, h.Result().reason.c_str());
         // lobby joiner
         FakeSignal js(w, true);
         LadderConfig jc;

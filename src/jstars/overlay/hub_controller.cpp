@@ -10,6 +10,7 @@
 #include <sstream>
 #include <thread>
 
+#include <SDL3/SDL_keyboard.h>
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
@@ -84,6 +85,15 @@ Hub::NameCheck ToNameCheck(Profile::NameError e) {
         return Hub::NameCheck::Taken;
     }
     return Hub::NameCheck::BadChar;
+}
+
+// Keyboard players: the input config maps Enter to the pad's OPTIONS (the game's own menus need it), so on these pages
+// Enter would open the help card instead of choosing. While the Enter key itself is down, an OPTIONS press means
+// "choose" (Cross); a pad's OPTIONS button still opens the help card, and Enter still closes it / types on the
+// on-screen keyboard as before.
+bool EnterKeyDown() {
+    const bool* keys = SDL_GetKeyboardState(nullptr);
+    return keys != nullptr && (keys[SDL_SCANCODE_RETURN] || keys[SDL_SCANCODE_KP_ENTER]);
 }
 
 std::optional<Hub::Input> ToHub(Bridge::Input in) {
@@ -339,9 +349,15 @@ void Init() {
 
 bool Feed(Bridge::Input input) {
     Init();
-    const auto in = ToHub(input);
+    auto in = ToHub(input);
     if (!in) {
         return false;
+    }
+    if (*in == Hub::Input::Options && EnterKeyDown()) {
+        const Hub::View v = Get().model->view();
+        if (!v.help && !v.keyboard.open) {
+            in = Hub::Input::Cross; // Enter chooses the focused item
+        }
     }
     const auto action = Get().model->input(*in);
     Handle(action);

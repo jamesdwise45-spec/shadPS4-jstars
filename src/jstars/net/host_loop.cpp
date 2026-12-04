@@ -750,4 +750,20 @@ std::string HostLoop::StatusLine() const {
     return b;
 }
 
+std::string HostLoop::PlayerLine(std::string_view path_words) const {
+    // Player words only (no method names, no delay or sync jargon); StatusLine keeps the long form for the log.
+    const std::string who = LocalPlayer() == 0 ? "You are player 1 (host)" : "You are player 2";
+    if (phase_ == Phase::Ended)
+        return "Match ended";
+    const HostLoopStatus s = Status();
+    if (phase_ == Phase::Handshake || !s.running)
+        return "Waiting for the other player - " + who;
+    if (s.interrupted)
+        return "Connection interrupted, waiting - " + who;
+    std::string line = "Connected";
+    if (!path_words.empty())
+        line += ", " + std::string(path_words);
+    return line + " - " + who;
+}
+
 } // namespace JStars::Net

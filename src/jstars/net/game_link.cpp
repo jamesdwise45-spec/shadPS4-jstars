@@ -165,6 +165,9 @@ struct State {
     bool have_frame = false;
     std::mutex status_mutex;
     std::string status;
+    std::string path_words;        // the connection type in player words ("same network"), "" before / without the ladder
+    std::string last_tech_line;    // the developer status line last logged (LinkStatus)
+    int64_t last_tech_log_us = 0;
     std::chrono::steady_clock::time_point last_wait_log{};
     // The host loop is used from the game thread and, while the game does not read the pad
     // (loading, saving), from the keep-alive thread; this lock makes the two take turns.
@@ -745,6 +748,7 @@ const char* Env(const char* n) {
 }
 
 void SetStatus(State& s, std::string text);
+std::string PathPlainWords(const std::string& path);
 
 // Online hosting must put a reachable address in the join code: never loopback by default.
 bool HostAddressOk(State& s) {
@@ -1376,6 +1380,7 @@ bool RunLadder(State& s, UdpConfig& cfg, NetAddress* peer) {
         return false;
     }
     LOG_INFO(Lib_Pad, "jstars netplay: connected by {} ({} ms)", plan.path, plan.rtt_ms);
+    s.path_words = PathPlainWords(plan.path);
     if (!co.joiner) {
         s.opt.session_nonce = co.nonce;
     }
@@ -1746,6 +1751,33 @@ void WaitForRemoteInput(State& s) {
 void SetStatus(State& s, std::string text) {
     std::lock_guard lk(s.status_mutex);
     s.status = std::move(text);
+}
+
+// The connection type in player words for the Connecting cover (the guide asks testers to note it).
+std::string PathPlainWords(const std::string& path) {
+    if (path == "lan") return "same network";
+    if (path == "vpn") return "VPN";
+    if (path == "relay") return "through the server";
+    if (path.empty()) return {};
+    return "direct";
+}
+
+// The link's on-screen status in plain words; the developer line (mode, delay, sync) goes to the log only, when its
+// wording changes (ping aside) or every 30 s.
+void LinkStatus(State& s) {
+    SetStatus(s, s.loop->PlayerLine(s.path_words));
+    std::string tech = s.loop->StatusLine();
+    std::string key = tech;
+    if (const size_t ms = key.find(" ms - "); ms != std::string::npos) {
+        const size_t dash = key.rfind(" - ", ms);
+        key.erase(dash == std::string::npos ? 0 : dash, ms + 3 - (dash == std::string::npos ? 0 : dash));
+    }
+    const int64_t now = NowUs();
+    if (key != s.last_tech_line || now - s.last_tech_log_us >= 30'000'000) {
+        s.last_tech_line = std::move(key);
+        s.last_tech_log_us = now;
+        LOG_INFO(Lib_Pad, "jstars netplay: status: {}", tech);
+    }
 }
 
 void Finish(State& s) {
@@ -2319,7 +2351,7 @@ void Step(State& s) {
             Voice::Install();
             CriClock::Install();
             Voice::OnFrame(r.frame, r.inputs[0].aux, r.inputs[1].aux, s.opt.role == Role::Host ? 0 : 1);
-            SetStatus(s, s.loop->StatusLine());
+            LinkStatus(s);
             if (s.trace_on) {
                 // The fight state right after the previous frame (the replay checks the same point), this run.
                 TraceFightChecksum(s, r.frame - 1);
@@ -2767,7 +2799,7 @@ public:
         s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
         switch (k) {
         case TickKind::Run:
-            SetStatus(s, s.loop->StatusLine());
+            LinkStatus(s);
             RecordFrames(s);
             return Kind::Requests;
         case TickKind::Wait:

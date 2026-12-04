@@ -152,12 +152,18 @@ int main()
         {
             const std::string fw = lobby_words("Could not reach the other player. Check the join code. Over the internet the host must "
                                                "forward the UDP port in the code on their router.");
-            CHECK(fw.find("Windows Firewall") != std::string::npos && fw.find("join code") == std::string::npos &&
+            // the handshake timed out after a path was found: the connection type, not the firewall
+            CHECK(fw == kNoRouteText && fw.find("Windows Firewall") == std::string::npos && fw.find("join code") == std::string::npos &&
                   fw.find("UDP") == std::string::npos);
             CHECK(lobby_words("No route to the other player, not even through the relay server.") == fw);
             CHECK(lobby_words("Ask for the newest code.") == fw);
+            // the lobby ladder's own words pass as is (the firewall named only when nothing reached this PC)
+            const std::string lad = "Could not reach the other player. Check that Windows Firewall allows J-Stars on both PCs. "
+                                    "Some mobile and shared internet connections can't connect yet.";
+            CHECK(lobby_words(lad) == lad);
+            CHECK(lobby_words(kNoRouteText) == kNoRouteText);
             CHECK(lobby_words("Input delay setting differs (theirs 2, yours 3). Set the same input delay on both PCs.") ==
-                  "The two games use different settings. Both players need the same release.");
+                  "The two games use different settings. Both players need the same build.");
             CHECK(lobby_words("The other player is set to Enhanced mode and you are on Base. Both players need the same mode: "
                               "change Mode in the launcher.").find("Enhanced mode") != std::string::npos);   // as is
             CHECK(lobby_words("").empty());

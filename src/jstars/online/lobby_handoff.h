@@ -239,16 +239,20 @@ inline bool normal_match_end(bool leaving, bool fight_seen, bool post_match_left
 }
 
 // The words a lobby player sees after a linked match ended or failed (UX review B2, B8): no join-code, port-forwarding,
-// input-delay or relay advice (none of it is a lobby player's to act on, and this build has no relay); anything else as is.
+// input-delay or relay advice (none of it is a lobby player's to act on); anything else as is. A lobby ladder's own
+// "Could not reach the other player. ..." (traversal/ladder.cpp, already in lobby words, naming the firewall only when
+// nothing reached this PC) passes as is. Other no-route texts come after a path was found (the handshake timed out),
+// or from join-code games, so the firewall is not the likely cause: the connection type is.
+inline constexpr const char* kNoRouteText =
+    "Could not reach the other player. Some mobile and shared internet connections can't connect yet.";
 inline std::string lobby_words(const std::string& why)
 {
     const auto has = [&why](const char* w) { return why.find(w) != std::string::npos; };
     if (has("join code") || has("newest code") || has("forward") || has("UDP port") || has("shadps4.exe") || has("relay") ||
-        has("Could not reach the other player"))
-        return "Could not reach the other player. Check that both PCs allowed J-Stars through Windows Firewall, then start "
-               "again from the lobby.";
+        has("VPN") || (has("Could not reach the other player") && why.rfind("Could not reach the other player. ", 0) != 0))
+        return kNoRouteText;
     if (has("nput delay"))
-        return "The two games use different settings. Both players need the same release.";
+        return "The two games use different settings. Both players need the same build.";
     return why;
 }
 

@@ -211,6 +211,34 @@ int main(int argc, char** argv) {
             "[Lib.Pad] <Error> (x) game_link.cpp:421 Setup: jstars netplay: could not open the network port: The "
             "netplay port could not be opened on this PC.\n");
         CHECK(Contains(S::NetplayEndText(port, "Base"), "could not open its network port"), "port in words");
+        CHECK(!Contains(S::NetplayEndText(fs, "Base"), "fight-state"), "no developer name for the missing file");
+        // developer lines never reach the dialog word for word (walkthrough Top 10 #6)
+        const auto rs = S::ScanNetplayLog(
+            "[Lib.Pad] <Error> (x) resim_link.cpp:412 f: jstars resim: no side state (clock, stacks) for frame 812\n");
+        CHECK(S::NetplayEndText(rs, "Base") == S::kUnexpectedEnd, "resim error: %s", S::NetplayEndText(rs, "Base").c_str());
+        const auto nk = S::ScanNetplayLog(
+            "[Lib.Pad] <Error> (x) game_link.cpp:709 f: jstars netplay: [clock frame 40] JSTARS_NETPLAY_WINDOW needs x\n");
+        CHECK(S::NetplayEndText(nk, "Base") == S::kUnexpectedEnd, "unknown netplay error in plain words");
+        const auto ab = S::ScanNetplayLog(
+            "[Lib.Pad] <Error> (x) game_link.cpp:2794 f: jstars netplay: snapshot ring overflow at 0x1234\n");
+        CHECK(S::NetplayEndText(ab, "Base") == S::kUnexpectedEnd, "abort reason in plain words");
+        const auto lad = S::ScanNetplayLog(
+            "[Lib.Pad] <Error> (x) game_link.cpp:1367 f: jstars netplay: Could not reach the other player. Some mobile "
+            "and shared internet connections can't connect yet.\n");
+        CHECK(S::NetplayEndText(lad, "Base") == lad.error, "the ladder's player sentence as is");
+        const auto ds = S::ScanNetplayLog(
+            "[Lib.Pad] <Warning> (x) g.cpp:1 Finish: jstars netplay: match ended at frame 900: The two games went out of "
+            "sync at frame 899. The match was stopped on both PCs.\n");
+        const std::string dt = S::NetplayEndText(ds, "Base");
+        CHECK(Contains(dt, "out of sync") && !Contains(dt, "frame") && Contains(dt, "support bundle"), "desync: %s", dt.c_str());
+        const auto ie = S::ScanNetplayLog(
+            "[Lib.Pad] <Warning> (x) g.cpp:1 Finish: jstars netplay: match ended at frame 0: Netplay stopped because of an "
+            "internal error. The match was stopped on both PCs.\n");
+        CHECK(S::NetplayEndText(ie, "Base") == S::kUnexpectedEnd, "internal end in plain words");
+        CHECK(S::NetplayEndText(S::ScanNetplayLog("[Lib.Pad] <Warning> (x) g.cpp:1 Finish: jstars netplay: match ended at "
+                                                  "frame 0: The other player left the match.\n"),
+                                "Base") == "The other player left the match.",
+              "known ending as is");
         const auto other = S::ScanNetplayLog("[Lib.Pad] <Error> (x) a.cpp:1 f: something else\n");
         CHECK(other.error.empty() && !other.hosting, "other errors are not the link's");
         CHECK(S::CodeFromFile("\xEF\xBB\xBF" "ABCD-1234  \r\nnext\n") == "ABCD-1234" && S::CodeFromFile("").empty(),

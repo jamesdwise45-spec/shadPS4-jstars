@@ -477,8 +477,8 @@ struct Ladder::Impl {
         }
         const std::string st = sig->State();
         if (st == "closed today") {
-            return "The online service is closed for today (its free daily limit is used up). Try again tomorrow, or "
-                   "play on the same home network or through a VPN app.";
+            // the same words as the lobby's own (lobby_wire.h Err::Unavailable); this build has no path outside the lobby
+            return "The online lobby is closed for today. It opens again at 00:00 UTC.";
         }
         if (st == "refused") {
             return "The online service refused this match. Start it again from the lobby.";
@@ -520,8 +520,14 @@ struct Ladder::Impl {
                    "games need a direct path: check that your friend is still hosting, and that Windows Firewall allows "
                    "J-Stars on both PCs, or meet in the online lobby instead.";
         }
-        return "Could not reach the other player, not even through the relay server. Check that your friend is "
-               "still in the game, and that Windows Firewall allows J-Stars on both PCs.";
+        // Lobby match. The other PC's probes reached this one: this PC's firewall lets the game in, so the likely cause
+        // is a connection type that can't take a direct path yet (mobile data, shared or carrier-grade networks).
+        // Nothing reached this PC: a firewall is as likely as such a connection, so name both.
+        if (peer_seen) {
+            return "Could not reach the other player. Some mobile and shared internet connections can't connect yet.";
+        }
+        return "Could not reach the other player. Check that Windows Firewall allows J-Stars on both PCs. Some mobile "
+               "and shared internet connections can't connect yet.";
     }
 };
 
