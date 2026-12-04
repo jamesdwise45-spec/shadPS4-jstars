@@ -103,6 +103,11 @@ inline constexpr int kDigestVectors = 65536;
 // Hash of rcp/rsqrt over a fixed set of kDigestVectors vectors (normals across the exponent range, denormals, zeros,
 // infinities, powers of two and their neighbours) together with the MXCSR control bits in force.
 uint64_t DeterminismDigest(RecipFn fn = IntrinsicRecip);
+// The value the handshake sends (HandshakeInfo::determinism_digest): DeterminismDigest(fn), run on the gameplay thread
+// (its MXCSR seeds the hash), with the number of guest patch sites left native folded in when this PC patches at all.
+// Nothing else goes in: how many sites were patched, trapped or found by the sweep differs between a native-path PC
+// (AMD, nothing patched) and a patching PC (Intel, 393 sites) and does not change any result.
+uint64_t CpuMathHandshakeValue(RecipFn fn, bool patching_path, uint64_t sites_left_native);
 // MXCSR of the calling thread with the sticky exception flags (bits 0-5) cleared.
 uint32_t ReadMxcsr();
 

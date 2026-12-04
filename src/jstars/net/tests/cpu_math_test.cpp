@@ -21,6 +21,9 @@ namespace Det = Core::CpuMathDet;
 // The handshake digest (DeterminismDigest with plain RCPPS / RSQRTPS) measured on an AMD EPYC 9V74 (Zen 4, CI,
 // MXCSR 0x1F80). The canonical definition must reproduce it bit for bit over all 262144 lanes.
 static constexpr uint64_t kAmdZen4Digest = 0xf5b560fa9aeaea51ULL;
+// The same digest seeded with the game thread's MXCSR 0x9FC0 (FTZ + DAZ), as sent in the handshake: in-game pair on
+// 1101aaa, host xor-fix and join table both sent a0cbea62a7dae3b3.
+static constexpr uint64_t kAmdDigestGameMxcsr = 0xa0cbea62a7dae3b3ULL;
 
 // Known AMD results (input, rcp, rsqrt), raw bits.
 static constexpr uint32_t kKnown[][3] = {
@@ -70,6 +73,25 @@ static void ViaTable(const float in[4], float rcp[4], float rsqrt[4]) {
 static void ViaChosen(const float in[4], float rcp[4], float rsqrt[4]) {
     ViaPath(g_path, in, rcp, rsqrt);
 }
+// An AMD CPU's native RCPPS / RSQRTPS. CI's AMD EPYC 9V74 gives kAmdZen4Digest natively, the same as the canonical
+// definition, so the canonical bits stand in for it here; on an AMD host the real instruction runs as the host path.
+static void AmdNativeStandIn(const uint32_t in[4], uint32_t rcp[4], uint32_t rsqrt[4]) {
+    for (int l = 0; l < 4; ++l) {
+        rcp[l] = Det::Rcp(in[l]);
+        rsqrt[l] = Det::Rsqrt(in[l]);
+    }
+}
+static void ViaAmdNative(const float in[4], float rcp[4], float rsqrt[4]) {
+    uint32_t b[4], r[4], q[4];
+    std::memcpy(b, in, sizeof(b));
+    Det::Estimate(Det::Path::Native, &AmdNativeStandIn, g_tables, b, r, q);
+    std::memcpy(rcp, r, sizeof(r));
+    std::memcpy(rsqrt, q, sizeof(q));
+}
+static void ViaXorFix(const float in[4], float rcp[4], float rsqrt[4]) {
+    ViaPath(Det::Path::XorFix, in, rcp, rsqrt);
+}
+
 static void ViaScalar(const float in[4], float rcp[4], float rsqrt[4]) {
     for (int l = 0; l < 4; ++l) {
         uint32_t b, r, q;
@@ -179,6 +201,44 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - b0).count() / kIters;
             RESULT((std::string("cpu_math_host_ns_") + Det::PathName(p)).c_str(), "%.1f", ns);
         }
+
+        // ---- the handshake value (CpuMathHandshakeValue, what game_link sends) for each configuration, from the same
+        // inputs, at the default MXCSR and at the game thread's 0x9FC0. Only the path digest and the count of sites
+        // left native go in, so AMD on the native path (nothing patched) must equal Intel xor-fix and table (393 patched).
+#if defined(_M_X64) || defined(__x86_64__)
+        {
+            const unsigned saved = _mm_getcsr();
+            for (const unsigned csr : {0x1F80u, 0x9FC0u}) {
+                _mm_setcsr(csr);
+                // The native instruction ignores FTZ / DAZ: the probe sees the same CPU under the game's MXCSR.
+                Det::Tables again;
+                again.Build();
+                const Det::ProbeResult pc = Det::ProbeHost(g_native, again);
+                CHECK(pc.path == pr.path && pc.native_rcp_mismatch_keys == pr.native_rcp_mismatch_keys &&
+                          pc.native_rsqrt_mismatch_keys == pr.native_rsqrt_mismatch_keys,
+                      "MXCSR %04x: same probe result", csr);
+                const uint64_t amd = CpuMathHandshakeValue(ViaAmdNative, false, 0);   // AMD: native, 0 patched
+                const uint64_t table = CpuMathHandshakeValue(ViaTable, true, 0);      // any CPU: table, 393 patched
+                const uint64_t host = CpuMathHandshakeValue(ViaChosen, g_path != Det::Path::Native, 0);
+                CHECK(amd == table && table == host, "MXCSR %04x: AMD native %016llx == table %016llx == this PC "
+                      "(%s) %016llx", csr, (unsigned long long)amd, (unsigned long long)table,
+                      Det::PathName(g_path), (unsigned long long)host);
+                if (pr.path == Det::Path::XorFix) {
+                    const uint64_t x = CpuMathHandshakeValue(ViaXorFix, true, 0);
+                    CHECK(x == amd, "MXCSR %04x: xor-fix %016llx == AMD native", csr, (unsigned long long)x);
+                }
+                const uint64_t want = csr == 0x1F80u ? kAmdZen4Digest : kAmdDigestGameMxcsr;
+                CHECK(amd == want, "MXCSR %04x: handshake value %016llx (want %016llx)", csr, (unsigned long long)amd,
+                      (unsigned long long)want);
+                CHECK(CpuMathHandshakeValue(ViaTable, true, 1) != table &&
+                          CpuMathHandshakeValue(ViaAmdNative, false, 1) == amd,
+                      "MXCSR %04x: a site left native changes a patching PC's value only", csr);
+                RESULT(csr == 0x1F80u ? "cpu_math_handshake_1f80" : "cpu_math_handshake_9fc0", "%016llx",
+                       (unsigned long long)host);
+            }
+            _mm_setcsr(saved);
+        }
+#endif
 
         if (long_run) {
             uint64_t off = 0;
