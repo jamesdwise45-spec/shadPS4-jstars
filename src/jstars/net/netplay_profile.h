@@ -43,6 +43,7 @@ struct Settings {
     int end_exit_s = 8;                    // JSTARS_NETPLAY_END_EXIT_S: the game closes this long after a match
                                            // ended (the end line stays on screen meanwhile); 0 = keeps running
     std::string fightstate = kBuiltinFightState; // JSTARS_FIGHTSTATE
+    bool record_replay = true;             // JSTARS_REPLAY_RECORD: session replay + event log (game_link.h)
 };
 Settings Tester();
 

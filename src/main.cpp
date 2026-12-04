@@ -27,6 +27,7 @@
 #include "imgui/big_picture/big_picture.h"
 #include "jstars/launcher/launcher.h"
 #include "jstars/mode/mode.h"
+#include "jstars/net/game_link.h"
 #include "jstars/net/netplay_profile.h"
 
 #ifdef _WIN32
@@ -172,6 +173,8 @@ int main(int argc, char* argv[]) {
         (!gamePath.has_value() && gameArgs.empty() && JStars::Launcher::EnvRequested())) {
         return JStars::Launcher::Run(argv[0]);
     }
+    // JSTARS_REPLAY=<replay.jrp>: the recorded switches (game mode included) before anything reads them.
+    JStars::Net::GameLink::ApplyReplayEnv();
     JStars::Mode::Current(); // reads and logs the game mode once (Base unless chosen)
     // Netplay only (JSTARS_NETPLAY set): the shipped defaults for unset netplay variables, before anything reads them.
     for (const auto& [k, v] : JStars::Net::Profile::ApplyDefaults()) {

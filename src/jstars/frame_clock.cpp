@@ -102,12 +102,15 @@ State* Load() {
     // synctest); the CSV is written only with JSTARS_FRAME_LOG.
     const char* path = std::getenv("JSTARS_FRAME_LOG");
     const bool log = path != nullptr && *path != '\0';
+    // Session replay of offline play (JSTARS_REPLAY_RECORD=1 without netplay): the netplay boundary rule, so a
+    // replay (which runs under JSTARS_NETPLAY=replay) counts the same frames.
+    const bool offline_record = EnvSet("JSTARS_REPLAY_RECORD") && !EnvSet("JSTARS_NETPLAY");
     if (!log && !EnvSet("JSTARS_NETPLAY") && !EnvSet("JSTARS_SYNCTEST") &&
-        !EnvSet("JSTARS_FRAME_CLOCK") && !EnvSet("JSTARS_LATENCY_PROBE")) {
+        !EnvSet("JSTARS_FRAME_CLOCK") && !EnvSet("JSTARS_LATENCY_PROBE") && !offline_record) {
         return nullptr;
     }
     auto* s = new State();
-    if (EnvSet("JSTARS_NETPLAY")) {
+    if (EnvSet("JSTARS_NETPLAY") || offline_record) {
         const char* b = std::getenv("JSTARS_NETPLAY_BOUNDARY");
         s->per_read = b == nullptr || std::string_view(b) != "flip";
         LOG_INFO(Lib_Pad, "jstars frame clock: netplay boundary = {}",

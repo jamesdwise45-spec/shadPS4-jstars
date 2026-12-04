@@ -81,6 +81,7 @@ EnvList TesterEnv() {
     e.emplace_back("JSTARS_NETPLAY_DET_AUDIO", s.det_audio ? "1" : "0");
     e.emplace_back("JSTARS_NETPLAY_END_EXIT_S", std::to_string(s.end_exit_s));
     e.emplace_back("JSTARS_FIGHTSTATE", s.fightstate);
+    e.emplace_back("JSTARS_REPLAY_RECORD", s.record_replay ? "1" : "0");
     return e;
 }
 

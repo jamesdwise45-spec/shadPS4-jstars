@@ -512,6 +512,10 @@ void StateSync::Detect(int32_t frame, int64_t now_us) {
             m.entries.push_back(std::move(e));
         }
         m.hash = SeedHash(m);
+        if (seed_observer_) {
+            for (const SeedEntry& e : m.entries)
+                seed_observer_(frame, e.item, e.bytes, true);
+        }
         const size_t n = EncodeSeed(cfg_.nonce, m, buf_.data(), buf_.size());
         Send(buf_.data(), n);
         ++stats_.seeds_sent;
@@ -579,6 +583,8 @@ bool StateSync::ApplySeed(const SeedMsg& m, int32_t frame) {
                                   (unsigned long long)a));
             continue;
         }
+        if (seed_observer_)
+            seed_observer_(frame, e.item, e.bytes, false);
         Log(Level::Info, Fmt("state sync: seed %u applied before frame %d: %s = %s (was %s)", m.seq, frame,
                              it.name.c_str(), Hex(e.bytes.data(), e.bytes.size()).c_str(),
                              Hex(old.data(), old.size()).c_str()));

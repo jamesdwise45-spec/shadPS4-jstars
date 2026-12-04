@@ -588,6 +588,7 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             Net::GameLink::SetPredictionLimit(window);
             s.phase = Phase::Resim;
             LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from boundary {}", window, s.boundaries);
+            Net::GameLink::TraceNote("phase", fmt::format("prediction on (window {})", window));
         }
         return;
     case Phase::Resim: {
@@ -609,6 +610,7 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             ++s.drains;
             LOG_INFO(Lib_Pad, "jstars resim: boundary {}: {}; prediction off, finishing the predicted frames",
                      s.boundaries, why);
+            Net::GameLink::TraceNote("phase", "prediction off: " + why);
         }
         return;
     }
@@ -625,6 +627,7 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             s.phase = Phase::Lockstep;
             s.next_try = s.boundaries + 60;
             LOG_INFO(Lib_Pad, "jstars resim: boundary {}: every frame confirmed; lockstep", s.boundaries);
+            Net::GameLink::TraceNote("phase", "every frame confirmed; lockstep");
             LogStats(s, true);
         }
         return;
@@ -716,6 +719,11 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
     const auto wait_start = std::chrono::steady_clock::now();
     bool waited = false;
     const auto pause_script = [&] {
+        // Time spent here is not a hitch (session event log); waiting for the other PC is a held frame.
+        Net::GameLink::NoteHeld(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wait_start)
+                .count(),
+            waited);
         if (waited) {
             const double w =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count() - 1.0 / 30.0;
@@ -762,6 +770,7 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                          "the read that found the correction was player {}'s",
                          r.frame, was_at, was_at - r.frame + 1, reader + 1, player + 1);
             }
+            Net::GameLink::TraceRun(r.frame, r.inputs, r.resim, reader, rewound, was_at);
             if (reader == 0 || reader == 1) {
                 Net::GameLink::ApplyInput(r.inputs[reader], data, count);
             }

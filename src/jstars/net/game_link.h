@@ -52,9 +52,25 @@ class RequestSource;
 //                                  (jstars/net/det_time.h); JSTARS_NETPLAY_DET_TIME_US = period (33333)
 // Turns on the frame clock. Every gameplay frame waits for both players'
 // inputs; this PC's pad 1 drives this player's fighter, the other PC's pad drives the other one.
+//
+// Session replay + event log (jstars/net/session_trace.h, replay_file.h):
+//   JSTARS_REPLAY_RECORD=1         record replay.jrp + events.jsonl in <user>/jstars/sessions/<session id>-<side>
+//                                  (the tester profile sets it; offline play records too when it is set by hand)
+//   JSTARS_REPLAY=<replay.jrp>     the replay player: runs the game offline with the recorded switches and the
+//                                  recorded inputs of both players, compares the recorded checksums and writes
+//                                  JSTARS_REPLAY_RESULT (default <replay>.result.json); JSTARS_REPLAY_STOP=1 ends at
+//                                  the first mismatch; JSTARS_REPLAY_EXIT_S=N closes the game N s after the end
 namespace JStars::Net::GameLink {
 
 bool Enabled();
+
+/// Process start (main(), before the game mode and the netplay defaults are read): JSTARS_REPLAY=<file> reads the
+/// replay and sets the recorded switches (JSTARS_NETPLAY=replay). False without JSTARS_REPLAY.
+bool ApplyReplayEnv();
+
+/// Offline recording (JSTARS_REPLAY_RECORD=1, no JSTARS_NETPLAY): every pad read when netplay is off.
+bool OfflineRecordOn();
+void OnOfflinePadRead(int player, bool boundary, Libraries::Pad::OrbisPadData* data, int count);
 
 /// Called by scePadRead after the real read. `player` is the pad's player index (0 = pad 1),
 /// -1 if unknown. `boundary` is true for the first read of a gameplay frame. Rewrites the samples
@@ -105,5 +121,14 @@ void OnResimRun(Netcore::Frame frame, bool resim, bool predicting);
 /// frame-paced audio step (audio_gate.h; re-runs consume their budget muted) and, on first runs, the host effects
 /// held during re-runs (host_effects.h).
 void OnResimAudio(Netcore::Frame frame, bool resim, bool predicting, int reader);
+
+/// Resim mode, session replay: every run handed to the guest (first runs and re-runs; `rewound` = the first re-run
+/// of a rewind from `was_at`), `reader` = whose pad this frame's read is.
+void TraceRun(Netcore::Frame frame, const Netcore::InputFrame& in, bool resim, int reader, bool rewound,
+              Netcore::Frame was_at);
+/// Time the boundary hook spent inside a boundary (`waited` = for the other PC): not a hitch.
+void NoteHeld(s64 us, bool waited);
+/// A phase line for the event log and the replay (prediction on / draining / lockstep).
+void TraceNote(const char* ev, const std::string& text);
 
 } // namespace JStars::Net::GameLink

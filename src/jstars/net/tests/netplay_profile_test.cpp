@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
         CHECK(Find(td, "JSTARS_NETPLAY_END_EXIT_S") == "8", "tester close after end");
         CHECK(Find(td, "JSTARS_NETPLAY_DET_VOICE") == "1", "tester voice-line agreement");
         CHECK(Find(td, "JSTARS_NETPLAY_DET_AUDIO") == "0", "tester frame-paced audio off");
+        CHECK(Find(td, "JSTARS_REPLAY_RECORD") == "1", "tester session replay recorded");
         CHECK(Find(td, "JSTARS_NETPLAY_PROFILE") == "<unset>", "profile var itself not re-set");
         t.v["JSTARS_NETPLAY_WINDOW"] = "4";
         t.v["JSTARS_NETPLAY_DET_TIME"] = "0";

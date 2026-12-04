@@ -477,9 +477,10 @@ bool ResimArbiterWanted(const char* netplay, const char* window, const char* res
         (resim_gpu != nullptr && resim_gpu[0] == '0') || fightstate == nullptr || *fightstate == '\0') {
         return false;
     }
-    // The roles GameLink::ParseOptions accepts; anything else leaves netplay off there.
+    // The roles GameLink::ParseOptions accepts (the session replay player too: same run as the recording);
+    // anything else leaves netplay off there.
     const std::string_view np(netplay);
-    return np == "host" || (np.size() > 5 && (np.substr(0, 5) == "host:" || np.substr(0, 5) == "join:"));
+    return np == "host" || np == "replay" || (np.size() > 5 && (np.substr(0, 5) == "host:" || np.substr(0, 5) == "join:"));
 }
 
 bool GuestArbiterRequested() {
