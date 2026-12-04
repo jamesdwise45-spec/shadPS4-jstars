@@ -92,6 +92,13 @@ inline std::string BlockedText()
     return std::string("Windows Firewall is blocking J-Stars, so the other player probably can't reach you. ") + kFixSteps;
 }
 
+// The lobby's notice after the player chose Back in the blocked dialog (the game reopens at the lobby; <= 200 bytes).
+inline const char* BackReason()
+{
+    return "The match was not started: Windows Firewall is blocking J-Stars. Allow shadps4.exe (Private and Public) "
+           "in 'Allow an app through Windows Firewall', then try again.";
+}
+
 // A link that failed with "Could not reach the other player" while a block rule exists: name the firewall as the
 // likely cause instead of the join-code / router advice. Other texts are left alone.
 inline std::string WithBlockHint(const std::string& text, bool blocked)

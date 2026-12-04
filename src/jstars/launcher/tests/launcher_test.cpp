@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -167,6 +168,26 @@ int main(int argc, char** argv) {
               "a look-alike of the local test Worker is refused");
         CHECK(ParseSettings(R"({"signal_url":"http://127.0.0.1:8787"})").signal_url == "http://127.0.0.1:8787",
               "the local test Worker is kept");
+        // the release's lobby server (release_defaults.json beside the exe, filled in by the packager)
+        CHECK(ReleaseSignalUrl(R"({"signal_url":"https://meet.example.workers.dev"})") == "https://meet.example.workers.dev",
+              "release default read");
+        CHECK(ReleaseSignalUrl(R"({"signal_url":""})").empty() && ReleaseSignalUrl("").empty() &&
+                  ReleaseSignalUrl("{oops").empty(), "source-tree file (empty) / missing / bad: none");
+        CHECK(ReleaseSignalUrl(R"({"signal_url":"http://127.0.0.1.evil.example"})").empty(), "release default checked too");
+        Settings rel;
+        rel.release_signal_url = "https://release.example.workers.dev";
+        CHECK(EffectiveSignalUrl(rel) == rel.release_signal_url, "empty launcher.json value: the release's");
+        rel.signal_url = "http://127.0.0.1:8787";
+        CHECK(EffectiveSignalUrl(rel) == "http://127.0.0.1:8787", "the player's own wins");
+        rel.signal_url.clear();
+        CHECK(DumpSettings(rel).find("release.example") == std::string::npos, "the release's never goes into launcher.json");
+        CHECK(ParseSettings(DumpSettings(rel)).release_signal_url.empty(), "and is not read back from it");
+        {
+            std::ifstream tree(std::filesystem::path(__FILE__).parent_path().parent_path() / "release_defaults.json");
+            std::string t((std::istreambuf_iterator<char>(tree)), std::istreambuf_iterator<char>());
+            CHECK(!t.empty() && ReleaseSignalUrl(t).empty() && t.find("signal_url") != std::string::npos,
+                  "source tree: release_defaults.json present and empty");
+        }
         const Settings lob_back = ParseSettings(DumpSettings(lob, ps));
         CHECK(lob_back.signal_url == lob.signal_url && lob_back.install_id == lob.install_id, "lobby keys round trip");
     }
@@ -242,6 +263,8 @@ int main(int argc, char** argv) {
         fm.FirewallBlocked();
         fm.Feed(Input::Left);
         CHECK(fm.Feed(Input::Confirm) == Action::LinkAnyway, "Try anyway");
+        const std::string br = F::BackReason();
+        CHECK(br.size() <= 200 && br.find("Windows Firewall") != std::string::npos, "Back reason fits the lobby notice");
         std::string t = F::PromptText();
         CHECK(t.find("Allow") != std::string::npos && t.find("ollback") == std::string::npos, "prompt text");
     }

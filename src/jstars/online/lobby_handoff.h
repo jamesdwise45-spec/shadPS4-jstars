@@ -183,6 +183,33 @@ inline bool handoff_from_room(const Room& r, const std::string& build, Handoff* 
     return true;
 }
 
+// The launcher will not start this side of a linked session (the player went back): tell the Worker at once, so the
+// other PC's ladder sees `bye` and its player is told the other player left (LOBBY_ROOMS_API "Signalling":
+// POST /v1/s/<sid>/<role>/bye {nonce}). Proof is the session nonce from the hand-off. False when the link is unusable.
+inline bool req_bye(const Handoff& link, Request* out)
+{
+    if (link.kind != HandoffKind::Link || !is_hex(link.sid, 32) || !is_hex(link.nonce, 16)) return false;
+    Json::Value b = Json::Value::object();
+    b.set("nonce", Json::Value::string(link.nonce));
+    *out = Request{"POST", "/v1/s/" + link.sid + "/" + (link.host ? "host" : "join") + "/bye", Json::dump(b)};
+    return true;
+}
+
+// Back to the in-game lobby instead of a linked session (the launcher's own decision, e.g. the firewall dialog's Back):
+// the same as a "return" hand-off from the linked game, with the reason shown once in the lobby. No rematch: the other
+// player was told this side left.
+inline Handoff back_to_lobby(const Handoff& link, const std::string& reason)
+{
+    Handoff h;
+    h.kind = HandoffKind::Return;
+    h.launch_id = link.launch_id;
+    h.made_ms = link.made_ms;
+    h.mode = link.mode;
+    h.build = link.build;
+    h.reason = utf8_cut(reason, 200);
+    return h;
+}
+
 } // namespace JStars::Online::Lobby
 
 #endif

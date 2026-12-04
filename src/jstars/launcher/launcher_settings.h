@@ -39,7 +39,21 @@ struct Settings {
     std::string signal_url;
     // Anonymous install id for the meeting Worker (32 lower-case hex, made once; not a secret, never shown).
     std::string install_id;
+    // The release's lobby server, from release_defaults.json beside shadps4.exe (filled in by the packager). Used when
+    // signal_url is empty; never written to launcher.json, so the next release's URL takes over.
+    std::string release_signal_url;
 };
+
+/// The file beside shadps4.exe that the packager fills in: { "signal_url": "https://..." }. Empty in the source tree.
+inline constexpr const char* kReleaseDefaultsFile = "release_defaults.json";
+
+/// The lobby server from release_defaults.json text ("" when missing, unreadable or not an accepted address).
+std::string ReleaseSignalUrl(std::string_view text);
+
+/// The lobby server the launcher uses: the player's own (launcher.json) if set, else the release's.
+inline const std::string& EffectiveSignalUrl(const Settings& s) {
+    return s.signal_url.empty() ? s.release_signal_url : s.signal_url;
+}
 
 /// Reads launcher.json text. Missing or bad values take their defaults; `note` (optional) says what
 /// could not be read ("" when all was fine).

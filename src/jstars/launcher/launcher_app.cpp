@@ -43,6 +43,7 @@
 #include <vector>
 
 #include <SDL3/SDL.h>
+#include <httplib.h>
 #include <imgui.h>
 #include <nlohmann/json.hpp>
 #include <stb_image.h>
@@ -680,6 +681,7 @@ private:
     void WatchHandoff();     // a game that wrote its hand-off but does not end is ended by PID (LOBBY_REVIEW F9)
     void ClearStaleHandoffs();
     void PollFirewallPrime(); // the firewall prompt before a linked relaunch (firewall_prime.h)
+    void SendBye(const JStars::Online::Lobby::Handoff& link); // tells the Worker this side will not come
     Session::NetplayProfile NetplayProfileFor(Session::NetplayProfile::Role role) const;
     void WatchGame();
     void PollLink();
@@ -787,6 +789,11 @@ void App::LoadState(const char* argv0) {
     if (!note.empty()) {
         LOG_WARNING(Frontend, "jstars launcher: {}", note);
     }
+    // the release's lobby server, beside the exe (the packager fills it in; empty in the source tree)
+    s.release_signal_url =
+        ReleaseSignalUrl(ReadText(exe_.parent_path() / kReleaseDefaultsFile).value_or(std::string()));
+    LOG_INFO(Frontend, "jstars launcher: lobby server: {}",
+             !s.signal_url.empty() ? "launcher.json" : !s.release_signal_url.empty() ? "release default" : "none");
     bool folder_gone = false;
     if (!s.game_dir.empty() && !Exists(FromUtf8(s.game_dir) / "eboot.bin")) {
         s.game_dir.clear();
@@ -1083,8 +1090,16 @@ void App::Handle(Action a) {
         }
         break;
     case Action::LinkBack:
-        prime_handoff_.reset();
-        LOG_INFO(Frontend, "jstars launcher: firewall block rule present; the player went back");
+        if (prime_handoff_) {
+            // the other player is told at once (bye), and this player goes back to the in-game lobby
+            const JStars::Online::Lobby::Handoff link = *prime_handoff_;
+            prime_handoff_.reset();
+            LOG_INFO(Frontend, "jstars launcher: firewall block rule present; the player went back");
+            SendBye(link);
+            const JStars::Online::Lobby::Handoff back =
+                JStars::Online::Lobby::back_to_lobby(link, Firewall::BackReason());
+            StartGame(Session::NetplayProfile::Role::Off, &back);
+        }
         break;
     case Action::RunDoctor:
         StartDoctor();
@@ -1461,8 +1476,8 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
         netplay_env.emplace_back(JStars::Net::Profile::kProfileVar, std::string());
     }
     // the meeting Worker for the lobby (rooms) and the connection ladder; the install id when launcher.json has one
-    if (!s.signal_url.empty()) {
-        netplay_env.emplace_back(JStars::Online::Lobby::kEnvSignal, s.signal_url);
+    if (const std::string& url = EffectiveSignalUrl(s); !url.empty()) {
+        netplay_env.emplace_back(JStars::Online::Lobby::kEnvSignal, url);
     }
     if (!s.install_id.empty()) {
         netplay_env.emplace_back("JSTARS_INSTALL_ID", s.install_id);
@@ -1698,6 +1713,26 @@ bool App::TakeLobbyHandoff() {
         StartGame(Role::Off, &h);
     }
     return game_ != nullptr;
+}
+
+void App::SendBye(const JStars::Online::Lobby::Handoff& link) {
+    JStars::Online::Lobby::Request req;
+    // the launcher's own Worker (launcher.json or the release's), never one from the hand-off
+    const std::string base = EffectiveSignalUrl(model_->GetSettings());
+    if (base.empty() || !JStars::Online::Lobby::req_bye(link, &req)) {
+        LOG_WARNING(Frontend, "jstars launcher: no bye sent (no lobby server or no session)");
+        return;
+    }
+    // a short background call: the relaunch does not wait for it
+    std::thread([base, req] {
+        httplib::Client cli(base);
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(5, 0);
+        cli.set_write_timeout(5, 0);
+        const httplib::Headers headers{{"User-Agent", "jstars-launcher/1"}};
+        const auto res = cli.Post(req.path, headers, req.body, "application/json");
+        LOG_INFO(Frontend, "jstars launcher: bye sent ({})", res ? std::to_string(res->status) : "no answer");
+    }).detach();
 }
 
 void App::PollFirewallPrime() {

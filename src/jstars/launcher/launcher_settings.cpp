@@ -116,6 +116,11 @@ Settings ParseSettings(std::string_view text, std::string* note_out) {
     return s;
 }
 
+std::string ReleaseSignalUrl(std::string_view text) {
+    const Settings s = ParseSettings(text); // same reader, same address check
+    return s.signal_url;
+}
+
 std::string DumpSettings(const Settings& s, std::string_view previous) {
     json j = ParseObject(previous, nullptr);
     j["schema"] = 1;

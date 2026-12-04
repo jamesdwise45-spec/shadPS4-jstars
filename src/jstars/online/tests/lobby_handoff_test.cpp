@@ -145,6 +145,38 @@ int main()
         CHECK(parse_handoff(handoff_json(ret), kLaunch, kNow, &rb).empty() && rb.reason == std::string(199, 'a'));
     }
 
+    // ---- Back from the launcher's firewall dialog: bye for the other player, then the lobby ----
+    {
+        Handoff link;
+        link.kind = HandoffKind::Link;
+        link.launch_id = kLaunch;
+        link.made_ms = kNow;
+        link.host = false;
+        link.nonce = kNonce;
+        link.sid = kSid;
+        link.room = "3f9a1c0b7d2e";
+        link.mode = Mode::Enhanced;
+        Request rq;
+        CHECK(req_bye(link, &rq) && rq.method == "POST" && rq.path == std::string("/v1/s/") + kSid + "/join/bye");
+        Json::Value b;
+        CHECK(Json::parse(rq.body, b) && b.get_str("nonce") == kNonce && b.find("token") == nullptr);
+        link.host = true;
+        CHECK(req_bye(link, &rq) && rq.path == std::string("/v1/s/") + kSid + "/host/bye");
+        Handoff bad = link;
+        bad.sid = "../rooms";
+        CHECK(!req_bye(bad, &rq));                      // never a path from a bad id
+        bad = link;
+        bad.kind = HandoffKind::Return;
+        CHECK(!req_bye(bad, &rq));
+        const Handoff back = back_to_lobby(link, "Windows Firewall is blocking J-Stars.");
+        CHECK(back.kind == HandoffKind::Return && back.mode == Mode::Enhanced && !back.rematch && back.nonce.empty());
+        const auto env = handoff_env(back);
+        CHECK(env_of(env, "JSTARS_HUB") == "1" && env_of(env, kEnvLobbyOpen) == "1" &&
+              env_of(env, kEnvLobbyReason) == "Windows Firewall is blocking J-Stars.");
+        CHECK(env_of(env, "JSTARS_NETPLAY").empty() && env_of(env, kEnvNonce).empty() && env_of(env, kEnvLobbyRematch).empty());
+        CHECK(back_to_lobby(link, std::string(300, 'x')).reason.size() == 200);
+    }
+
     // ---- utf8_cut ----
     CHECK(utf8_cut("abc", 5) == "abc" && utf8_cut("abc", 2) == "ab");
     CHECK(utf8_cut("a\xC3\xA9", 2) == "a" && utf8_cut("a\xC3\xA9", 3) == "a\xC3\xA9");
