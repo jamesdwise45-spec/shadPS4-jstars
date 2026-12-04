@@ -648,8 +648,8 @@ void Model::BuildOnlineRow(RowView& r) const {
             r.desc = !typed_ip_.empty() && !Session::IsIpv4(typed_ip_)
                          ? "That is not an address like 203.0.113.25. Check it."
                          : "Type the address your friend can reach, for example your internet "
-                           "address after you forwarded the port on your router. Left / Right "
-                           "picks a found address.";
+                           "address after you forwarded the port on your router (a \"what is my "
+                           "IP\" web search shows it). Left / Right picks a found address.";
         } else {
             const auto& a = addresses_[static_cast<size_t>(address_)];
             r.value = a.label;
@@ -681,7 +681,8 @@ void Model::BuildOnlineRow(RowView& r) const {
         r.label = "Port";
         r.value = PortText() + " (UDP)";
         r.desc = "Over the internet without Tailscale or ZeroTier, forward UDP port " + PortText() +
-                 " on your router to this PC. Only the host needs to.";
+                 " on your router to this PC. Only the host needs to. If Windows Firewall asks "
+                 "about shadps4.exe, choose Allow.";
         break;
     case RowId::StartHosting:
         r.label = "Start hosting";
@@ -793,7 +794,8 @@ View Model::BuildView() const {
             v.body = "Your join code: " + host_code_ + " . Send it to your friend (copy it into a "
                      "chat). It holds your address and port (UDP " + PortText() + "), so only "
                      "send it to the friend you play with. Leave the game running: the match "
-                     "starts when your friend connects.";
+                     "starts when your friend connects. If your friend cannot connect, check "
+                     "the port forward (or the VPN) and that Windows Firewall allows shadps4.exe.";
         }
         break;
     case Page::Joining:
