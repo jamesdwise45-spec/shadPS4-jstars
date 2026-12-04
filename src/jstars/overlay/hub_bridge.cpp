@@ -54,6 +54,7 @@ struct State {
     int touch_held = 0;
     int reads = 0;
     bool auto_open_done = false;
+    bool refused_logged = false; // "not opened during an online match", once
     u32 prev = 0;
     std::array<int, kMap.size()> held{};
     std::vector<Input> queue;
@@ -71,6 +72,16 @@ bool LoadEnabled() {
 State& Get() {
     static State state;
     return state;
+}
+
+// A linked online match (JSTARS_NETPLAY set): the hub never opens over the fight. While it is open the game gets a
+// neutral pad, so the other player would fight a standing opponent (tester walkthrough 2026-12-04, item 8).
+bool InOnlineMatch() {
+    static const bool linked = [] {
+        const char* v = std::getenv("JSTARS_NETPLAY");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return linked;
 }
 
 } // namespace
@@ -109,6 +120,11 @@ bool OnPadRead(u32 raw_buttons) {
     }
 
     const u32 touch = static_cast<u32>(OrbisPadButtonDataOffset::TouchPad);
+    if (s.reads == 0) {
+        // a warning, so it reaches the log file at once: tells a game stuck before its first pad read from a hub
+        // that did not open (lobby pair 20261204-173116: a lobby game killed after 95 s left no hub line)
+        LOG_WARNING(Lib_Pad, "jstars hub: first pad read{}", LobbyController::AutoOpen() ? " (the lobby opens in 1 s)" : "");
+    }
     // After a "return" relaunch (INGAME_LOBBY_DESIGN 1b) the hub opens once by itself, at the lobby home.
     if (!s.open && !s.auto_open_done && ++s.reads >= kAutoOpenReads) {
         s.auto_open_done = true;
@@ -117,7 +133,7 @@ bool OnPadRead(u32 raw_buttons) {
             s.wait_release = true;
             s.held.fill(0);
             s.queue.clear();
-            LOG_INFO(Lib_Pad, "jstars hub: opened for the lobby (JSTARS_LOBBY_OPEN)");
+            LOG_WARNING(Lib_Pad, "jstars hub: opened for the lobby (JSTARS_LOBBY_OPEN)");
             return true;
         }
     }
@@ -125,6 +141,15 @@ bool OnPadRead(u32 raw_buttons) {
         s.touch_held = (raw_buttons & touch) ? s.touch_held + 1 : 0;
         const bool key = s.open_requested;
         s.open_requested = false;
+        if ((s.touch_held >= kOpenHoldReads || key) && InOnlineMatch()) {
+            s.touch_held = 0;   // not during an online match: the press stays the game's
+            if (!s.refused_logged) {
+                s.refused_logged = true;
+                LOG_INFO(Lib_Pad, "jstars hub: not opened during an online match ({})", key ? "F2" : "touchpad");
+            }
+            s.prev = raw_buttons;
+            return false;
+        }
         if (s.touch_held >= kOpenHoldReads || key) {
             s.touch_held = 0;
             s.open = true;
