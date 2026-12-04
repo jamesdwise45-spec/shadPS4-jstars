@@ -111,6 +111,23 @@ bool NetplayRole(const char* value) {
     return v == "host" || (v.size() > 5 && (v.substr(0, 5) == "host:" || v.substr(0, 5) == "join:"));
 }
 
+int PadUsers(const char* netplay, const char* pad_users, bool* with_pads) {
+    int users = 1;
+    if (Set(pad_users)) {
+        char* end = nullptr;
+        const long v = std::strtol(pad_users, &end, 10);
+        if (end != pad_users) {
+            users = static_cast<int>(v < 1 ? 1 : v > 4 ? 4 : v);
+        }
+    }
+    const bool link = NetplayRole(netplay);
+    const bool replay = Set(netplay) && std::string_view(netplay) == "replay";
+    if (with_pads != nullptr) {
+        *with_pads = link || replay;
+    }
+    return link && users < 2 ? 2 : users;
+}
+
 bool TesterActive(const GetEnvFn& get) {
     const char* p = get ? get(kProfileVar) : nullptr;
     return Set(p) && std::string_view(p) == kTesterName;

@@ -54,10 +54,10 @@
 #include "jstars/net/session_trace.h"
 #include "jstars/net/state_sync.h"
 #include "jstars/net/udp_transport.h"
-#include "jstars/netcore/hash.h"
 #include "jstars/net/traversal/connect.h"
 #include "jstars/net/traversal/ladder_code.h"
 #include "jstars/net/traversal/signal.h"
+#include "jstars/netcore/hash.h"
 #include "jstars/mode/mode.h"
 #include "jstars/resim/resim_driver.h"
 #include "jstars/resim/rewind_common.h"
@@ -121,17 +121,6 @@ struct Options {
     int save_gap = 0;       // JSTARS_NETPLAY_SAVE_GAP: sparse_max_gap (0 = netcore 4; 1 = save every predicted frame)
     bool rx_thread = false; // JSTARS_NETPLAY_RX_THREAD: receive thread stamps each packet on arrival
     bool suggest = false;   // JSTARS_NETPLAY_SUGGEST: send new presses between boundaries as provisional input
-    int desync_items = 0;        // JSTARS_NETPLAY_DESYNC_ITEMS: fight_items.csv ring (frames) for a desync; 0 = off
-    // Session replay + event log (session_trace.h): JSTARS_REPLAY_RECORD=1 (the tester profile sets it).
-    bool record = false;
-    int check_every = 60;        // JSTARS_REPLAY_CHECK_EVERY
-    u32 flush_frames = 60;       // JSTARS_REPLAY_FLUSH_FRAMES
-    u64 events_max_kb = 2048;    // JSTARS_EVENTS_MAX_KB
-    // Replay player: JSTARS_NETPLAY=replay (set at process start from JSTARS_REPLAY=<file>, ApplyReplayEnv).
-    bool replay = false;
-    std::string replay_path;
-    bool replay_stop = false;    // JSTARS_REPLAY_STOP=1: end at the first mismatch
-    int replay_exit_s = 5;       // JSTARS_REPLAY_EXIT_S: close the game this long after the replay ended (0 = stay)
     // Connection ladder (traversal/connect.h): online games find their path before the handshake. JSTARS_NETPLAY_LADDER=0
     // turns it off (then the join code holds one address, as before).
     bool ladder = false;
@@ -143,6 +132,17 @@ struct Options {
     bool port_map = true;        // JSTARS_NETPLAY_PORT_MAP=0: no router port mapping while hosting
     std::string status_file;     // JSTARS_NETPLAY_STATUS_FILE (default: net_status.txt next to the join code)
     std::string events_file;     // JSTARS_NETPLAY_EVENTS_FILE: one JSON line about the chosen path ("" = none)
+    int desync_items = 0;        // JSTARS_NETPLAY_DESYNC_ITEMS: fight_items.csv ring (frames) for a desync; 0 = off
+    // Session replay + event log (session_trace.h): JSTARS_REPLAY_RECORD=1 (the tester profile sets it).
+    bool record = false;
+    int check_every = 60;        // JSTARS_REPLAY_CHECK_EVERY
+    u32 flush_frames = 60;       // JSTARS_REPLAY_FLUSH_FRAMES
+    u64 events_max_kb = 2048;    // JSTARS_EVENTS_MAX_KB
+    // Replay player: JSTARS_NETPLAY=replay (set at process start from JSTARS_REPLAY=<file>, ApplyReplayEnv).
+    bool replay = false;
+    std::string replay_path;
+    bool replay_stop = false;    // JSTARS_REPLAY_STOP=1: end at the first mismatch
+    int replay_exit_s = 5;       // JSTARS_REPLAY_EXIT_S: close the game this long after the replay ended (0 = stay)
 };
 
 constexpr s64 kWaitTimeoutUs = 2000; // event wait: wake at least this often (sends, timeouts, the load gate)
@@ -299,28 +299,6 @@ void ParseTesterOptions(Options& o) {
     o.tester = Profile::TesterActive([](const char* n) -> const char* { return std::getenv(n); });
 }
 
-long EnvLong(const char* name, long fallback, long lo, long hi) {
-    const char* v = std::getenv(name);
-    if (v == nullptr || *v == '\0') {
-        return fallback;
-    }
-    char* end = nullptr;
-    const long x = std::strtol(v, &end, 10);
-    return end == v ? fallback : std::clamp(x, lo, hi);
-}
-
-// Session replay + event log switches (session_trace.h) and the replay player's.
-void ParseTraceOptions(Options& o) {
-    const char* r = std::getenv("JSTARS_REPLAY_RECORD");
-    o.record = r != nullptr && r[0] == '1' && !o.replay;
-    o.check_every = int(EnvLong("JSTARS_REPLAY_CHECK_EVERY", 60, 1, 100000));
-    o.flush_frames = u32(EnvLong("JSTARS_REPLAY_FLUSH_FRAMES", 60, 1, 100000));
-    o.events_max_kb = u64(EnvLong("JSTARS_EVENTS_MAX_KB", 2048, 16, 1 << 20));
-    const char* st = std::getenv("JSTARS_REPLAY_STOP");
-    o.replay_stop = st != nullptr && st[0] == '1';
-    o.replay_exit_s = int(EnvLong("JSTARS_REPLAY_EXIT_S", 5, 0, 3600));
-}
-
 std::string EnvText(const char* n) {
     const char* v = std::getenv(n);
     return v != nullptr ? std::string(v) : std::string();
@@ -328,7 +306,7 @@ std::string EnvText(const char* n) {
 
 // The connection ladder's switches (online only).
 void ParseLadderOptions(Options& o) {
-    o.ladder = o.online && EnvText("JSTARS_NETPLAY_LADDER") != "0";
+    o.ladder = o.online && !o.replay && EnvText("JSTARS_NETPLAY_LADDER") != "0";
     if (const std::string v = EnvText("JSTARS_NETPLAY_NONCE"); !v.empty()) {
         char* end = nullptr;
         const u64 n = std::strtoull(v.c_str(), &end, 16);
@@ -351,6 +329,28 @@ void ParseLadderOptions(Options& o) {
         o.status_file = (std::filesystem::path(o.code_file).parent_path() / "net_status.txt").string();
     }
     o.events_file = EnvText("JSTARS_NETPLAY_EVENTS_FILE");
+}
+
+long EnvLong(const char* name, long fallback, long lo, long hi) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') {
+        return fallback;
+    }
+    char* end = nullptr;
+    const long x = std::strtol(v, &end, 10);
+    return end == v ? fallback : std::clamp(x, lo, hi);
+}
+
+// Session replay + event log switches (session_trace.h) and the replay player's.
+void ParseTraceOptions(Options& o) {
+    const char* r = std::getenv("JSTARS_REPLAY_RECORD");
+    o.record = r != nullptr && r[0] == '1' && !o.replay;
+    o.check_every = int(EnvLong("JSTARS_REPLAY_CHECK_EVERY", 60, 1, 100000));
+    o.flush_frames = u32(EnvLong("JSTARS_REPLAY_FLUSH_FRAMES", 60, 1, 100000));
+    o.events_max_kb = u64(EnvLong("JSTARS_EVENTS_MAX_KB", 2048, 16, 1 << 20));
+    const char* st = std::getenv("JSTARS_REPLAY_STOP");
+    o.replay_stop = st != nullptr && st[0] == '1';
+    o.replay_exit_s = int(EnvLong("JSTARS_REPLAY_EXIT_S", 5, 0, 3600));
 }
 
 Options ParseOptions() {
