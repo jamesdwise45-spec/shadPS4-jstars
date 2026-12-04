@@ -24,6 +24,7 @@
 #include "jstars/frame_clock.h"
 #include "jstars/latency_probe.h"
 #include "jstars/m0/m0.h"
+#include "jstars/net/glue/autostart_glue.h"
 #include "jstars/telemetry.h"
 #include "video_core/renderdoc.h"
 
@@ -376,7 +377,10 @@ void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num) {
             std::optional<double> watched;
             if (seg.gate.kind == Core::GateKind::When) {
                 double v = 0;
-                if (JStars::M0::ReadWatchValue(seg.gate.spec, seg.gate.type, &v)) {
+                const std::string_view prefix = Core::kScreenSpecPrefix;
+                if (seg.gate.spec.compare(0, prefix.size(), prefix) == 0) {
+                    watched = JStars::Net::AutostartGlue::ScreenValue(seg.gate.spec.substr(prefix.size()));
+                } else if (JStars::M0::ReadWatchValue(seg.gate.spec, seg.gate.type, &v)) {
                     watched = v;
                 }
             }

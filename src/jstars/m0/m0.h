@@ -78,7 +78,8 @@ enum class Wait : u8 {
 extern std::atomic<bool> g_probes_on;
 // Guest file reads so far (always counted; the pad script's "quiet" gate watches it).
 extern std::atomic<u64> g_file_reads;
-// Reads the guest value at `spec` (ResolveSpec syntax) as `type` (u8|u16|u32|s32|f32). False if the
+// Reads the guest value at `spec` (ResolveSpec syntax) as `type` (u8|u16|u32|s32|f32, or eoff: a u64 pointer as an
+// offset into eboot.bin, -1 when it points elsewhere). False if the
 // spec does not resolve (a null pointer on the way, unknown module).
 bool ReadWatchValue(const std::string& spec, const std::string& type, double* out);
 

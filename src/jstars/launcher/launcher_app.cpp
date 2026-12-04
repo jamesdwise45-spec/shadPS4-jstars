@@ -66,6 +66,7 @@
 #include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
 #include "jstars/net/netplay_profile.h"
+#include "jstars/online/session_save.h"
 #include "jstars/mode/mode.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_painter.h"
@@ -767,6 +768,8 @@ void App::LoadState(const char* argv0) {
     settings_path_ = user_ / "jstars" / "launcher.json";
     std::error_code ec;
     fs::create_directories(user_ / "jstars", ec);
+    // a linked session's save copy (and any stash) never outlives the launcher that made it (session_save.h)
+    JStars::Online::SessionSave::CleanUp(user_ / "jstars" / "session_save", user_ / "jstars" / "sessions");
     if (const char* v = std::getenv("JSTARS_ART_DIR"); v != nullptr && *v != '\0') {
         art_dir_ = fs::path(v);
         art_env_ = true;
@@ -1417,6 +1420,13 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     session_.record_perf = s.record_perf;
     session_.mode = Mode::Key(s.mode);
     session_.netplay = role == Role::Host ? "host" : role == Role::Join ? "join" : "";
+    // the shared save of a linked session (session_save.h): the lobby game that just ended left the host's save in
+    // its session folder; a linked start runs on a copy of it, every other start removes the copy
+    std::string save_note;
+    const fs::path save_root = JStars::Online::SessionSave::PrepareRoot(
+        session_dir_, user_ / "jstars" / "session_save", root_ / "user" / "minimal_save", role != Role::Off,
+        &save_note);
+    LOG_INFO(Frontend, "jstars launcher: save: {}", save_note);
     session_dir_ = sessions / Session::Stamp(session_.started);
     std::error_code ec;
     fs::create_directories(session_dir_, ec);
@@ -1496,6 +1506,8 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
             netplay_env.emplace_back(k, std::string());
         }
     }
+    // the linked session's shared save (session_save.h)
+    netplay_env.emplace_back(JStars::Online::SessionSave::kEnvSaveRoot, save_root.empty() ? "" : Utf8(save_root));
     for (const auto& [key, value] : netplay_env) {
         if (value.empty()) {
             SDL_UnsetEnvironmentVariable(env, key.c_str());
@@ -1765,6 +1777,11 @@ void App::PollFirewallPrime() {
 }
 
 void App::OnGameExit(int code) {
+    {
+        // the linked game's save copy goes with it (a lobby relaunch rebuilds it from the stash in StartGame)
+        std::error_code ec;
+        fs::remove_all(user_ / "jstars" / "session_save", ec);
+    }
     session_.ended = Session::Clock::now();
     session_.exit_code = code;
     const int logs = Session::CollectLogs(Common::FS::GetUserPath(Common::FS::PathType::LogDir),

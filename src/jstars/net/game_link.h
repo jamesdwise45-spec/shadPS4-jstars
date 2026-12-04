@@ -78,6 +78,11 @@ void OnPadRead(int player, bool boundary, Libraries::Pad::OrbisPadData* data, in
 /// "Delay-based - delay 2 - 34 ms - sync OK" while linked, empty otherwise.
 std::string StatusLine();
 
+/// The local player leaves the linked session (lobby: Circle held on the "Connecting..." cover, the post-match
+/// "Return to main menu", the autostart's cap): tells the other PC and ends here, as closing the window does, but the
+/// game keeps running until the end path closes it. False when no link is running (nothing to tell). Any thread.
+bool Leave();
+
 /// The game is closing (window closed): a running match is ended with a notice to the other PC, and this side's
 /// session files are written if the match end did not write them yet. No-op without JSTARS_NETPLAY.
 void OnExit();

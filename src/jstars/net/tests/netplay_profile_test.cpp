@@ -181,6 +181,32 @@ int main(int argc, char** argv) {
         const std::string why = ConfigDifferenceText(base, enh);
         CHECK(why.find("game mode differs (theirs enhanced, yours base)") != std::string::npos, "mode text: %s",
               why.c_str());
+        CHECK(base.find(" auto=") == std::string::npos, "no autostart field unless set (old digests unchanged)");
+        {
+            FakeEnv ae = e;
+            ae.v["JSTARS_NETPLAY_AUTOSTART"] = "charsel";
+            const std::string as_text = Profile::ConfigText(ae.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
+            std::printf("  config text with autostart (%zu bytes)\n", as_text.size());
+            // one word, last: everything before it is the base text unchanged (a cut tail loses only this word;
+            // the digest covers the whole text, so the link is still refused)
+            CHECK(as_text == base + " auto=charsel", "autostart word appended: %s", as_text.c_str());
+            CHECK(Profile::Fnv64(as_text) != Profile::Fnv64(base), "autostart changes the digest");
+            CHECK(ConfigDifferenceText(base, as_text).find("menu autostart") != std::string::npos,
+                  "autostart on one side only is named: %s", ConfigDifferenceText(base, as_text).c_str());
+            ae.v["JSTARS_NETPLAY_AUTOSTART_PROBE"] = "0";
+            const std::string tl = Profile::ConfigText(ae.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
+            CHECK(tl == base + " auto=charsel.timeline", "timeline route: %s", tl.c_str());
+            ae.v["JSTARS_NETPLAY_AUTOSTART_MOVIE"] = "1";
+            const std::string mv = Profile::ConfigText(ae.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
+            CHECK(mv == base + " auto=charsel.timeline.movie", "movie kept: %s", mv.c_str());
+            ae.v.erase("JSTARS_NETPLAY_AUTOSTART_MOVIE");
+            ae.v.erase("JSTARS_NETPLAY_AUTOSTART_PROBE");
+            ae.v["JSTARS_MENU_PROBE"] = "menu=X:u32:==:1";
+            const std::string mp = Profile::ConfigText(ae.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
+            CHECK(mp.find(" auto=charsel.probe-") != std::string::npos &&
+                      Profile::Fnv64(mp) != Profile::Fnv64(as_text),
+                  "custom probe digested: %s", mp.c_str());
+        }
         FakeEnv w = e;
         w.v["JSTARS_NETPLAY_WINDOW"] = "4";
         const std::string w4 = Profile::ConfigText(w.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");

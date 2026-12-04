@@ -9,6 +9,7 @@
 
 #include "common/logging/log.h"
 #include "imgui/imgui_layer.h"
+#include "jstars/net/glue/autostart_glue.h"
 #include "jstars/net/netplay_profile.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_bridge.h"
@@ -25,12 +26,14 @@ class HubLayer final : public ImGui::Layer {
 public:
     void Draw() override;
     bool ShouldKeepDrawing() override {
-        return Bridge::IsOpen() || HubPainter::StatusVisible();
+        return Bridge::IsOpen() || HubPainter::StatusVisible() || cover_up_ || Net::AutostartGlue::MaskingLocalPad();
     }
 
 private:
+    bool PaintCover();
     std::deque<std::string> recent_;
     bool was_open_ = false;
+    bool cover_up_ = false;
 };
 
 HubLayer g_layer;
@@ -57,7 +60,55 @@ void PaintPlainStatus() {
     dl->AddText(at, st.warn ? IM_COL32(255, 200, 60, 255) : IM_COL32(255, 255, 255, 255), text.c_str());
 }
 
+// The linked autostart's "Connecting..." cover (lobby sessions): the hub painter's Connecting screen in the game's own
+// art over the boot and the menus, on an opaque black base so nothing of the game shows through while the art
+// decodes. True while it is up (the hub and the status line wait underneath).
+bool HubLayer::PaintCover() {
+    const Net::AutostartGlue::Cover cv = Net::AutostartGlue::GetCover();
+    if (!cv.show) {
+        if (cover_up_) {
+            cover_up_ = false;
+            HubPainter::SetNetplay(HubPainter::NetplayView{}); // back to the hub's own pages
+        }
+        return false;
+    }
+    if (!cover_up_) {
+        cover_up_ = true;
+        HubPainter::Reset();
+    }
+    auto& io = ImGui::GetIO();
+    ImDrawList* bg = ImGui::GetForegroundDrawList();
+    bg->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 255));
+    HubPainter::NetplayView v;
+    v.screen = HubPainter::NetplayView::Screen::Connecting;
+    v.detail = cv.title + "  " + cv.detail;
+    v.step = cv.step;
+    v.steps = cv.steps;
+    const int m = cv.elapsed_s / 60, s = cv.elapsed_s % 60;
+    v.message = cv.message + "  -  " + std::to_string(m) + ":" + (s < 10 ? "0" : "") + std::to_string(s);
+    Art::Load();
+    if (HubPainter::Ready()) {
+        HubPainter::SetNetplay(v);
+        HubPainter::PaintNetplay(ImGui::GetTime());
+        return true;
+    }
+    // No art folder: plain text, centred.
+    const std::string lines[] = {cv.title, cv.detail + " (" + std::to_string(cv.step) + "/" +
+                                               std::to_string(cv.steps) + ")",
+                                 v.message};
+    float y = io.DisplaySize.y * 0.42f;
+    for (const auto& line : lines) {
+        const ImVec2 sz = ImGui::CalcTextSize(line.c_str());
+        bg->AddText(ImVec2((io.DisplaySize.x - sz.x) * 0.5f, y), IM_COL32(255, 255, 255, 255), line.c_str());
+        y += sz.y + 10.0f;
+    }
+    return true;
+}
+
 void HubLayer::Draw() {
+    if (PaintCover()) {
+        return;
+    }
     const bool open = Bridge::IsOpen();
     if (open != was_open_) {
         was_open_ = open;

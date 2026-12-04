@@ -38,6 +38,7 @@
 #include "jstars/net/pace.h"
 #include "jstars/net/voice_agree.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/glue/autostart_glue.h"
 #include "jstars/pad_script.h"
 #include "jstars/net/handshake.h"
 #include "jstars/net/host_effects.h"
@@ -804,7 +805,8 @@ Netcore::Input8 LivePad(State& s) {
     std::memcpy(b, &v, 8);
     Netcore::Input8 in = Netcore::Input8::FromBytes(b);
     auto* pad = (*Common::Singleton<Input::GameControllers>::Instance())[0];
-    if (pad != nullptr) {
+    // The linked autostart masks the player's pad until character select: no live press may leak past it.
+    if (pad != nullptr && !AutostartGlue::MaskingLocalPad()) {
         const u32 live = static_cast<u32>(pad->ReadState().buttonsState) & 0xFFFF;
         in.buttons = static_cast<u16>(in.buttons | live);
     }
@@ -824,6 +826,7 @@ bool Setup(State& s) {
         why = s.status;
     }
     Glue::ShowEnd(why.empty() ? std::string("The online match could not start (see the log)") : why, true);
+    AutostartGlue::OnLinkFailed(why, s.opt.end_exit_s);
     Glue::CloseGameAfter(s.opt.end_exit_s);
     return false;
 }
@@ -1280,6 +1283,8 @@ void Finish(State& s) {
     // Both PCs end here (the end notice keeps going out from Poll): files, the line on screen, the close.
     EndMatchFiles(s, e);
     Glue::ShowEnd(EndLine(e), e.kind != EndKind::LocalQuit);
+    // Lobby session: the return hand-off and a close even when end_exit_s is 0 (first CloseGameAfter wins).
+    AutostartGlue::OnLinkEnded(static_cast<int>(e.kind), e.kind == EndKind::LocalQuit, EndLine(e), s.opt.end_exit_s);
     Glue::CloseGameAfter(s.opt.end_exit_s);
 }
 
@@ -2031,6 +2036,20 @@ void OnResimAudio(Netcore::Frame frame, bool resim, bool predicting, int reader)
         HostEffects::Global().Flush(); // what re-run frames asked of the pad, once, with the newest values
     }
     AudioStep(s, static_cast<s64>(frame), resim, reader);
+}
+
+bool Leave() {
+    if (!Enabled()) {
+        return false;
+    }
+    auto& s = Get();
+    if (!s.loop_ready.load(std::memory_order_acquire) || s.phase.load() != Phase::Linked) {
+        return false;
+    }
+    LOG_INFO(Lib_Pad, "jstars netplay: the local player leaves the session");
+    std::lock_guard lk(s.loop_mutex);
+    s.loop->Quit(); // the game thread's next tick ends the match (Finish)
+    return true;
 }
 
 void OnExit() {

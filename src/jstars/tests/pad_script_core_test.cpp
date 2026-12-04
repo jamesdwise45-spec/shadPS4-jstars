@@ -56,6 +56,22 @@ int main() {
     CHECK(ParseGate(W({"when", "eboot+0x10->0x8", "u8", "==", "3"}), &g, &err) && g.kind == GateKind::When &&
           g.spec == "eboot+0x10->0x8" && g.type == "u8" && g.op == "==" && g.value == 3);
     CHECK(ParseGate(W({"max", "5"}), &g, &err) && g.kind == GateKind::Plain && g.max_wait == 5);
+    // "screen <name>": a When on the pseudo spec "screen:<name>" (the glue asks the menu probe), fires on value 1.
+    CHECK(ParseGate(W({"screen", "menu", "max", "600"}), &g, &err) && g.kind == GateKind::When &&
+          g.spec == std::string(kScreenSpecPrefix) + "menu" && g.op == "==" && g.value == 1 && g.max_wait == 600);
+    CHECK(!ParseGate(W({"screen"}), &g, &err));
+    CHECK(!ParseGate(W({"screen", "menu", "fb"}), &g, &err));
+    {
+        Segment sc;
+        CHECK(ParseGate(W({"screen", "charsel"}), &sc.gate, &err));
+        CHECK(Arm(sc, 10, 0) == GateResult::Wait);
+        CHECK(Poll(sc, 11, 0, 0.0) == GateResult::Wait);
+        CHECK(Poll(sc, 12, 0, std::nullopt) == GateResult::Wait);
+        CHECK(Poll(sc, 13, 0, 1.0) == GateResult::Fired && sc.zero == 14);
+    }
+    // eoff (a pointer as an eboot offset) is a known type for "when".
+    CHECK(ParseGate(W({"when", "eboot+0x7e7060->0x218->0x0", "eoff", "==", "0x7c1490"}), &g, &err) &&
+          g.type == "eoff" && g.value == 0x7c1490);
     CHECK(!ParseGate(W({"quiet"}), &g, &err));
     CHECK(!ParseGate(W({"quiet", "0"}), &g, &err));
     CHECK(!ParseGate(W({"quiet", "x"}), &g, &err));

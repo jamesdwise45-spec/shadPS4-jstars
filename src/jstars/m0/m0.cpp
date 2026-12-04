@@ -507,6 +507,14 @@ bool ReadWatchValue(const std::string& spec, const std::string& type, double* ou
         float x;
         std::memcpy(&x, raw, 4);
         *out = x;
+    } else if (type == "eoff") {
+        // A u64 pointer as an offset into eboot.bin (vtables: the same in every run although the base moves);
+        // -1 when it points elsewhere.
+        u64 p;
+        std::memcpy(&p, raw, 8);
+        VAddr base = 0;
+        *out = ResolveBase("eboot+0", &base) && p >= base && p - base < 0x1000000 ? static_cast<double>(p - base)
+                                                                                    : -1.0;
     } else {
         u32 x;
         std::memcpy(&x, raw, 4);

@@ -689,6 +689,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/online/mini_json.h
             src/jstars/overlay/lobby_controller.cpp
             src/jstars/overlay/lobby_controller.h
+            src/jstars/online/session_save.cpp
+            src/jstars/online/session_save.h
             src/jstars/profile/profile_store.cpp
             src/jstars/profile/profile_store.h
             src/jstars/overlay/hub_bridge.cpp
@@ -784,11 +786,15 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/voice_agree.h
             src/jstars/voice_hook.cpp
             src/jstars/cri_clock_hook.cpp
+            src/jstars/net/autostart_core.cpp
+            src/jstars/net/autostart_core.h
             src/jstars/net/fightstate_v102.h
             src/jstars/net/fixed_layout.cpp
             src/jstars/net/fixed_layout.h
             src/jstars/net/game_link.cpp
             src/jstars/net/game_link.h
+            src/jstars/net/glue/autostart_glue.cpp
+            src/jstars/net/glue/autostart_glue.h
             src/jstars/net/glue/match_glue.cpp
             src/jstars/net/glue/match_glue.h
             src/jstars/net/handshake.cpp
@@ -806,6 +812,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/match_files.h
             src/jstars/net/media_gate.cpp
             src/jstars/net/media_gate.h
+            src/jstars/net/menu_probe.cpp
+            src/jstars/net/menu_probe.h
             src/jstars/net/netplay_profile.cpp
             src/jstars/net/netplay_profile.h
             src/jstars/net/state_sync.cpp
