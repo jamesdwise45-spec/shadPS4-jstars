@@ -20,6 +20,7 @@
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "core/libraries/pad/pad.h"
+#include "core/libraries/system/systemservice.h"
 #include "input/controller.h"
 #include "jstars/frame_clock.h"
 #include "jstars/m0/m0.h"
@@ -344,6 +345,7 @@ void OnPadRead(int pad_index, bool boundary, Libraries::Pad::OrbisPadData* data,
             ob.boundary = b;
             ob.flips = JStars::FrameClock::Flips();
             ob.file_reads = JStars::M0::g_file_reads.load(std::memory_order_relaxed);
+            ob.splash_hides = Libraries::SystemService::SplashHideCount();
             ob.reading = ReadProbe();
             s.last = s.route->Step(ob);
             if (!s.last.event.empty()) {
