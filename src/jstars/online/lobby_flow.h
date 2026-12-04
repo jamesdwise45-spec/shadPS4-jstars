@@ -254,6 +254,9 @@ public:
     const Room& room() const { return room_; }
     bool in_room() const { return !token_.empty() && !room_.id.empty(); }
     int pending() const { return static_cast<int>(pending_.size()); }
+    // Room List: the rooms as listed (after the mode / build filter) and the focused row.
+    const std::vector<Room>& rooms() const { return list_; }
+    int list_focus() const { return focus_; }
     // True once the service answered "out for a long time" (Err::Unavailable): the glue keeps the lobby closed for a while.
     bool unavailable() const { return unavailable_; }
     // This client's round trip to the meeting server: the median of its last kRttSamples answered room requests (-1 =

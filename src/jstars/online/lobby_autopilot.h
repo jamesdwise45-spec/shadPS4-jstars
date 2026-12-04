@@ -10,8 +10,14 @@
 //             JSTARS_LOBBY_AUTOPILOT_DIR=<shared folder> it passes the autopilot to the games that need it
 //             (autopilot_env below): the first lobby game (step 1), the linked games (the host leaves a few seconds after
 //             character select, so the match returns to the lobby), and the first return (step 2: Rematch, if asked).
-//   game      step 1  host: Create Room (code only, "autotest"), code -> <dir>/code.txt, Ready.
-//                     join: waits up to 120 s for <dir>/code.txt, Join by Code, Ready.
+//   game      step 1  JSTARS_LOBBY_AUTOPILOT=host|join (Join by Code):
+//                       host: Create Room (code only, "autotest"), code -> <dir>/code.txt, Ready.
+//                       join: waits up to 120 s for <dir>/code.txt, Join by Code, Ready.
+//                     JSTARS_LOBBY_AUTOPILOT=quick (Enhanced): both sides Quick Match, Ready once paired.
+//                     JSTARS_LOBBY_AUTOPILOT=list (Enhanced) with JSTARS_LOBBY_AUTOPILOT_SIDE=host|join:
+//                       host: Create Room (anyone can join, "autotest"), room id -> <dir>/room.txt, Ready.
+//                       join: waits for <dir>/room.txt, opens Room List, refreshes until that room is listed (up to
+//                       120 s), joins it, Ready.
 //             step 2  (JSTARS_LOBBY_AUTOPILOT_REMATCH=1) Rematch once with the last session, Ready; then it stops.
 // Every step logs "jstars lobby autopilot: ...". Pure: the glue gives it the flow, the time and the code file.
 #pragma once
@@ -27,7 +33,8 @@
 
 namespace JStars::Online::Lobby {
 
-inline constexpr const char* kEnvAutopilot = "JSTARS_LOBBY_AUTOPILOT";                  // host | join
+inline constexpr const char* kEnvAutopilot = "JSTARS_LOBBY_AUTOPILOT";                  // host | join | quick | list
+inline constexpr const char* kEnvAutopilotSide = "JSTARS_LOBBY_AUTOPILOT_SIDE";         // quick / list: host | join
 inline constexpr const char* kEnvAutopilotDir = "JSTARS_LOBBY_AUTOPILOT_DIR";           // the shared folder (code.txt)
 inline constexpr const char* kEnvAutopilotRematch = "JSTARS_LOBBY_AUTOPILOT_REMATCH";   // 1: step 2 presses Rematch once
 inline constexpr const char* kEnvAutopilotStep = "JSTARS_LOBBY_AUTOPILOT_STEP";         // launcher: 1 first lobby, 2 after the return
@@ -37,11 +44,22 @@ inline constexpr const char* kEnvAutopilotLinkScript = "JSTARS_LOBBY_AUTOPILOT_L
 inline constexpr const char* kEnvLauncherAutostart = "JSTARS_LAUNCHER_AUTOSTART";      // "lobby" = the --lobby switch
 inline constexpr const char* kAutopilotRoomName = "autotest";
 inline constexpr const char* kAutopilotCodeFile = "code.txt";
+inline constexpr const char* kAutopilotRoomFile = "room.txt";   // list: the host's room id
+inline constexpr int64_t kAutopilotListWaitMs = 120000;       // list: room.txt, then the room in the list
+inline constexpr int64_t kAutopilotListRefreshMs = 5000;      // list: Triangle (refresh) while the room is not listed
+inline constexpr int64_t kAutopilotQuickWaitMs = 180000;      // quick: paired within
 inline constexpr int64_t kAutopilotCodeWaitMs = 120000;
 inline constexpr int64_t kAutopilotStartWaitMs = 180000;   // Ready -> session start
 inline constexpr int kAutopilotLeaveDefaultS = 8;
 
 enum class ApRole : uint8_t { Off, Host, Join };
+// How step 1 gets the two players into one room.
+enum class ApEntry : uint8_t { Code, Quick, List };
+
+inline const char* ap_entry_key(ApEntry e)
+{
+    return e == ApEntry::Quick ? "quick" : e == ApEntry::List ? "list" : "code";
+}
 
 inline const char* ap_role_key(ApRole r)
 {
@@ -49,7 +67,8 @@ inline const char* ap_role_key(ApRole r)
 }
 
 struct ApConfig {
-    ApRole role = ApRole::Off;
+    ApRole role = ApRole::Off;   // the side (quick: from JSTARS_LOBBY_AUTOPILOT_SIDE, host when unset)
+    ApEntry entry = ApEntry::Code;
     std::string dir;
     bool rematch = false;
     int step = 1;
@@ -58,7 +77,8 @@ struct ApConfig {
 
 using EnvGet = std::function<const char*(const char*)>;
 
-// The autopilot's settings from the environment. Off unless JSTARS_LOBBY_AUTOPILOT is host or join and a folder is set.
+// The autopilot's settings from the environment. Off unless JSTARS_LOBBY_AUTOPILOT is host, join, quick or list (list
+// with JSTARS_LOBBY_AUTOPILOT_SIDE host or join) and a folder is set.
 inline ApConfig autopilot_config(const EnvGet& get)
 {
     const auto str = [&](const char* k) {
@@ -66,8 +86,17 @@ inline ApConfig autopilot_config(const EnvGet& get)
         return v != nullptr ? std::string(v) : std::string();
     };
     ApConfig c;
-    const std::string role = str(kEnvAutopilot);
-    c.role = role == "host" ? ApRole::Host : role == "join" ? ApRole::Join : ApRole::Off;
+    const std::string role = str(kEnvAutopilot), side = str(kEnvAutopilotSide);
+    const ApRole side_role = side == "host" ? ApRole::Host : side == "join" ? ApRole::Join : ApRole::Off;
+    if (role == "host" || role == "join") {
+        c.role = role == "host" ? ApRole::Host : ApRole::Join;
+    } else if (role == "quick") {
+        c.entry = ApEntry::Quick;
+        c.role = side.empty() ? ApRole::Host : side_role;   // the side names the log lines (and the rematch order)
+    } else if (role == "list") {
+        c.entry = ApEntry::List;
+        c.role = side_role;                                  // which side creates the room: required
+    }
     c.dir = str(kEnvAutopilotDir);
     if (c.dir.empty()) c.role = ApRole::Off;
     c.rematch = str(kEnvAutopilotRematch) == "1";
@@ -78,13 +107,15 @@ inline ApConfig autopilot_config(const EnvGet& get)
 }
 
 // ---- the game side ------------------------------------------------------------------------------------------------------
-enum class ApDo : uint8_t { None, OpenCreate, OpenJoin, OpenRematch };
+enum class ApDo : uint8_t { None, OpenCreate, OpenJoin, OpenRematch, OpenQuick, OpenList };
 
 class Autopilot {
 public:
     struct Files {
         std::function<bool(const std::string& code)> write_code;    // <dir>/code.txt
         std::function<std::optional<std::string>()> read_code;      // nullopt while it is not there
+        std::function<bool(const std::string& id)> write_room;      // list: <dir>/room.txt
+        std::function<std::optional<std::string>()> read_room;      // list: nullopt while it is not there
     };
     Autopilot(ApConfig c, Files f) : cfg_(std::move(c)), files_(std::move(f)) {}
 
@@ -129,6 +160,15 @@ private:
     int presses_ = 0;
     bool code_sent_ = false;
     std::string code_;
+    std::string room_id_;           // list (join): the host's room, from room.txt
+    int64_t list_since_ = 0, next_refresh_ = 0, open_at_ = 0;
+    static std::string trimmed(std::string t)   // a file written by hand or by PowerShell: spaces, line ends, a BOM
+    {
+        if (t.compare(0, 3, "\xEF\xBB\xBF") == 0) t.erase(0, 3);
+        const size_t b = t.find_first_not_of(" \t\r\n"), e = t.find_last_not_of(" \t\r\n");
+        return b == std::string::npos ? std::string() : t.substr(b, e - b + 1);
+    }
+    ApDo tick_list_join(int64_t now, Flow* flow);
     std::vector<std::string> log_;
 };
 
@@ -152,9 +192,19 @@ inline ApDo Autopilot::tick(int64_t now, Flow* flow)
             st_ = St::Opening;
             return ApDo::OpenRematch;
         }
-        if (host) {
-            say(std::string("step 1: Create Room (code only, \"") + kAutopilotRoomName + "\")");
+        if (cfg_.entry == ApEntry::Quick) {
+            say(std::string("step 1: Quick Match (") + ap_role_key(cfg_.role) + " side)");
             st_ = St::Opening;
+            open_at_ = now;
+            return ApDo::OpenQuick;
+        }
+        if (cfg_.entry == ApEntry::List && !host) return tick_list_join(now, flow);
+        if (host) {
+            say(cfg_.entry == ApEntry::List
+                    ? std::string("step 1: Create Room (anyone can join, \"") + kAutopilotRoomName + "\")"
+                    : std::string("step 1: Create Room (code only, \"") + kAutopilotRoomName + "\")");
+            st_ = St::Opening;
+            open_at_ = now;
             return ApDo::OpenCreate;
         }
         if (now < next_read_) return ApDo::None;
@@ -181,12 +231,17 @@ inline ApDo Autopilot::tick(int64_t now, Flow* flow)
         const FlowView v = flow->view();
         if (v.dialog) {
             int target = -1;
+            const char* want = cfg_.entry == ApEntry::List ? "Anyone can join" : "Only with the code";
             for (int i = 0; i < static_cast<int>(v.buttons.size()); i++)
-                if (v.buttons[i].label == "Only with the code") target = i;
+                if (v.buttons[i].label == want) target = i;
             if (target < 0) { error_dialog(v); return ApDo::None; }
             for (int g = 0; g < 4 && !flow->view().buttons[target].focused; g++) flow->input(In::Right);
             flow->input(In::Cross);
-            say("privacy: only with the code");
+            say(cfg_.entry == ApEntry::List ? "privacy: anyone can join" : "privacy: only with the code");
+            return ApDo::None;
+        }
+        if (cfg_.entry == ApEntry::Quick && !flow->in_room()) {
+            if (now - open_at_ >= kAutopilotQuickWaitMs) fail("Quick Match found nobody within 180 s");
             return ApDo::None;
         }
         if (flow->screen() == Screen::JoinCode && !code_sent_ && v.busy.empty()) {
@@ -198,7 +253,14 @@ inline ApDo Autopilot::tick(int64_t now, Flow* flow)
         if (!flow->in_room()) return ApDo::None;
         const Room& r = flow->room();
         say("in room " + r.id + " (slot " + std::to_string(r.you) + ")");
-        if (host && cfg_.step == 1) {
+        if (cfg_.entry == ApEntry::Quick) say("quick matched: room " + r.id + " (slot " + std::to_string(r.you) + ")");
+        if (host && cfg_.step == 1 && cfg_.entry == ApEntry::List) {
+            if (!files_.write_room || !files_.write_room(r.id)) {
+                fail("could not write the room id to room.txt");
+                return ApDo::None;
+            }
+            say("room " + r.id + " written to room.txt");
+        } else if (host && cfg_.step == 1 && cfg_.entry == ApEntry::Code) {
             if (r.code.empty() || !files_.write_code || !files_.write_code(r.code)) {
                 fail("could not write the room code to code.txt");
                 return ApDo::None;
@@ -245,6 +307,50 @@ inline ApDo Autopilot::tick(int64_t now, Flow* flow)
     }
 }
 
+// List, join side: room.txt, then Room List until the host's room is listed, then join it.
+inline ApDo Autopilot::tick_list_join(int64_t now, Flow* flow)
+{
+    if (room_id_.empty()) {
+        if (now < next_read_) return ApDo::None;
+        next_read_ = now + 500;
+        std::optional<std::string> id = files_.read_room ? files_.read_room() : std::nullopt;
+        if (id && room_id_ok(trimmed(*id))) {
+            room_id_ = trimmed(*id);
+            say("step 1: room " + room_id_ + " read after " + std::to_string((now - t0_) / 1000) + " s; Room List");
+            list_since_ = now;
+            next_refresh_ = now + kAutopilotListRefreshMs;
+            return ApDo::OpenList;
+        }
+        if (now - t0_ >= kAutopilotListWaitMs) fail("no room id in room.txt after 120 s");
+        return ApDo::None;
+    }
+    if (flow == nullptr) return ApDo::None;
+    if (flow->screen() == Screen::Closed) { fail("the room list closed"); return ApDo::None; }
+    const FlowView v = flow->view();
+    if (error_dialog(v)) return ApDo::None;
+    if (flow->screen() != Screen::RoomList) return ApDo::None;
+    const auto& rooms = flow->rooms();
+    int at = -1;
+    for (int i = 0; i < static_cast<int>(rooms.size()); i++)
+        if (rooms[i].id == room_id_) at = i;
+    if (at < 0) {
+        if (now - list_since_ >= kAutopilotListWaitMs) { fail("room " + room_id_ + " not listed within 120 s"); return ApDo::None; }
+        if (now >= next_refresh_ && flow->pending() == 0) {
+            next_refresh_ = now + kAutopilotListRefreshMs;
+            flow->input(In::Triangle);
+            say("room not listed yet (" + std::to_string(rooms.size()) + " rooms); refresh");
+        }
+        return ApDo::None;
+    }
+    for (int g = 0; g < static_cast<int>(rooms.size()) && flow->list_focus() != at; g++) flow->input(In::Down);
+    say("room " + room_id_ + " listed after " + std::to_string((now - list_since_) / 1000) + " s (row " +
+        std::to_string(at + 1) + " of " + std::to_string(rooms.size()) + "); join");
+    flow->input(In::Cross);
+    st_ = St::Opening;
+    open_at_ = now;
+    return ApDo::None;
+}
+
 // ---- the launcher side -----------------------------------------------------------------------------------------------
 enum class ApStart : uint8_t { Lobby, Link, Return };
 
@@ -254,6 +360,7 @@ struct ApLauncher {
     int leave_s = kAutopilotLeaveDefaultS;
     int returns = 0;            // return relaunches so far (counted before autopilot_env for the Return)
     std::string last_sid;       // the last linked session
+    bool last_host = false;     // its role here (Quick Match and Room List decide it in the lobby, not by the side)
 };
 
 // Test-only variables the launcher may itself have been started with. A lobby start (the --lobby game and every
@@ -264,7 +371,7 @@ inline const std::vector<const char*>& autopilot_strip_vars()
         // the pad script and its companions (tools/jstest)
         "JSTARS_PAD_SCRIPT", "JSTARS_INPUT_REPLAY", "JSTARS_INPUT_LOG", "JSTARS_ZERO_WATCH",
         // the autopilot itself
-        kEnvAutopilot, kEnvAutopilotDir, kEnvAutopilotRematch, kEnvAutopilotStep, kEnvAutopilotSid, kEnvAutopilotLeaveS,
+        kEnvAutopilot, kEnvAutopilotSide, kEnvAutopilotDir, kEnvAutopilotRematch, kEnvAutopilotStep, kEnvAutopilotSid, kEnvAutopilotLeaveS,
         kEnvAutopilotLinkScript, kEnvLauncherAutostart};
     return v;
 }
@@ -282,7 +389,12 @@ inline std::vector<std::pair<std::string, std::string>> autopilot_env(const ApLa
     };
     if (a.cfg.role == ApRole::Off) return e;
     const auto lobby_vars = [&](int step) {
-        set(kEnvAutopilot, ap_role_key(a.cfg.role));
+        if (a.cfg.entry == ApEntry::Code) {
+            set(kEnvAutopilot, ap_role_key(a.cfg.role));
+        } else {
+            set(kEnvAutopilot, ap_entry_key(a.cfg.entry));
+            set(kEnvAutopilotSide, ap_role_key(a.cfg.role));
+        }
         set(kEnvAutopilotDir, a.cfg.dir);
         set(kEnvAutopilotRematch, a.cfg.rematch ? "1" : "");
         set(kEnvAutopilotStep, std::to_string(step));
@@ -299,6 +411,8 @@ inline std::vector<std::pair<std::string, std::string>> autopilot_env(const ApLa
         if (a.cfg.rematch && a.returns == 1 && is_hex(a.last_sid, 32)) {
             lobby_vars(2);
             set(kEnvAutopilotSid, a.last_sid);
+            // the rematch order follows the session's real roles (Quick Match / Room List may differ from the side)
+            if (a.cfg.entry != ApEntry::Code) set(kEnvAutopilotSide, a.last_host ? "host" : "join");
         }
         break;
     }
