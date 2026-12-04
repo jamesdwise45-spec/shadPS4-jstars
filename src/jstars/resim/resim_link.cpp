@@ -372,7 +372,12 @@ Status OnSave(State& s, Snapshot::Frame frame, const Snapshot::Quiescence::Token
     fs.frame = frame;
     fs.clock = Net::DetTime::SaveMain();
     if (s.opt.park) {
-        Park::SyncSaved(frame); // event-flag bits / semaphore tokens, and the wake ledger's tick
+        // Event-flag bits / semaphore tokens, and the wake ledger's tick (no wake-up is in flight
+        // here: Session::Save settled them, wake_ledger.h).
+        if (oldest != Snapshot::kNoFrame) {
+            Park::SyncDiscardBefore(oldest);
+        }
+        Park::SyncSaved(frame);
     }
     if (s.opt.park) {
         for (u32 i = 0; i < token.workers; ++i) {
@@ -416,6 +421,11 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
     }
     if (fs == nullptr) {
         LOG_ERROR(Lib_Pad, "jstars resim: no side state (clock, stacks) for frame {}", frame);
+        return Status::FrameNotSaved;
+    }
+    // Wait objects go back after memory (OnLoaded); their saved values must be there now.
+    if (s.opt.park && !Park::SyncHas(frame)) {
+        LOG_ERROR(Lib_Pad, "jstars resim: rewind to frame {} refused: wait objects not saved with it", frame);
         return Status::FrameNotSaved;
     }
     // The region set and the GPU-mapped ranges were resolved at Configure: a guest map, unmap or
@@ -481,21 +491,27 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
     while (!s.side.empty() && s.side.back().frame > frame) {
         s.side.pop_back();
     }
-    if (s.opt.park) {
-        // Wait objects back to the frame; wake-ups handed out since its save become void (a thread
-        // woken in the frames taken back waits again instead of running into the restored memory).
-        u32 objects = 0;
-        const bool synced = Park::SyncLoaded(frame, &objects);
-        const auto held = s.snap.Workers().LastRestoreHeld();
-        const auto st = Park::GetSyncStats();
-        LOG_WARNING(Lib_Pad,
-                    "jstars resim: rewind to frame {}: wait objects {} ({} put back); threads woken and held at "
-                    "the load {} ({} gate retries, {} still held: they wait again); waits that waited again so "
-                    "far {}",
-                    frame, synced ? "restored" : "NOT SAVED with this frame", objects, held.seen, held.retries,
-                    held.left, st.void_wakes);
-    }
     return Status::Ok;
+}
+
+// Session::Load, after memory went back to `frame` (threads still parked, gate closed).
+void OnLoaded(void* user, Snapshot::Frame frame) {
+    auto& s = *static_cast<State*>(user);
+    if (!s.opt.park) {
+        return;
+    }
+    // Wait objects back to the frame; wake-ups handed out since its save become void (a thread
+    // woken in the frames taken back waits again instead of running into the restored memory).
+    u32 objects = 0;
+    const bool synced = Park::SyncLoaded(frame, &objects);
+    const auto held = s.snap.Workers().LastRestoreHeld();
+    const auto st = Park::GetSyncStats();
+    LOG_WARNING(Lib_Pad,
+                "jstars resim: rewind to frame {}: wait objects {} ({} put back); threads woken and held at "
+                "the load {} ({} gate retries, {} still held: they wait again); waits that waited again so "
+                "far {}; saves that waited for a woken thread {}",
+                frame, synced ? "restored" : "NOT SAVED with this frame", objects, held.seen, held.retries,
+                held.left, st.void_wakes, s.snap.WakeSettles());
 }
 
 Status ParkedHook(void* user, bool load, Snapshot::Frame frame, const Snapshot::Quiescence::Token& token) {
@@ -1618,7 +1634,12 @@ void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) 
     if (s.opt.park) {
         // Before any guest thread starts: every one registers itself for parking.
         s.snap.Workers().EnableGate(true);
-        s.snap.Workers().SetRestoreHeldRetry(true);
+        // Review of b3cc0ae, S3: no gate reopen at the restore check (it would let every thread
+        // run in the timeline being dropped); the wake ledger alone decides for a held thread.
+        s.snap.Workers().SetRestoreHeldRetry(false);
+        // ... and B1: no save while a wake-up is in flight, and wait objects go back with memory.
+        s.snap.SetWakesInFlight(&Park::WakesInFlight);
+        s.snap.SetLoadedHook(&OnLoaded, &s);
         Park::Bind(&s.snap.Workers());
     }
     if (RunAheadEnabled()) {

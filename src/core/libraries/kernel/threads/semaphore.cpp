@@ -202,8 +202,12 @@ public:
         if (result == ORBIS_KERNEL_ERROR_ETIMEDOUT) {
             wait_list.erase(it);
         }
+        // jstars: a grant the caller takes is returned by it once past the parking gate; any
+        // other grant is returned here (wake_ledger.h).
         if (result == ORBIS_OK && stamp) {
             *stamp = waiter.stamp;
+        } else {
+            JStars::Park::WakeReturned(waiter.stamp);
         }
         return result;
     }
@@ -373,8 +377,10 @@ s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTim
                                            pTimeout ? sizeof(*pTimeout) : 0);
             result = orbis_sems[sem].Wait(true, needCount, pTimeout, &stamp);
         } // a resim boundary can hold the thread here (parking gate) and rewind meanwhile
-        // jstars: the tokens were handed over in frames a rewind took back: the restored count
-        // and the re-run frames decide (wake_ledger.h).
+        // jstars: past the gate: the grant is no longer in flight (a save may go on). The tokens
+        // were handed over in frames a rewind took back: the restored count and the re-run
+        // frames decide (wake_ledger.h).
+        JStars::Park::WakeReturned(stamp);
         if (result != ORBIS_OK || !JStars::Park::WakeVoid(stamp)) {
             return result;
         }

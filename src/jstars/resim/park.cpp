@@ -401,7 +401,21 @@ void UnregisterSync(SyncObject* obj) {
 }
 
 WakeStamp StampWakeSlow() {
-    return g_ledger.Now();
+    return g_ledger.Grant();
+}
+
+void WakeReturnedSlow(WakeStamp& s) {
+    g_ledger.Returned(s);
+}
+
+u64 WakesInFlight() {
+    return g_ledger.InFlight();
+}
+
+bool SyncHas(s64 frame) {
+    std::scoped_lock lk{g_sync_mutex};
+    return std::any_of(g_sync_frames.begin(), g_sync_frames.end(),
+                       [frame](const SyncFrame& f) { return f.frame == frame; });
 }
 
 bool WakeVoidSlow(const WakeStamp& s) {

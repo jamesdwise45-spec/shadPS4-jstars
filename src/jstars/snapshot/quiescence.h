@@ -135,6 +135,14 @@ public:
     /// The restore check (CheckRestore) is unchanged.
     Status BeginSettled(u64 timeout_us, u64 settle_us, Token* token, int* offender = nullptr,
                         int self = -1, bool* settled = nullptr);
+    /// Save side, after Begin / BeginSettled succeeded (gate closed): while busy() is non-zero
+    /// (wake-ups handed to threads that have not left their waits yet, park.h WakesInFlight),
+    /// open the gate for pause_us so they get through, then Begin again; until busy() is 0 or
+    /// timeout_us is spent. A frame saved with a wake-up in flight would lose it on a rewind to it.
+    /// Ok: gate closed, nothing in flight, *token from the last Begin. Else WorkerNotParked with
+    /// the gate open. *tries counts the reopens.
+    Status SettleWakes(u64 (*busy)(), u64 timeout_us, u64 pause_us, Token* token, int* offender = nullptr,
+                       int self = -1, u32* tries = nullptr);
     void SetLearnIdle(bool on) {
         learn_idle = on;
     }
