@@ -64,11 +64,12 @@ int main(int argc, char** argv) {
         Replay::LocalRaw raw;
         raw.buttons = pred[0].buttons | 0x100000u; // touch pad click: never sent
         raw.l2 = 200;
-        t.Ran(f, pred, false, &raw, int(f & 1));
+        // The resim phase runs frames 60..199 (first runs); re-runs never change what the first run recorded.
+        t.Ran(f, pred, false, &raw, int(f & 1), f >= 60 && f < 200);
         if (f == 103) {
             t.Rewind(now, 103, 100, real(100));
             for (Frame g = 100; g <= 103; ++g) {
-                t.Ran(g, real(g), true, nullptr, int(g & 1));
+                t.Ran(g, real(g), true, nullptr, int(g & 1), false);
             }
         }
         // confirmation lags 3 frames
@@ -114,6 +115,15 @@ int main(int argc, char** argv) {
     CHECK(p.frames[100].in[1].buttons == 0x4000 && p.frames[100].has_local && p.frames[100].local.l2 == 200 &&
               (p.frames[100].local.buttons & 0x100000u) != 0 && p.frames[101].reader == 1,
           "confirmed (not predicted) inputs, local raw pad with unsent fields, reader");
+    CHECK((p.header.frame_flags & Replay::kFrameFlagPredicting) != 0 && !p.frames[59].predicting &&
+              p.frames[60].predicting && p.frames[101].predicting && p.frames[199].predicting &&
+              !p.frames[200].predicting,
+          "resim phase of every first run recorded (frame flag), re-runs leave it alone");
+    {
+        Replay::Feed feed(p, Replay::CheckKind::Session);
+        CHECK(!feed.PredictingAt(59) && feed.PredictingAt(60) && feed.PredictingAt(199) && !feed.PredictingAt(200),
+              "the replay skips the load gate on the same frames");
+    }
     CHECK(p.checksums.size() == 10 && p.checksums[1].frame == 30, "checksums every 30 frames (%zu)", p.checksums.size());
     CHECK(p.rewinds.size() == 1 && p.rewinds[0].from == 103 && p.rewinds[0].to == 100 && p.rewinds[0].depth == 4 &&
               p.rewinds[0].player == 1 && p.rewinds[0].fields == Replay::kFieldButtons &&

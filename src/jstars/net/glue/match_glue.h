@@ -23,6 +23,12 @@ std::string BuildLabel();
 /// The emulator's user folder (UTF-8).
 std::string UserDir();
 
+/// The emulator's home folder (<home>/<user id>/savedata/<title>; UTF-8), for the session replay's save digest.
+std::string HomeDir();
+
+/// Users logged in now (each one a pad the game can open).
+int LoggedInUsers();
+
 /// "YYYYMMDD-HHMMSS", local time.
 std::string LocalStamp();
 

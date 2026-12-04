@@ -447,6 +447,202 @@ int main(int argc, char** argv) {
               "field names");
     }
 
+    // ---- start conditions in the header (users, save data, frame flags); older files without them
+    {
+        Replay::Header h = MakeHeader();
+        h.pad_users = 2;
+        h.has_save = true;
+        h.save_digest = 0x0123456789abcdefull;
+        h.save_files = 3;
+        h.frame_flags = Replay::kFrameFlagPredicting;
+        const auto enc = Replay::EncodeHeader(h);
+        Replay::Parsed p;
+        CHECK(Replay::Parse(enc, p), "header with start conditions parses");
+        CHECK(p.header.pad_users == 2 && p.header.has_save && p.header.save_digest == 0x0123456789abcdefull &&
+                  p.header.save_files == 3 && p.header.frame_flags == Replay::kFrameFlagPredicting,
+              "start conditions round trip");
+        Replay::Header old = MakeHeader(); // as the first builds wrote it: none of the new keys
+        Replay::Parsed po;
+        CHECK(Replay::Parse(Replay::EncodeHeader(old), po) && po.header.pad_users == 0 && !po.header.has_save &&
+                  po.header.frame_flags == 0,
+              "older header: start conditions read as not recorded");
+        Replay::Header none = MakeHeader();
+        none.has_save = true; // recorded: no save data at all
+        Replay::Parsed pn;
+        CHECK(Replay::Parse(Replay::EncodeHeader(none), pn) && pn.header.has_save && pn.header.save_files == 0 &&
+                  pn.header.save_digest == 0,
+              "recorded empty save data stays 'recorded'");
+    }
+
+    // ---- the 2P pad-read pattern: a replay booted with one user reads pad 1 only and is caught at frame 2
+    //      (session a30d5d17: one pad per frame in the replay, two in the recording; the fight checksums only told
+    //      at frame 4380)
+    {
+        const std::string dir = work + "/readers";
+        Replay::Writer w;
+        Replay::Header h = MakeHeader();
+        h.frame_flags = Replay::kFrameFlagPredicting;
+        CHECK(w.Open(dir, h, Replay::WriterOptions{}), "open readers file");
+        Synth s(9, 10);
+        for (Frame f = 0; f < 400; ++f) {
+            auto r = s.Next(f);
+            r.reader = int8_t(f == 0 ? 0 : (f & 1) == 0 ? 1 : 0); // pad 1, pad 1, pad 2, pad 1, pad 2 ...
+            r.predicting = f >= 120 && f < 300;
+            w.AddFrame(r);
+        }
+        CHECK(w.Finish({399, 0, "", ""}), "finish readers file");
+        Replay::Parsed p;
+        CHECK(Replay::ReadFile(dir + "/replay.jrp", p), "read readers file");
+        CHECK(Replay::PadUsersFor(p) == 2, "users inferred from the pad reads: %d", Replay::PadUsersFor(p));
+        Replay::Parsed one = p;
+        for (auto& fr : one.frames) {
+            fr.reader = 0;
+        }
+        CHECK(Replay::PadUsersFor(one) == 1, "one pad read: one user");
+        for (auto& fr : one.frames) {
+            fr.reader = -1;
+        }
+        CHECK(Replay::PadUsersFor(one) == 0, "no pad reads recorded: unknown");
+        Replay::Parsed set = one;
+        set.header.pad_users = 3;
+        CHECK(Replay::PadUsersFor(set) == 3, "the header's count wins");
+        // the predicted frames round trip (frame mask bit 7) and drive PredictingAt
+        bool pr = true;
+        for (const auto& fr : p.frames) {
+            pr = pr && fr.predicting == (fr.frame >= 120 && fr.frame < 300);
+        }
+        CHECK(pr, "predicted first runs round trip");
+        // the replay with both users: every pad read matches
+        Replay::Feed good(p, Replay::CheckKind::Session);
+        Frame f = -1;
+        Netcore::InputFrame in{};
+        while (good.Next(f, in)) {
+            good.CompareReader(f, f == 0 ? 0 : (f & 1) == 0 ? 1 : 0);
+        }
+        CHECK(good.ReadersCompared() == 400 && good.ReaderMismatches() == 0 &&
+                  good.FirstReaderMismatch() == Netcore::kNoFrame,
+              "same users: every pad read matches");
+        CHECK(!good.PredictingAt(119) && good.PredictingAt(120) && good.PredictingAt(299) && !good.PredictingAt(300),
+              "load gate skipped where the recording predicted");
+        // the replay with one user: pad 1 at every boundary
+        Replay::Feed bad(p, Replay::CheckKind::Session);
+        while (bad.Next(f, in)) {
+            bad.CompareReader(f, 0);
+        }
+        CHECK(bad.FirstReaderMismatch() == 2 && bad.FirstReaderExpected() == 1 && bad.FirstReaderActual() == 0 &&
+                  bad.ReaderMismatches() == 199,
+              "one user: first pad-read mismatch at frame %d (%d)", bad.FirstReaderMismatch(), bad.ReaderMismatches());
+        Replay::ResultFacts rf;
+        rf.status = "mismatch";
+        rf.save_check = "different (recorded 0 files 0000000000000000, here 3 files 0123456789abcdef)";
+        rf.users_check = "different (recorded 2, here 1)";
+        const std::string json = Replay::ResultJson(p, bad, rf);
+        CHECK(json.find("\"first_reader_mismatch_frame\": 2") != std::string::npos &&
+                  json.find("\"reader_mismatches\": 199") != std::string::npos &&
+                  json.find("\"pad_users_recorded\": 2") != std::string::npos &&
+                  json.find("\"users_check\": \"different (recorded 2, here 1)\"") != std::string::npos &&
+                  json.find("\"det_check\": \"not checked\"") != std::string::npos,
+              "result json: pad reads and start checks");
+        // unknown readers are not compared
+        Replay::Feed unk(one, Replay::CheckKind::Session);
+        while (unk.Next(f, in)) {
+            unk.CompareReader(f, 1);
+        }
+        CHECK(unk.ReadersCompared() == 0 && unk.ReaderMismatches() == 0, "unknown readers not compared");
+    }
+
+    // ---- older files: the resim phases from the phase events
+    {
+        Replay::Parsed p;
+        for (Frame f = 0; f < 40000; ++f) {
+            Replay::FrameRec r;
+            r.frame = f;
+            p.frames.push_back(r);
+        }
+        p.events.push_back({0, uint8_t(Replay::EventKind::Handshake), "agreed; other PC build dev-x"});
+        p.events.push_back({12133, uint8_t(Replay::EventKind::Phase), "prediction on (window 8)"});
+        p.events.push_back({30216, uint8_t(Replay::EventKind::Phase), "prediction off: fight clock still for 85 frames"});
+        p.events.push_back({30217, uint8_t(Replay::EventKind::Phase), "every frame confirmed; lockstep"});
+        p.events.push_back({31000, uint8_t(Replay::EventKind::Voice), "prediction on (not a phase)"});
+        Replay::Feed feed(p, Replay::CheckKind::Session);
+        CHECK(!feed.PredictingAt(0) && !feed.PredictingAt(12133) && feed.PredictingAt(12134) &&
+                  feed.PredictingAt(30216) && feed.PredictingAt(30217) && !feed.PredictingAt(30218) &&
+                  !feed.PredictingAt(31001),
+              "phase events: predicted from the frame after 'prediction on' through the drain to 'lockstep'");
+        // a flagged file ignores the events
+        p.header.frame_flags = Replay::kFrameFlagPredicting;
+        Replay::Feed flagged(p, Replay::CheckKind::Session);
+        CHECK(!flagged.PredictingAt(20000), "frame flag wins over the phase events");
+    }
+
+    // ---- save data digest
+    {
+        const std::string home = work + "/home";
+        fs::remove_all(U8(home));
+        const auto empty = Replay::DigestSaves(home);
+        CHECK(empty.files == 0 && empty.digest == 0, "no home folder: no save data");
+        fs::create_directories(U8(home + "/1000/savedata/CUSA01593/SYSTEM-DATA/sce_sys"));
+        fs::create_directories(U8(home + "/1001/savedata"));
+        fs::create_directories(U8(home + "/1000/savedata/CUSA99999"));
+        const auto none = Replay::DigestSaves(home);
+        CHECK(none.files == 0 && none.digest == 0, "empty title folder: no save data");
+        const auto put = [&](const std::string& rel, const std::string& text) {
+            std::ofstream o(U8(home + "/" + rel), std::ios::binary | std::ios::trunc);
+            o << text;
+        };
+        put("1000/savedata/CUSA01593/SYSTEM-DATA/SAVE-DATA.DAT", std::string(70000, 'a') + "end");
+        put("1000/savedata/CUSA01593/SYSTEM-DATA/sce_sys/param.sfo", "sfo");
+        put("1000/savedata/CUSA99999/other.dat", "another game");
+        const auto a = Replay::DigestSaves(home);
+        const auto a2 = Replay::DigestSaves(home);
+        const auto acap = Replay::DigestSaves(home, Replay::kTitleId, 10);
+        CHECK(a.files == 2 && a.bytes == 70006 && a.digest != 0 && a.digest == a2.digest,
+              "save digest: 2 files of this title, stable (%u files)", a.files);
+        put("1000/savedata/CUSA99999/other.dat", "another game, changed");
+        CHECK(Replay::DigestSaves(home).digest == a.digest, "other titles do not count");
+        put("1000/savedata/CUSA01593/SYSTEM-DATA/SAVE-DATA.DAT", std::string(70000, 'a') + "enD");
+        const auto b = Replay::DigestSaves(home);
+        CHECK(b.files == 2 && b.digest != a.digest, "one byte changed: another digest");
+        const auto bcap = Replay::DigestSaves(home, Replay::kTitleId, 10);
+        CHECK(bcap.digest == acap.digest && bcap.files == 2 && bcap.bytes == 70006,
+              "content past the cap counts by size only");
+        put("1000/savedata/CUSA01593/SYSTEM-DATA/SAVE-DATA.DAT", std::string(70000, 'a') + "end");
+        fs::create_directories(U8(home + "/1001/savedata/CUSA01593/SYSTEM-DATA"));
+        put("1001/savedata/CUSA01593/SYSTEM-DATA/SAVE-DATA.DAT", "p2");
+        const auto c = Replay::DigestSaves(home);
+        CHECK(c.files == 3 && c.digest != a.digest, "a second user's save data counts too");
+        fs::remove_all(U8(home + "/1001/savedata/CUSA01593"));
+        CHECK(Replay::DigestSaves(home).digest == a.digest, "back to the first state: the first digest");
+        // the file name is part of the digest
+        fs::rename(U8(home + "/1000/savedata/CUSA01593/SYSTEM-DATA/sce_sys/param.sfo"),
+                   U8(home + "/1000/savedata/CUSA01593/SYSTEM-DATA/sce_sys/param.sfX"));
+        CHECK(Replay::DigestSaves(home).digest != a.digest, "renamed file: another digest");
+    }
+
+    // ---- users and player switches in the environment plan
+    {
+        Replay::Header h;
+        h.env = {{"JSTARS_NETPLAY_WINDOW", "8"}, {"JSTARS_LATE_INPUT", "1"}, {"JSTARS_LOWLAT_EARLY", "1"}};
+        const auto plan = Replay::PlanReplayEnv(h, {}, 2);
+        const auto it = std::find_if(plan.begin(), plan.end(), [](const auto& kv) { return kv.first == "JSTARS_PAD_USERS"; });
+        CHECK(it != plan.end() && it->second == "2" && plan.back().first == "JSTARS_NETPLAY",
+              "plan: JSTARS_PAD_USERS from the recording, JSTARS_NETPLAY=replay last");
+        Replay::Header bare;
+        const auto keep = Replay::PlanReplayEnv(bare, {{"JSTARS_LATE_INPUT", "1"}, {"JSTARS_NETPLAY_DET_TIME", "1"}});
+        CHECK(std::none_of(keep.begin(), keep.end(), [](const auto& kv) { return kv.first == "JSTARS_LATE_INPUT"; }) &&
+                  std::any_of(keep.begin(), keep.end(),
+                              [](const auto& kv) { return kv.first == "JSTARS_NETPLAY_DET_TIME" && kv.second.empty(); }),
+              "player switches not named by an older file are left alone; stray netplay switches unset");
+        const auto plan0 = Replay::PlanReplayEnv(h, {});
+        CHECK(std::none_of(plan0.begin(), plan0.end(), [](const auto& kv) { return kv.first == "JSTARS_PAD_USERS"; }),
+              "users unknown: JSTARS_PAD_USERS left alone");
+        CHECK(Replay::RecordedKey("JSTARS_LATE_INPUT") && Replay::RecordedKey("JSTARS_LOWLAT_EARLY") &&
+                  !Replay::RecordedKey("JSTARS_PAD_SCRIPT") && !Replay::RecordedKey("JSTARS_PAD_USERS"),
+              "pad sampling / present timing recorded; the pad script and the users count are not switches");
+        const auto rec = Replay::CaptureEnv({{"JSTARS_LATE_INPUT", "1"}, {"JSTARS_PAD_SCRIPT", "C:/x.txt"}}, true);
+        CHECK(rec.size() == 1 && rec[0].first == "JSTARS_LATE_INPUT", "capture keeps the player switch only");
+    }
+
     // ---- writer limits: cap and gaps
     {
         const std::string dir = work + "/cap";

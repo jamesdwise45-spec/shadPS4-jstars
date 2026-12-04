@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -367,11 +368,17 @@ void GameControllers::TryOpenSDLControllers() {
     }
     if (is_first_check) [[unlikely]] {
         is_first_check = false;
-        if (controller_count == 0) {
-            auto u = UserManagement.GetUserByPlayerIndex(1);
-            controllers[0]->user_id = u->user_id;
-            controllers[0]->ConnectController(nullptr);
-            UserManagement.LoginUser(u, 1);
+        // The session replay player (JSTARS_NETPLAY=replay) sets JSTARS_PAD_USERS to the users the
+        // recording had; it applies with physical pads connected too (their input is replaced).
+        const char* np_env = std::getenv("JSTARS_NETPLAY");
+        const bool replay = np_env != nullptr && std::string_view(np_env) == "replay";
+        if (controller_count == 0 || replay) {
+            if (controller_count == 0) {
+                auto u = UserManagement.GetUserByPlayerIndex(1);
+                controllers[0]->user_id = u->user_id;
+                controllers[0]->ConnectController(nullptr);
+                UserManagement.LoginUser(u, 1);
+            }
             // Test switch: JSTARS_PAD_USERS=N logs in users 2..N with no physical pad, so a
             // pad script can drive pad N (local multiplayer tests). Off when unset.
             const char* users_env = std::getenv("JSTARS_PAD_USERS");

@@ -680,8 +680,18 @@ GlobalState* MakeGlobal() {
     return g;
 }
 
+// Constant-initialised (null) before any dynamic initialiser runs; set by the g_hooks_on initialiser below at
+// process start and, once more, by ReloadFromEnv() (the replay player sets the recorded switches in main()).
+std::atomic<GlobalState*> g_global{nullptr};
+std::atomic<int> g_registered{0}; // threads ever tracked (ReloadFromEnv refuses after the first)
+
 GlobalState* G() {
-    static GlobalState* g = MakeGlobal();
+    return g_global.load(std::memory_order_acquire);
+}
+
+GlobalState* InitGlobal() {
+    GlobalState* g = MakeGlobal();
+    g_global.store(g, std::memory_order_release);
     return g;
 }
 
@@ -700,7 +710,17 @@ thread_local ThreadSlot tl_slot;
 
 } // namespace
 
-std::atomic<bool> g_hooks_on{G() != nullptr};
+std::atomic<bool> g_hooks_on{InitGlobal() != nullptr};
+
+bool ReloadFromEnv() {
+    if (g_registered.load(std::memory_order_acquire) != 0) {
+        return false; // threads already feed the old tracker
+    }
+    // The old state is not freed: a hook may still hold it (it lives as long as the process anyway).
+    GlobalState* g = InitGlobal();
+    g_hooks_on.store(g != nullptr, std::memory_order_release);
+    return true;
+}
 
 Tracker* GlobalTracker() {
     GlobalState* g = G();
@@ -718,8 +738,10 @@ void HookThreadStart(const char* name) {
     if (g == nullptr || name == nullptr || tl_slot.slot >= 0)
         return;
     const Role role = Classify(g->rules, name);
-    if (role != Role::None)
+    if (role != Role::None) {
         tl_slot.slot = g->tracker.Register(role, name);
+        g_registered.fetch_add(1, std::memory_order_acq_rel);
+    }
 }
 
 void HookWaitBegin(bool sleep) {

@@ -143,6 +143,7 @@ struct State {
     Netcore::InputFrame current{}; // inputs of the frame being simulated
     Netcore::Input8 local{};       // this PC's pad 1, latest read
     int64_t resim_run_frame = 0;   // resim: the frame of the newest Run (OnResimRun)
+    bool resim_run_predicting = false; // resim: that Run's first run was in the resim phase (the replay's: recorded)
     bool have_frame = false;
     std::mutex status_mutex;
     std::string status;
@@ -222,6 +223,8 @@ struct State {
     std::unique_ptr<Replay::Feed> feed;
     std::vector<SyncItem> seed_items; // delay-based recordings: the item list the recorded seeds index
     bool replay_mismatch_logged = false;
+    bool replay_reader_logged = false;
+    std::string replay_save_check, replay_users_check, replay_det_check; // start conditions vs. the recording
     std::atomic<bool> replay_done{false};
     std::string replay_end_text = "Replay finished";
     Netcore::Frame trace_ran_max = Netcore::kNoFrame; // newest frame run for the first time (confirmed frames wait)
@@ -457,10 +460,11 @@ Options ParseOptions() {
     MediaGate::SetFrame(JStars::FrameClock::Frame(), u64(o.det_period_us));
     {
         const auto layout = FixedLayout::FromEnv();
+        const bool wall_on = DetTime::WallOn(); // reads JSTARS_NETPLAY_EPOCH first: the epoch below is the one in use
         LOG_INFO(Lib_Pad,
                  "jstars netplay: determinism switches: fixed layout {} (floor {:#x}), wall clock {} (epoch {} s, "
                  "UTC), movie frame clock {}",
-                 layout.on ? "on" : "off", layout.floor, DetTime::WallOn() ? "on" : "off",
+                 layout.on ? "on" : "off", layout.floor, wall_on ? "on" : "off",
                  DetTime::WallEpochUs() / 1'000'000, MediaGate::On() ? "on" : "off");
     }
     // Deterministic main-thread time: switched on here (first pad read), used from the next boundary on.
@@ -868,6 +872,14 @@ void OpenTrace(State& s, const HandshakeInfo& info, bool netplay) {
     h.det = netplay ? DetText(s.opt) : std::string("offline (no netplay switches)");
     if (s.sync) {
         h.seed_list_hash = ItemListHash(s.sync->Items());
+    }
+    // Start conditions the replay must have too: the users (pads) the game can open, the save data.
+    h.pad_users = u8(std::clamp(Glue::LoggedInUsers(), 0, 4));
+    {
+        const Replay::SaveDigestInfo sd = Replay::DigestSaves(Glue::HomeDir());
+        h.has_save = true;
+        h.save_digest = sd.digest;
+        h.save_files = sd.files;
     }
     const char* dir = std::getenv("JSTARS_REPLAY_DIR");
     c.dir = Replay::SessionDir(dir != nullptr ? dir : "", Glue::UserDir(), h.session_id, h.side);
@@ -2162,7 +2174,7 @@ std::string ReplayStatus(const State& s) {
     if (!s.feed) {
         return "error";
     }
-    if (s.feed->Mismatches() > 0) {
+    if (s.feed->Mismatches() > 0 || s.feed->ReaderMismatches() > 0) {
         return "mismatch";
     }
     return s.feed->Stopped() == Replay::Feed::Stop::Gap ? "gap" : "ok";
@@ -2185,6 +2197,9 @@ void ReplayEnd(State& s, const std::string& status, const std::string& note, boo
     if (f.FirstMismatchPart() >= 0) {
         r.first_parts = Resim::Rewind::FightPartNames(f.FirstMismatchPart(), Netcore::kMaxRegions);
     }
+    r.save_check = s.replay_save_check;
+    r.users_check = s.replay_users_check;
+    r.det_check = s.replay_det_check;
     const char* rv = std::getenv("JSTARS_REPLAY_RESULT");
     const std::string out = rv != nullptr && *rv != '\0' ? std::string(rv) : s.opt.replay_path + ".result.json";
     {
@@ -2196,8 +2211,11 @@ void ReplayEnd(State& s, const std::string& status, const std::string& note, boo
         line = fmt::format("Replay finished: {} frames, {} of {} checksums matched", f.Played(), f.Compared(),
                            f.Expected());
     } else if (status == "mismatch") {
-        line = fmt::format("Replay: the game went a different way at frame {} ({} mismatches)", f.FirstMismatch(),
-                           f.Mismatches());
+        const Netcore::Frame rf = f.FirstReaderMismatch();
+        const Netcore::Frame cf = f.FirstMismatch();
+        const Netcore::Frame first = rf == Netcore::kNoFrame ? cf : cf == Netcore::kNoFrame ? rf : std::min(rf, cf);
+        line = fmt::format("Replay: the game went a different way at frame {} ({} mismatches)", first,
+                           f.Mismatches() + f.ReaderMismatches());
     } else if (status == "gap") {
         line = fmt::format("Replay stopped at frame {}: frames missing in the file", f.Played());
     } else {
@@ -2207,10 +2225,13 @@ void ReplayEnd(State& s, const std::string& status, const std::string& note, boo
     SetStatus(s, line);
     LOG_INFO(Lib_Pad,
              "jstars replay: {} ({}): {} frames run, {} checksums compared of {} recorded, {} mismatches (first at "
-             "frame {}{}); result written to {}",
+             "frame {}{}); pad reads compared {}, {} in another order (first at frame {}); start: save {}, users {}, "
+             "switches {}; result written to {}",
              status, note.empty() ? "-" : note, f.Played(), f.Compared(), f.Expected(), f.Mismatches(),
              f.FirstMismatch(), r.first_parts.empty() ? std::string() : ", fight item(s) " + r.first_parts,
-             U8Path(out).filename().string());
+             f.ReadersCompared(), f.ReaderMismatches(), f.FirstReaderMismatch(),
+             r.save_check.empty() ? "-" : r.save_check, r.users_check.empty() ? "-" : r.users_check,
+             r.det_check.empty() ? "-" : r.det_check, U8Path(out).filename().string());
     if (!at_exit) {
         Glue::ShowEnd(line, status != "ok");
         if (s.opt.replay_exit_s > 0) {
@@ -2235,6 +2256,27 @@ void ReplayCompare(State& s, Netcore::Frame f, u64 value, std::span<const u64> p
                   part >= 0 ? Resim::Rewind::FightPartNames(part, Netcore::kMaxRegions) : std::string("unknown"));
         if (s.opt.replay_stop) {
             ReplayEnd(s, "mismatch", "stopped at the first mismatch (JSTARS_REPLAY_STOP=1)");
+        }
+    }
+}
+
+// The pad the game read at the boundary of `f` against the recording's (first runs). A difference means the game
+// is already on another path, often long before a fight checksum can tell (e.g. one user logged in where the
+// recording had two: the game reads one pad per frame instead of two).
+void ReplayReader(State& s, Netcore::Frame f, int reader) {
+    if (!s.feed || s.replay_done.load()) {
+        return;
+    }
+    if (!s.feed->CompareReader(f, reader) && !s.replay_reader_logged) {
+        s.replay_reader_logged = true;
+        LOG_ERROR(Lib_Pad,
+                  "jstars replay: FIRST PAD-READ MISMATCH at frame {}: the recording read pad {} at this boundary, the "
+                  "replay read pad {}; the game is on another path from here (start conditions: save {}, users {})",
+                  f, s.feed->FirstReaderExpected() + 1, s.feed->FirstReaderActual() + 1,
+                  s.replay_save_check.empty() ? "-" : s.replay_save_check,
+                  s.replay_users_check.empty() ? "-" : s.replay_users_check);
+        if (s.opt.replay_stop) {
+            ReplayEnd(s, "mismatch", "stopped at the first pad-read mismatch (JSTARS_REPLAY_STOP=1)");
         }
     }
 }
@@ -2292,6 +2334,49 @@ bool SetupReplay(State& s) {
     if (s.feed->Expected() == 0) {
         LOG_WARNING(Lib_Pad, "jstars replay: no checksums recorded: the replay runs but cannot be checked");
     }
+    // Start conditions: the replay goes the same way only from the same save data, with as many users (pads) and
+    // the same effective determinism switches as the recording.
+    {
+        const int want = Replay::PadUsersFor(s.replay_data);
+        const int have = Glue::LoggedInUsers();
+        s.replay_users_check = want == 0 ? fmt::format("not recorded ({} here)", have)
+                               : want == have ? fmt::format("same ({})", have)
+                                              : fmt::format("different (recorded {}, here {})", want, have);
+        if (want != 0 && want != have) {
+            LOG_ERROR(Lib_Pad,
+                      "jstars replay: the recording had {} user(s) logged in, this run has {}: the game reads another "
+                      "number of pads per frame and goes another way (JSTARS_PAD_USERS; disconnect extra controllers)",
+                      want, have);
+        }
+        if (h.has_save) {
+            const Replay::SaveDigestInfo sd = Replay::DigestSaves(Glue::HomeDir());
+            const bool same = sd.digest == h.save_digest && sd.files == h.save_files;
+            s.replay_save_check =
+                same ? fmt::format("same ({} files)", sd.files)
+                     : fmt::format("different (recorded {} files {}, here {} files {})", h.save_files,
+                                   Replay::Hex16(h.save_digest), sd.files, Replay::Hex16(sd.digest));
+            if (!same) {
+                LOG_ERROR(Lib_Pad,
+                          "jstars replay: the save data differs from the recording's ({}); restore the save the "
+                          "session started from (Replay-Session.ps1 -Save; none when the recording had 0 files)",
+                          s.replay_save_check);
+            }
+        } else {
+            s.replay_save_check = "not recorded";
+        }
+        const std::string det = h.netplay != 0 ? DetText(s.opt) : std::string("offline (no netplay switches)");
+        s.replay_det_check = h.det.empty() ? "not recorded"
+                             : det == h.det  ? "same"
+                                             : fmt::format("different (recorded '{}', here '{}')", h.det, det);
+        if (!h.det.empty() && det != h.det) {
+            LOG_ERROR(Lib_Pad, "jstars replay: determinism switches differ from the recording: recorded '{}', here '{}'",
+                      h.det, det);
+        }
+        LOG_INFO(Lib_Pad, "jstars replay: start conditions: users {}, save {}, switches {}; resim phases {}",
+                 s.replay_users_check, s.replay_save_check, s.replay_det_check,
+                 (h.frame_flags & Replay::kFrameFlagPredicting) != 0 ? "recorded per frame"
+                                                                       : "taken from the phase events (older file)");
+    }
     if (s.opt.window == 0 && h.netplay != 0 && h.side == "join" && !s.replay_data.seeds.empty()) {
         if (LoadSyncItems(s.opt, s.seed_items) && ItemListHash(s.seed_items) != h.seed_list_hash) {
             LOG_WARNING(Lib_Pad, "jstars replay: the recording used another seed item list; seeds not written");
@@ -2331,6 +2416,7 @@ void ReplayStep(State& s) {
                   s.feed->Stopped() == Replay::Feed::Stop::Gap ? "frames missing in the file" : "end of the recording");
         return;
     }
+    ReplayReader(s, f, s.boundary_player);
     ReplaySeeds(s, f);
     s.current = in;
     s.have_frame = true;
@@ -2724,7 +2810,15 @@ bool ResimNet(ResimNetInfo* out) {
 
 void OnResimRun(Netcore::Frame frame, bool resim, bool predicting) {
     auto& s = Get();
+    if (s.opt.replay && s.feed) {
+        // The replay never predicts; the live run skipped the load gate on frames it first ran predicted: so does
+        // the replay (the gate's passes and waits are part of what the game saw).
+        predicting = s.feed->PredictingAt(frame);
+    }
     s.resim_run_frame = frame;
+    if (!resim) {
+        s.resim_run_predicting = predicting;
+    }
     // Session frame f runs as boundary f + 1 of the frame-derived clock (equal on both PCs, re-runs included).
     DetTime::OnBoundary(static_cast<u64>(frame) + 1);
     if (resim) {
@@ -2739,7 +2833,7 @@ void OnResimRun(Netcore::Frame frame, bool resim, bool predicting) {
         // Lockstep (no prediction): the load gate as in delay-based play.
         LoadGate(s, static_cast<s32>(frame));
     }
-    AfterBoundary(s, static_cast<u64>(frame) + 1, !predicting);
+    AfterBoundary(s, static_cast<u64>(frame) + 1, !predicting || s.opt.replay); // the replay: every frame final
 }
 
 void OnResimAudio(Netcore::Frame frame, bool resim, bool predicting, int reader) {
@@ -2835,13 +2929,16 @@ void WaitForRemote() {
 void TraceRun(Netcore::Frame frame, const Netcore::InputFrame& in, bool resim, int reader, bool rewound,
               Netcore::Frame was_at) {
     auto& s = Get();
+    if (s.opt.replay && !resim) {
+        ReplayReader(s, frame, reader);
+    }
     if (!s.trace_on) {
         return;
     }
     if (rewound) {
         s.trace.Rewind(NowUs(), was_at, frame, in);
     }
-    s.trace.Ran(frame, in, resim, resim ? nullptr : &s.local_raw, reader);
+    s.trace.Ran(frame, in, resim, resim ? nullptr : &s.local_raw, reader, s.resim_run_predicting);
     if (!resim) {
         s.trace_ran_max = std::max(s.trace_ran_max, frame);
     }
@@ -2880,7 +2977,7 @@ bool ApplyReplayEnv() {
         return true;
     }
     const Replay::Header& h = s.replay_data.header;
-    const Replay::EnvList plan = Replay::PlanReplayEnv(h, AllEnv());
+    const Replay::EnvList plan = Replay::PlanReplayEnv(h, AllEnv(), Replay::PadUsersFor(s.replay_data));
     std::string set;
     for (const auto& [k, v] : plan) {
         PutEnv(k, v);
@@ -2893,6 +2990,11 @@ bool ApplyReplayEnv() {
              s.replay_data.frames.size(), s.replay_data.blocks_ok,
              s.replay_data.blocks_bad != 0 ? fmt::format(", {} damaged", s.replay_data.blocks_bad) : std::string(),
              set);
+    // The load sync configuration was read before main() from the start-up environment (no JSTARS_NETPLAY then):
+    // read it again with the recorded switches, before any guest thread starts.
+    if (!LoadSync::ReloadFromEnv()) {
+        LOG_ERROR(Lib_Pad, "jstars replay: load sync could not take the recorded switches (threads already tracked)");
+    }
     if (h.build_id != BuildId()) {
         LOG_WARNING(Lib_Pad,
                     "jstars replay: recorded with another build ({}); this build may run the game differently, so a "
