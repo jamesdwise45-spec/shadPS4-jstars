@@ -72,6 +72,28 @@ inline Availability available(Entry e, Mode m, bool server_set, bool quick_in_ba
 
 struct RecentRow { std::string name, when, mode; };
 
+// ---- the room ping (before a match: through the meeting server) ---------------------------------------------------------
+constexpr size_t kRttSamples = 3;
+
+// The median of up to kRttSamples round trips (-1 = none).
+inline int rtt_median(std::vector<int> v)
+{
+    if (v.empty()) return -1;
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2] + 1) / 2;
+}
+
+// Both members' reported round trips to the meeting server, summed: about the path between them (-1 = a member has
+// not reported one, or the room is not full).
+inline int room_ping_about(const Room& r)
+{
+    if (!r.slots[0].present || !r.slots[1].present || r.slots[0].rtt_ms < 0 || r.slots[1].rtt_ms < 0) return -1;
+    return r.slots[0].rtt_ms + r.slots[1].rtt_ms;
+}
+
+inline std::string room_ping_text(int ms) { return "Ping about " + std::to_string(std::min(ms, 999)) + " ms."; }
+
 struct FlowConfig {
     Who who;                     // pid, online name, mode, build digest
     std::string signal_url;      // the Worker ("" = none)
@@ -234,6 +256,9 @@ public:
     int pending() const { return static_cast<int>(pending_.size()); }
     // True once the service answered "out for a long time" (Err::Unavailable): the glue keeps the lobby closed for a while.
     bool unavailable() const { return unavailable_; }
+    // This client's round trip to the meeting server: the median of its last kRttSamples answered room requests (-1 =
+    // none yet). Sent with heartbeats and readies as "rtt_ms".
+    int own_rtt() const { return rtt_median(rtt_); }
 
 private:
     enum class Purpose : uint8_t { List, Create, Join, JoinCode, Heartbeat, Ready, Leave, Quick, QuickPoll, QuickCancel, Rematch, Bye,
@@ -245,10 +270,16 @@ private:
     {
         const int id = next_request_id();
         pending_[id] = p;
+        sent_at_[id] = now_;
         Out o;
         o.kind = OutKind::Http, o.id = id, o.req = std::move(r);
         out_.push_back(std::move(o));
         return id;
+    }
+    void add_rtt(int ms)
+    {
+        rtt_.push_back(std::max(0, ms));
+        if (rtt_.size() > kRttSamples) rtt_.erase(rtt_.begin());
     }
     bool waiting(Purpose p) const
     {
@@ -383,6 +414,8 @@ private:
     int64_t now_ = 0;
     std::vector<Out> out_;
     std::map<int, Purpose> pending_;
+    std::map<int, int64_t> sent_at_;   // when each pending request went out (the room ping)
+    std::vector<int> rtt_;             // the last kRttSamples round trips of answered room requests (oldest first)
     Handoff link_;                  // Connecting: the session being started
     bool handoff_written_ = false;  // Connecting: the glue wrote the hand-off file (no cancel any more)
     std::string busy_;
@@ -423,7 +456,7 @@ private:
             digest_logged_ = true;
             log("host_save", {{"room", room_.id}, {"digest", cfg_.save_digest}, {"blob", blob.empty() ? "0" : "1"}});
         }
-        send(Purpose::Ready, req_ready(room_.id, token_, ready, std::string(), blob));
+        send(Purpose::Ready, req_ready(room_.id, token_, ready, std::string(), blob, own_rtt()));
     }
     void send_bye(const std::string& reason = {})
     {
@@ -562,7 +595,7 @@ inline void Flow::tick(int64_t now_ms)
         send_ready(ready_retry_value_);
     }
     if (screen_ == Screen::Room && in_room() && now_ >= next_hb_ && !waiting(Purpose::Heartbeat)) {
-        send(Purpose::Heartbeat, req_heartbeat(room_.id, token_));
+        send(Purpose::Heartbeat, req_heartbeat(room_.id, token_, own_rtt()));
         next_hb_ = now_ + hb_interval(room_);
     }
     if (screen_ == Screen::Quick && !ticket_.empty() && now_ >= next_poll_ && !waiting(Purpose::QuickPoll) && dlg_ == Dlg::None) {
@@ -592,6 +625,14 @@ inline void Flow::reply(int id, const Reply& r)
     if (it == pending_.end()) return;
     const Purpose p = it->second;
     pending_.erase(it);
+    if (const auto st = sent_at_.find(id); st != sent_at_.end()) {
+        // a room request the meeting server answered (any answer): one round trip for the room ping
+        const bool room_call = p == Purpose::Create || p == Purpose::Join || p == Purpose::JoinCode ||
+                               p == Purpose::Heartbeat || p == Purpose::Ready || p == Purpose::Rematch;
+        if (room_call && r.err != Err::Network && st->second > 0 && now_ >= st->second)
+            add_rtt(static_cast<int>(std::min<int64_t>(now_ - st->second, kRttMaxMs)));
+        sent_at_.erase(st);
+    }
     if (r.err == Err::Unavailable) unavailable_ = true;
     switch (p) {
     case Purpose::List:
@@ -693,7 +734,7 @@ inline void Flow::reply(int id, const Reply& r)
             return;
         }
         if (r.err == Err::WrongState) {     // the room started meanwhile (LOBBY_REVIEW F16): read it now
-            if (!waiting(Purpose::Heartbeat)) send(Purpose::Heartbeat, req_heartbeat(room_.id, token_));
+            if (!waiting(Purpose::Heartbeat)) send(Purpose::Heartbeat, req_heartbeat(room_.id, token_, own_rtt()));
             return;
         }
         error(r, AfterOk::Stay);
@@ -987,6 +1028,12 @@ inline FlowView Flow::view() const
             v.body = two ? "Both players press Ready to start. The game restarts into the online match."
                          : (code.empty() ? std::string("Waiting for a player.")
                                          : "Waiting for a player. Give your friend the code " + code + ".");
+        // Before the match there is no direct path: the two players' round trips to the meeting server, summed, shown
+        // as "about" (only once the room carries both; a Worker without the field sends neither).
+        if (in_room() && two) {
+            const int about = room_ping_about(room_);
+            if (about >= 0) v.body += "  " + room_ping_text(about);
+        }
         // The name in the label column, the state in the value column: a name can never pass for a state (LOBBY_REVIEW F8).
         for (int s = 0; s < 2; s++) {
             Row row;

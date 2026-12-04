@@ -36,7 +36,11 @@ struct Slot {
     bool present = false;
     std::string name;
     bool ready = false;
+    int rtt_ms = -1;     // this member's round trip to the meeting server as it reported it ("rtt_ms"; -1 = not sent)
 };
+
+// A reported round trip to the meeting server: whole ms, 0..kRttMaxMs, else not sent / not shown.
+constexpr int kRttMaxMs = 5000;
 
 struct Candidate {
     std::string kind;   // lan vpn ipv6 public router punch relay
@@ -226,18 +230,23 @@ inline Request req_leave(const std::string& room_id, const std::string& token)
 {
     return {"POST", "/v1/rooms/" + detail::safe_id(room_id) + "/leave", Json::dump(detail::token_body(token))};
 }
-inline Request req_heartbeat(const std::string& room_id, const std::string& token)
+// rtt_ms: this client's round trip to the meeting server (median of its last room requests; -1 = not sent). A Worker
+// without the field ignores it; one with it shows each member's value in the room's slots ("rtt_ms").
+inline Request req_heartbeat(const std::string& room_id, const std::string& token, int rtt_ms = -1)
 {
-    return {"POST", "/v1/rooms/" + detail::safe_id(room_id) + "/heartbeat", Json::dump(detail::token_body(token))};
+    Json::Value b = detail::token_body(token);
+    if (rtt_ms >= 0) b.set("rtt_ms", Json::Value::number(static_cast<double>(std::min(rtt_ms, kRttMaxMs))));
+    return {"POST", "/v1/rooms/" + detail::safe_id(room_id) + "/heartbeat", Json::dump(b)};
 }
 // save: the netplay save digest (LOBBY_REVIEW F3; "" = not sent). The Worker refuses a ready whose digest differs from the
 // other slot's with save_differs (requested API change).
 // save_blob: the host's (slot 0) netplay save for the joiner (LOBBY_ROOMS_API "Save blob"; "" = not sent).
 inline Request req_ready(const std::string& room_id, const std::string& token, bool ready, const std::string& save = {},
-                         const std::string& save_blob = {})
+                         const std::string& save_blob = {}, int rtt_ms = -1)
 {
     Json::Value b = detail::token_body(token);
     b.set("ready", Json::Value::boolean(ready));
+    if (rtt_ms >= 0) b.set("rtt_ms", Json::Value::number(static_cast<double>(std::min(rtt_ms, kRttMaxMs))));
     if (!save.empty()) b.set("save", Json::Value::string(save));
     if (ready && !save_blob.empty()) b.set("save_blob", Json::Value::string(save_blob));
     return {"POST", "/v1/rooms/" + detail::safe_id(room_id) + "/ready", Json::dump(b)};
@@ -326,6 +335,8 @@ inline bool parse_room(const Json::Value& j, Room& r)
             r.slots[i].present = true;
             r.slots[i].name = x.get_str("name");
             r.slots[i].ready = x.get_bool("ready");
+            if (const Json::Value* t = x.find("rtt_ms"); t && t->is_number() && t->num >= 0 && t->num <= kRttMaxMs)
+                r.slots[i].rtt_ms = static_cast<int>(t->num + 0.5);
         }
     }
     r.age_s = clamp_int(j.get_num("age_s"), 0, 1 << 30);
