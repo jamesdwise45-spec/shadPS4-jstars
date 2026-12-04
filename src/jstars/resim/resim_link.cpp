@@ -97,6 +97,10 @@ struct Options {
     u64 park_ms = 50;
     u64 gpu_max_mb = 1024;
     u64 retry_frames = 30; // how often the region list is tried in lockstep / checked in resim
+    // JSTARS_NETPLAY_RESIM_CLOCK_STOP=<frames> (0 = off): prediction stops when the fight clock item
+    // has not changed for this many first runs (the fight ended or paused; in 2P the battle object
+    // outlives the fight, so the gate items alone never say so), and starts only while it runs.
+    u64 clock_stop = 60;
 };
 
 struct State {
@@ -142,6 +146,10 @@ struct State {
     std::array<s8, kOwnRing> reader{};
     u64 reader_fixups = 0;
     u64 hashed_live = 0; // checksums with at least one fight item resolved
+    // fight clock (the "timer" item): first runs since its hash last changed
+    int timer_item = -1;
+    u64 timer_hash = 0;
+    u64 timer_still = ~u64{0};
 };
 
 State& Get() {
@@ -160,6 +168,9 @@ Options ParseOptions() {
     o.gpu = !EnvOff("JSTARS_NETPLAY_RESIM_GPU");
     o.gate = !EnvOff("JSTARS_NETPLAY_RESIM_GATE");
     o.settle = !EnvOff("JSTARS_NETPLAY_RESIM_SETTLE");
+    if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_CLOCK_STOP"); v != nullptr && *v != '\0') {
+        o.clock_stop = std::strtoull(v, nullptr, 10);
+    }
     return o;
 }
 
@@ -412,6 +423,15 @@ bool Configure(State& s, u64 boundary_rsp) {
 
 // ---- logging / ownership -----------------------------------------------------------------------
 
+// True when the fight clock item has not changed for `frames` first runs (or does not resolve).
+// Without the item (another region list) the clock never counts as stopped.
+bool FightClockStopped(const State& s, u64 frames) {
+    if (s.timer_item < 0) {
+        return false;
+    }
+    return s.timer_still >= frames;
+}
+
 bool StickHeld(const Netcore::Input8& in) {
     return std::abs(int(in.lx) - 128) >= 64 || std::abs(int(in.ly) - 128) >= 64;
 }
@@ -548,6 +568,9 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
         if (!s.list_ok || s.boundaries < s.next_try) {
             return;
         }
+        if (FightClockStopped(s, 4)) {
+            return; // the fight clock is not running (yet, or any more)
+        }
         s.next_try = s.boundaries + s.opt.retry_frames;
         if (Configure(s, f->ctx.rsp)) {
             Net::GameLink::SetPredictionLimit(window);
@@ -565,6 +588,8 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             why = "guest mappings changed (" + Park::EventDiff(s.ev_config, Park::Events(), false) + ")";
         } else if (!Rewind::RequirementsMet(s.list_text, &note)) {
             why = "fight state gone (" + note + ")";
+        } else if (s.opt.clock_stop != 0 && FightClockStopped(s, s.opt.clock_stop)) {
+            why = fmt::format("fight clock still for {} frames", s.timer_still);
         }
         if (!why.empty()) {
             Net::GameLink::SetPredictionLimit(0);
@@ -631,11 +656,26 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                     break;
                 }
             }
+            if (!s.last_resim && s.timer_item >= 0 && size_t(s.timer_item) < out.size()) {
+                const u64 h = out[size_t(s.timer_item)];
+                if (h == 0) {
+                    s.timer_still = ~u64{0}; // not resolvable: no fight
+                } else if (h != s.timer_hash) {
+                    s.timer_still = 0;
+                } else if (s.timer_still != ~u64{0}) {
+                    ++s.timer_still;
+                }
+                s.timer_hash = h;
+            }
             return true;
         });
         Net::GameLink::SetPredictionLimit(0);
         s.list_ok = LoadList(s);
         s.reader_frame.fill(Netcore::kNoFrame);
+        s.timer_item = Rewind::FightItemIndex("timer");
+        if (s.timer_item < 0) {
+            s.opt.clock_stop = 0;
+        }
         if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_ITEMLOG"); v != nullptr && *v != '\0') {
             const std::string t(v);
             const size_t dash = t.find('-');
@@ -677,6 +717,8 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
         switch (r.kind) {
         case Driver::Kind::Run: {
             Net::GameLink::OnResimRun(r.frame, r.resim, s.phase != Phase::Lockstep);
+            const bool rewound = r.resim && s.last_run != Netcore::kNoFrame && r.frame <= s.last_run;
+            const Netcore::Frame was_at = s.last_run;
             s.last_run = r.frame;
             s.last_resim = r.resim;
             Net::GameLink::SetFrameInputs(r.inputs);
@@ -699,6 +741,12 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                     s.reader_frame[k] = r.frame;
                     s.reader[k] = s8(player);
                 }
+            }
+            if (rewound) {
+                LOG_INFO(Lib_Pad,
+                         "jstars resim: rewind to frame {} (last run {}, depth {}); resumed read is player {}'s, "
+                         "the read that found the correction was player {}'s",
+                         r.frame, was_at, was_at - r.frame + 1, reader + 1, player + 1);
             }
             if (reader == 0 || reader == 1) {
                 Net::GameLink::ApplyInput(r.inputs[reader], data, count);

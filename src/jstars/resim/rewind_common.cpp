@@ -380,6 +380,28 @@ size_t FightItemCount() {
     return FightItems().size();
 }
 
+std::string FightPartNames(int part, int parts) {
+    const auto& items = FightItems();
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const int p = std::min(static_cast<int>(i), parts - 1);
+        if (p == part) {
+            out += out.empty() ? items[i].name : "," + items[i].name;
+        }
+    }
+    return out;
+}
+
+int FightItemIndex(std::string_view name) {
+    const auto& items = FightItems();
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].name == name) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
 void BeginReads() {
     tl_readable.clear();
 }

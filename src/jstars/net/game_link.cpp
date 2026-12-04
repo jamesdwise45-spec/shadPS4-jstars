@@ -604,6 +604,13 @@ void Finish(State& s) {
         e = s.loop->End();
     }
     LOG_WARNING(Lib_Pad, "jstars netplay: match ended at frame {}: {}", e.frame, e.message);
+    if (e.region >= 0 && s.opt.window > 0) {
+        LOG_WARNING(Lib_Pad,
+                    "jstars netplay: first differing checksum part {} = fight item(s) {} (here {:#018x}, other PC "
+                    "{:#018x} for the whole frame)",
+                    e.region, Resim::Rewind::FightPartNames(e.region, Netcore::kMaxRegions), e.local_value,
+                    e.remote_value);
+    }
     if (s.sync) {
         std::lock_guard lk(s.loop_mutex);
         const auto& st = s.sync->Stats();

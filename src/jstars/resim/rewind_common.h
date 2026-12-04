@@ -53,6 +53,11 @@ std::vector<u64> FightHashes();
 /// Names of the items whose hashes differ.
 std::string FightDiff(const std::vector<u64>& a, const std::vector<u64>& b);
 size_t FightItemCount();
+/// Index of the item `name` in FightHashes(), -1 if there is none.
+int FightItemIndex(std::string_view name);
+/// Names of the items behind folded checksum part `part` (Driver::FoldRegions: one item per part,
+/// the last part holds the rest).
+std::string FightPartNames(int part, int parts);
 
 /// Guest ranges behind the fight-state items, for the divergence finder: every object a chain
 /// passes through (`object_bytes` from the pointer it read) and the item block itself. Items that
