@@ -4,6 +4,7 @@
 #include "jstars/net/autostart_core.h"
 
 #include <string_view>
+#include <utility>
 
 namespace JStars::Net::Autostart {
 
@@ -104,7 +105,8 @@ Route::Route(Role role, bool probe, const MenuProbe::Config& cfg, Tuning t)
         {1, 400, 12, true, kCross},  // title -> "Press any button"
         {2, 90, 12, true, kCross},   // -> save load
         {2, 330, 12, true, kCross},  // retry (dropped once segment 3 fired)
-        {3, 400, 12, true, kCross},  // OK on "Save data loaded successfully"
+        {3, 380, 12, true, kLeft},   // "create save data?" (no save): the cursor starts on No; Left = Yes
+        {3, 400, 12, true, kCross},  // OK on "Save data loaded successfully" (or Yes on the new-save prompt)
         {4, 120, 12, true, kDown},   // main menu: three DOWNs to Free Battle
         {4, 180, 12, true, kDown},
         {4, 240, 12, true, kDown},
@@ -169,6 +171,19 @@ Output Route::StepProbe(const Observation& obs) {
     const Screen s = obs.reading.screen;
     if (s != screen_) {
         o.event = std::string("screen ") + MenuProbe::ScreenName(screen_) + " -> " + MenuProbe::ScreenName(s);
+        // With no save the save screen is the new-save prompt (Yes / No): Cross on No sends the game back to
+        // "Press any button", which asks again. Yes is pressed for (Left before every Cross there); a prompt that
+        // still comes back gives up early with the reason instead of looping until the timeout.
+        if (s == Screen::Save) {
+            saw_save_ = true;
+        }
+        if (s == Screen::Press && std::exchange(saw_save_, false) && ++save_bounces_ >= t_.max_save_bounces) {
+            screen_ = s;
+            Fail("the game keeps asking to create save data (it went back to Press any button " +
+                     std::to_string(save_bounces_) + " times)",
+                 o);
+            return o;
+        }
         screen_ = s;
         screen_since_ = b;
         ready_run_ = 0;
@@ -270,13 +285,22 @@ Output Route::StepProbe(const Observation& obs) {
             Fail(std::string("cursor does not move on ") + MenuProbe::ScreenName(s), o);
             return;
         }
-        Press(b, dir, o, dir == kDown ? "Down" : "Up");
+        Press(b, dir, o, dir == kDown ? "Down" : dir == kLeft ? "Left (Yes)" : "Up");
     };
     switch (s) {
     case Screen::Title:
     case Screen::Press:
-    case Screen::Save:
         confirm();
+        break;
+    case Screen::Save:
+        // "Save data loaded successfully" (OK only: Left does nothing) or, with no save, "create save data?" whose
+        // cursor starts on No (tests/pad/boot_to_menu.txt: LEFT, then CROSS). Left before every Cross, so a Left
+        // lost while the dialog was still coming up is made again before the repeat.
+        if (last_was_move_ && last_press_) {
+            confirm();
+        } else {
+            move(kLeft);
+        }
         break;
     case Screen::Menu:
     case Screen::Fb: {

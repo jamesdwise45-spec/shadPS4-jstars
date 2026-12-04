@@ -18,6 +18,7 @@
 #include "common/logging/log.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_painter.h"
+#include "jstars/overlay/list_fit.h"
 
 namespace JStars::Overlay::HubPainter {
 
@@ -348,12 +349,33 @@ void Painter::Rows(const std::vector<H::ItemView>& items, float y) {
     RowsCore(rows, y, nullptr);
 }
 
-void Painter::RowsCore(const std::vector<PageRow>& items, float y, std::vector<Rect>* hits) {
+void Painter::RowsCore(const std::vector<PageRow>& all, float y, std::vector<Rect>* hits) {
     const json& Ls = L("list");
-    const float x = F(Ls, "x") + ox_, w = F(Ls, "w"), rh = F(Ls, "row_h"), gap = F(Ls, "gap");
+    const float x = F(Ls, "x") + ox_, w = F(Ls, "w");
     const float label_x = F(Ls, "label_x"), value_x = F(Ls, "value_x");
     const ImU32 off_tint = C(Ls, "off_tint");
-    if (Ls.contains("panel") && Ls.at("panel").is_string()) {
+    // the list always fits between its top and the help line (list_fit.h): shorter rows, then a window that follows
+    // the focus. The panel's bottom padding stays above the help band too.
+    const bool panel = Ls.contains("panel") && Ls.at("panel").is_string();
+    const float pad_bottom = panel ? Ls.at("panel_pad")[3].get<float>() : 0.0f;
+    const json& Hb = L("help_band");
+    const float help_top = Hb.contains("rect") ? R(Hb, "rect").y : kH;
+    int focus = -1;
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (all[i].focused) {
+            focus = static_cast<int>(i);
+        }
+    }
+    const ListFit::Fit fit = ListFit::Compute(static_cast<int>(all.size()), focus, y, help_top - pad_bottom - 6.0f,
+                                              F(Ls, "row_h"), F(Ls, "gap"), F(Ls, "min_pitch", 50.0f));
+    const float rh = fit.row_h, gap = fit.gap;
+    if (hits != nullptr) {
+        for (int i = 0; i < fit.first; ++i) {
+            hits->push_back(Rect{0, 0, 0, 0}); // rows scrolled out: no mouse target, indices stay the model's
+        }
+    }
+    const std::vector<PageRow> items(all.begin() + fit.first, all.begin() + fit.first + fit.count);
+    if (panel) {
         const auto& pp = Ls.at("panel_pad");
         const float h = items.size() * (rh + gap) - gap;
         const float pl = pp[0].get<float>(), pt = pp[1].get<float>();
@@ -390,6 +412,11 @@ void Painter::RowsCore(const std::vector<PageRow>& items, float y, std::vector<R
                  r.w - value_x - 40.0f);
         }
         y += rh + gap;
+    }
+    if (hits != nullptr) {
+        for (size_t i = static_cast<size_t>(fit.first + fit.count); i < all.size(); ++i) {
+            hits->push_back(Rect{0, 0, 0, 0});
+        }
     }
 }
 

@@ -68,10 +68,13 @@
 #include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
 #include "jstars/net/netplay_profile.h"
+#include "jstars/net/traversal/signal.h"
 #include "jstars/online/session_save.h"
 #include "jstars/mode/mode.h"
 #include "jstars/overlay/hub_art.h"
+#include "jstars/overlay/hub_controller.h"
 #include "jstars/overlay/hub_painter.h"
+#include "jstars/overlay/list_fit.h"
 #include "sdl_window.h"
 
 namespace JStars::Launcher {
@@ -335,10 +338,9 @@ DoctorLine CheckUdp(bool online) {
 #endif
     d.ok = ok;
     d.text = ok ? "UDP port " + port + " can be opened" +
-                      (online ? "." : " (checked on this PC only while Online is off).")
+                      (online ? "." : " (checked on this PC only).")
                 : "UDP port " + port + " is in use by another program or another copy of the game. "
-                  "Hosting then takes the next free port, and the join code carries it; a port "
-                  "forward must match.";
+                  "A match then takes the next free port; a port forward must match.";
     return d;
 }
 
@@ -696,6 +698,7 @@ private:
     void PaintPlain(const View& v);
     void PaintPreparing();
     void Save();
+    void SyncOnline(); // the in-game online switch (online.json) -> the launcher's settings
     void ShowPicker();
     void StartCheck(const std::string& picked_utf8);
     void StartGame(Session::NetplayProfile::Role role = Session::NetplayProfile::Role::Off,
@@ -704,13 +707,15 @@ private:
     void WatchHandoff();     // a game that wrote its hand-off but does not end is ended by PID (LOBBY_REVIEW F9)
     void ClearStaleHandoffs();
     void PollFirewallPrime(); // the firewall prompt before a linked relaunch (firewall_prime.h)
-    void SendBye(const JStars::Online::Lobby::Handoff& link); // tells the Worker this side will not come
+    // tells the Worker this side will not come; `reason`: a short key for the other PC (lobby_handoff.h req_bye)
+    void SendBye(const JStars::Online::Lobby::Handoff& link, const std::string& reason = {});
     bool ContinueLink(const JStars::Online::Lobby::Handoff& h);
     void FrontForChoice();
     bool pads_up_ = false; // FrontForChoice opened the pads (StartGame lets them go again)
     // --lobby / JSTARS_LAUNCHER_AUTOSTART=lobby: no pages, the game starts unlinked into the lobby
     void StartLobby();
     void StartLobbyFromMenu(); // the main page's "Online lobby" row (Action::LobbyStart)
+    bool online_available_ = false; // not tb0: the in-game hub and online play are in this build
     bool lobby_start_ = false;   // the next StartGame is the --lobby game (ApStart::Lobby)
     // TEST ONLY lobby autopilot (online/lobby_autopilot.h): role Off unless JSTARS_LOBBY_AUTOPILOT is set
     JStars::Online::Lobby::ApLauncher ap_;
@@ -858,6 +863,8 @@ void App::LoadState(const char* argv0) {
         c.ladder = true;
     }
     model_ = std::make_unique<Model>(s, c);
+    online_available_ = c.online_available;
+    SyncOnline();
     if (c.online_available && c.ladder) {
         firewall_check_ = std::async(std::launch::async, [] { return !Firewall::RuleExists(); });
     }
@@ -1219,6 +1226,32 @@ Session::NetplayProfile App::NetplayProfileFor(Session::NetplayProfile::Role rol
     return p;
 }
 
+// Online lives only in the game (owner 2026-12-04): the hub turns it on (asks first) and off, and writes online.json
+// (overlay/hub_controller.h). The launcher has no online row; it reads that file at start, before every game start
+// and before a lobby hand-off, and keeps launcher.json and the emulator's network switch in step. No file yet (a
+// fresh install, or an install from before the switch moved) keeps launcher.json's value; on, it is written to the
+// file so the game's hub opens online too.
+void App::SyncOnline() {
+    namespace HC = JStars::Overlay::HubController;
+    const fs::path file = HC::Root() / "online.json";
+    std::error_code ec;
+    const bool on_file = fs::exists(file, ec);
+    const bool was = model_->GetSettings().online;
+    if (on_file) {
+        model_->SetOnline(HC::LoadSaved(file).online);
+    } else if (was && online_available_) {
+        HC::Saved saved;
+        saved.online = true;
+        if (!HC::WriteSaved(file, saved)) {
+            LOG_WARNING(Frontend, "jstars launcher: could not write {}", file.string());
+        }
+    }
+    if (model_->GetSettings().online != was) {
+        LOG_INFO(Frontend, "jstars launcher: online {} (set in the game)", model_->GetSettings().online ? "on" : "off");
+        Save();
+    }
+}
+
 void App::Save() {
     const auto& s = model_->GetSettings();
     const std::string text = DumpSettings(s, settings_text_);
@@ -1404,21 +1437,39 @@ void App::PaintPlain(const View& v) {
         y += p.Text(v.body, 120, y, 36, kText, 0.0f, 1680) + 50;
     }
     const bool dialog = v.dialog != DialogKind::None;
-    for (const auto& r : v.rows) {
-        if (r.focused) {
-            p.Box(160, y, 1760, y + 70, IM_COL32(255, 204, 0, 45));
-            p.Box(160, y, 168, y + 70, kGold);
+    // the rows stay above the help line (950) like the art painter's (list_fit.h)
+    int focus = -1;
+    for (size_t i = 0; i < v.rows.size(); ++i) {
+        if (v.rows[i].focused) {
+            focus = static_cast<int>(i);
         }
-        p.Text(r.label, 200, y + 12, 40, r.enabled ? (r.focused ? kGold : kText) : kDim);
+    }
+    const Overlay::ListFit::Fit fit =
+        Overlay::ListFit::Compute(static_cast<int>(v.rows.size()), focus, y, 940.0f, 70.0f, 12.0f, 50.0f);
+    const float rh = fit.row_h;
+    for (size_t i = 0; i < v.rows.size(); ++i) {
+        const auto& r = v.rows[i];
+        if (static_cast<int>(i) < fit.first || static_cast<int>(i) >= fit.first + fit.count) {
+            if (!dialog) {
+                hits_.rows.push_back(std::array<float, 4>{0, 0, 0, 0}); // scrolled out: no mouse target
+            }
+            continue;
+        }
+        if (r.focused) {
+            p.Box(160, y, 1760, y + rh, IM_COL32(255, 204, 0, 45));
+            p.Box(160, y, 168, y + rh, kGold);
+        }
+        const float ty = y + (rh - 46.0f) / 2.0f;
+        p.Text(r.label, 200, ty, 40, r.enabled ? (r.focused ? kGold : kText) : kDim);
         if (!r.value.empty()) {
-            p.Clip(1000, y, 1740, y + 70);
-            p.Text(r.value, 1000, y + 12, 40, r.focused ? kText : kDim);
+            p.Clip(1000, y, 1740, y + rh);
+            p.Text(r.value, 1000, ty, 40, r.focused ? kText : kDim);
             p.Unclip();
         }
         if (!dialog) {
-            hits_.rows.push_back(p.Screen(160, y, 1760, y + 70));
+            hits_.rows.push_back(p.Screen(160, y, 1760, y + rh));
         }
-        y += 82;
+        y += rh + fit.gap;
     }
     if (!v.help.empty()) {
         p.Text(v.help, 120, 950, 32, v.notice ? kGold : kDim, 0.0f, 1680);
@@ -1478,6 +1529,7 @@ void App::PaintPreparing() {
 void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lobby::Handoff* lobby) {
     using Role = Session::NetplayProfile::Role;
     const bool lobby_link = lobby != nullptr && lobby->kind == JStars::Online::Lobby::HandoffKind::Link;
+    SyncOnline(); // the game may have turned online on or off since the last start
     const Settings& s = model_->GetSettings();
     const fs::path game_dir = FromUtf8(s.game_dir);
     const fs::path eboot = game_dir / "eboot.bin";
@@ -1489,6 +1541,44 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
         model_->Notice("shadps4.exe is missing from this folder. Unzip the whole download again.");
         return;
     }
+    // the shared save of a linked session (session_save.h): the lobby game that just ended left the host's save in
+    // its session folder; a linked start runs on a copy of it, every other start removes the copy
+    // (bound to the lobby session id; join-by-code has none). Every linked start gets a session save root, never the
+    // players' own saves: the host's save, else an empty folder where the game makes a fresh save (PRERELEASE S3).
+    // A host save this PC cannot use never falls back to another save: the start is refused (both PCs on the same
+    // save, or no match). Decided before this start touches the session record, so a refusal leaves no half session.
+    namespace SS = JStars::Online::SessionSave;
+    std::string save_note, save_id;
+    bool host_save_unusable = false;
+    const bool linked = role != Role::Off;
+    const fs::path save_root =
+        SS::PrepareRoot(session_dir_, lobby_link ? lobby->sid : std::string(), user_ / "jstars" / "session_save",
+                        root_ / "user" / "minimal_save", linked, &save_note, &save_id, &host_save_unusable);
+    LOG_INFO(Frontend, "jstars launcher: save: {}{}", save_note, save_id.empty() ? "" : " (" + save_id + ")");
+    if (linked && save_root.empty()) {
+        LOG_ERROR(Frontend, "jstars launcher: {}; the online match is not started",
+                  host_save_unusable ? "the host's save could not be used" : "no session save folder");
+        if (lobby_link) {
+            SendBye(*lobby, host_save_unusable ? SS::kByeReasonSave : "");
+        } else if (role == Role::Join) {
+            // join-by-code: the host waits on the session of the code; tell it this side will not come
+            JStars::Net::Traversal::LadderCode code;
+            if (JStars::Net::Traversal::DecodeLadderCode(model_->JoinCode(), code) == JStars::Net::JoinCodeError::Ok) {
+                JStars::Online::Lobby::Handoff link;
+                link.kind = JStars::Online::Lobby::HandoffKind::Link;
+                link.host = false;
+                link.sid = JStars::Net::Traversal::SessionId(code.nonce);
+                char hex[17];
+                std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(code.nonce));
+                link.nonce = hex;
+                SendBye(link);
+            }
+        }
+        model_->NetplayEnded(host_save_unusable ? SS::kHostSaveUnusableText
+                                                : "The online match could not start: its save folder could not be made.",
+                             false);
+        return;
+    }
     const auto sessions = user_ / "jstars" / "sessions";
     session_ = {};
     session_.id = RandomId();
@@ -1497,24 +1587,6 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     session_.record_perf = s.record_perf;
     session_.mode = Mode::Key(s.mode);
     session_.netplay = role == Role::Host ? "host" : role == Role::Join ? "join" : "";
-    // the shared save of a linked session (session_save.h): the lobby game that just ended left the host's save in
-    // its session folder; a linked start runs on a copy of it, every other start removes the copy
-    // (bound to the lobby session id; join-by-code has none). Every linked start gets a session save root, never the
-    // players' own saves: the host's save, else an empty folder where the game makes a fresh save (PRERELEASE S3).
-    std::string save_note;
-    const bool linked = role != Role::Off;
-    const fs::path save_root = JStars::Online::SessionSave::PrepareRoot(
-        session_dir_, lobby_link ? lobby->sid : std::string(), user_ / "jstars" / "session_save",
-        root_ / "user" / "minimal_save", linked, &save_note);
-    LOG_INFO(Frontend, "jstars launcher: save: {}", save_note);
-    if (linked && save_root.empty()) {
-        LOG_ERROR(Frontend, "jstars launcher: no session save folder; the online match is not started");
-        model_->Notice("The online match could not start: its save folder could not be made.");
-        if (lobby_link) {
-            SendBye(*lobby);
-        }
-        return;
-    }
     session_dir_ = sessions / Session::Stamp(session_.started);
     std::error_code ec;
     fs::create_directories(session_dir_, ec);
@@ -1552,7 +1624,9 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     for (const auto& [key, value] : JStars::Net::Profile::TesterSessionEnv(s.record_perf)) {
         SDL_SetEnvironmentVariable(env, key.c_str(), value.c_str(), true);
     }
-    if (s.online) {
+    // the in-game hub (touchpad hold / F2) is always there when this build has online play: with online off it offers
+    // to turn it on (online lives only in the game, owner 2026-12-04)
+    if (online_available_) {
         SDL_SetEnvironmentVariable(env, "JSTARS_HUB", "1", true);
     } else {
         SDL_UnsetEnvironmentVariable(env, "JSTARS_HUB");
@@ -1638,6 +1712,9 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     }
     // the linked session's shared save (session_save.h)
     netplay_env.emplace_back(JStars::Online::SessionSave::kEnvSaveRoot, save_root.empty() ? "" : Utf8(save_root));
+    // which save that is: a word of the match settings, so two PCs on different saves never link (both refuse with
+    // kHostSaveUnusableText)
+    netplay_env.emplace_back(JStars::Online::SessionSave::kEnvSaveId, linked ? save_id : std::string());
     for (const auto& [key, value] : netplay_env) {
         if (value.empty()) {
             SDL_UnsetEnvironmentVariable(env, key.c_str());
@@ -1805,6 +1882,7 @@ bool App::TakeLobbyHandoff() {
     if (!text) {
         return false;
     }
+    SyncOnline(); // the player turned online on in the game's hub: the firewall question below sees it
     std::error_code ec;
     fs::remove(file, ec); // used once
     LB::Handoff h;
@@ -1898,10 +1976,11 @@ bool App::ContinueLink(const JStars::Online::Lobby::Handoff& h) {
 // Online must already be on in launcher.json: the switch never turns it on.
 void App::StartLobby() {
     namespace LB = JStars::Online::Lobby;
+    SyncOnline();
     const Settings& s = model_->GetSettings();
     if (!s.online) {
-        LOG_ERROR(Frontend, "jstars launcher: --lobby: online is off in launcher.json; staying on the pages");
-        model_->Notice("Online is off. --lobby needs it on in the launcher's settings.");
+        LOG_ERROR(Frontend, "jstars launcher: --lobby: online is off (online.json / launcher.json); staying on the pages");
+        model_->Notice("Online is off. Turn it on in the game first (hold the touchpad or press F2).");
         lobby_start_ = false;
         ap_.cfg = {};
         return;
@@ -1950,11 +2029,11 @@ void App::FrontForChoice() {
     SDL_RaiseWindow(window_);
 }
 
-void App::SendBye(const JStars::Online::Lobby::Handoff& link) {
+void App::SendBye(const JStars::Online::Lobby::Handoff& link, const std::string& reason) {
     JStars::Online::Lobby::Request req;
     // the launcher's own Worker (launcher.json or the release's), never one from the hand-off
     const std::string base = EffectiveSignalUrl(model_->GetSettings());
-    if (base.empty() || !JStars::Online::Lobby::req_bye(link, &req)) {
+    if (base.empty() || !JStars::Online::Lobby::req_bye(link, &req, reason)) {
         LOG_WARNING(Frontend, "jstars launcher: no bye sent (no lobby server or no session)");
         return;
     }

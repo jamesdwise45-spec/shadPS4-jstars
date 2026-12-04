@@ -20,7 +20,7 @@ static std::string lower(std::string s)
 }
 static bool bad_word(const std::string& s)
 {
-    if (lower(s).find("rollback") != std::string::npos) return true;
+    if (lower(s).find(std::string("roll") + "back") != std::string::npos) return true;   // the technique's name
     if (s.find("AI") != std::string::npos) return true;   // the acronym, any position
     const std::string l = lower(s);                         // "ai" as a whole word
     for (size_t i = l.find("ai"); i != std::string::npos; i = l.find("ai", i + 1)) {
@@ -118,15 +118,17 @@ int main(int, char**)
             if (i > 0) CHECK(text(t)[0] != 0);
         }
         CHECK(static_cast<int>(keys.size()) == kTextCount);
-        CHECK(bad_word("Rollback on") && bad_word("ROLLBACK") && bad_word("an AI") && bad_word("ai menus") && !bad_word("Try again"));
+        CHECK(bad_word(std::string("Roll") + "back on") && bad_word(std::string("ROLL") + "BACK") && bad_word("an AI") && bad_word("ai menus") && !bad_word("Try again"));
         CHECK(std::string(text(Text::SetNetcodeLabel)) == "Netcode: the game's own (delay-based)");
         for (int p = 0; p < 3; p++)
             for (const auto& r : kb_rows(static_cast<KbPage>(p))) for (const auto& g : r) CHECK(utf8_len(g) == 1);
     }
 
-    // ---- fresh install: OnlineOff; Go online needs confirm, default No -----------------------------------------------------------------
+    // ---- fresh install: OnlineOff; Go online needs confirm, default No (no lobby service: a hub server is needed) -------------------
     {
-        Model m;
+        Config oc;
+        oc.lobby_server = false;
+        Model m(oc);
         View v = m.view();
         CHECK(v.page == Page::OnlineOff && !v.online && v.tabs.empty() && v.title == Text::OffTitle && v.body == Text::OffBody);
         CHECK(v.items.size() == 3 && focused(v) == ItemId::GoOnline);
@@ -154,6 +156,33 @@ int main(int, char**)
         CHECK(focused(m.view()) == ItemId::Back && m.input(Input::Cross).kind == ActionKind::Close);
         CHECK(m.input(Input::Circle).kind == ActionKind::Close);
         CHECK(m.input(Input::L1).kind == ActionKind::None && m.page() == Page::OnlineOff);
+    }
+
+    // ---- the lobby service (the release): online lives only in the game. Turn online on asks first (No focused), Yes turns it on
+    // with no hub server; the lobby home offers Turn online off, which turns it off again --------------------------------------
+    {
+        Config c;
+        c.profiles = {ProfileEntry{"p1", "Aki"}};
+        Model m(c);
+        View v = m.view();
+        CHECK(v.page == Page::OnlineOff && !v.online && focused(v) == ItemId::GoOnline);
+        CHECK(std::string(text(Text::ItemGoOnline)) == "Turn online on" && std::string(text(Text::DlgGoOnlineTitle)) == "Turn online on?");
+        m.input(Input::Cross);
+        v = m.view();
+        CHECK(v.dialog.kind == Dialog::ConfirmGoOnline && v.dialog.buttons[1].focused && v.dialog.detail.empty());
+        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.page() == Page::OnlineOff);   // Cancel is the default
+        m.input(Input::Cross);
+        m.input(Input::Left);
+        Action a = m.input(Input::Cross);
+        CHECK(a.kind == ActionKind::EnableOnline && a.settings.server.empty() && m.busy());   // no Settings detour
+        m.set_online(true);
+        v = m.view();
+        CHECK(v.online && v.page == Page::Play && item(v, ItemId::CreateRoom)->enabled && item(v, ItemId::JoinByCode)->enabled);
+        CHECK(v.items.back().id == ItemId::GoOffline && v.items.back().label == Text::ItemTurnOffline && v.items.back().enabled);
+        focus_to(m, ItemId::GoOffline);
+        CHECK(m.input(Input::Cross).kind == ActionKind::DisableOnline);
+        m.set_online(false);
+        CHECK(m.page() == Page::OnlineOff && !m.view().online);
     }
 
     // ---- Yes with a server: EnableOnline, busy until the answer; unreachable; then online with no profile: first run --------------
@@ -254,8 +283,9 @@ int main(int, char**)
     {
         Model m = online_model();
         View v = m.view();
-        CHECK(v.cols == 1 && v.items.size() == 5 && focused(v) == ItemId::QuickMatch);
+        CHECK(v.cols == 1 && v.items.size() == 6 && focused(v) == ItemId::QuickMatch);
         for (const auto& it : v.items) CHECK(it.enabled && !it.soon);
+        CHECK(v.items.back().id == ItemId::GoOffline);   // Turn online off, last
         m.input(Input::Down);
         m.input(Input::Down);
         CHECK(focused(m.view()) == ItemId::RoomList);
@@ -263,7 +293,9 @@ int main(int, char**)
         CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 2 && m.page() == Page::Play);
         m.input(Input::Up);
         m.input(Input::Up);
-        m.input(Input::Up);   // wraps to Recent Players
+        m.input(Input::Up);   // wraps to Turn online off
+        CHECK(focused(m.view()) == ItemId::GoOffline);
+        m.input(Input::Up);
         CHECK(focused(m.view()) == ItemId::RecentPlayers && m.input(Input::Cross).lobby == 4);
         // Base: Quick Match and the room list greyed with the reason; Create Room first
         Config bc;
@@ -277,6 +309,8 @@ int main(int, char**)
         CHECK(focused(b.view()) == ItemId::JoinByCode);
         b.input(Input::Down);
         CHECK(focused(b.view()) == ItemId::RecentPlayers);
+        b.input(Input::Down);
+        CHECK(focused(b.view()) == ItemId::GoOffline);
         b.input(Input::Down);
         CHECK(focused(b.view()) == ItemId::CreateRoom);
         b.set_lobby(false, true, true);   // owner switch: Quick Match in Base

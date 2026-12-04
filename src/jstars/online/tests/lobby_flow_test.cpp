@@ -615,8 +615,13 @@ int main()
         start(a, b);
         CHECK(a.flow.screen() == Screen::Connecting && a.handoffs.size() == 1);
         CHECK(a.flow.view().help.find("Circle") != std::string::npos);
+        CHECK(a.flow.handoff_wanted());   // the glue may write the hand-off file now
         int calls = g_srv.calls;
-        press(a, In::Circle);
+        // Circle in the same frame as the save write finishing: the input is handled first, and after it the glue
+        // must not write the file any more (FIX_REVIEW 2: TryHandoff asks handoff_wanted())
+        a.flow.input(In::Circle);
+        CHECK(!a.flow.handoff_wanted());
+        pump(a);
         CHECK(a.cancels == 1 && a.flow.screen() == Screen::Closed && a.closes == 1 && g_srv.calls >= calls + 1);
         bool bye = false;
         for (const auto& l : a.logs) bye = bye || l.find("\"session_bye\"") != std::string::npos;
@@ -630,10 +635,21 @@ int main()
         CHECK(c.flow.view().dialog && c.flow.view().dialog_title == "Can't start the match" && g_srv.calls >= calls + 1);
         press(c, In::Cross);
         CHECK(c.flow.screen() == Screen::Closed && c.closes == 1);
+        // the host's save could not be stashed here: its own words, and the bye names the reason
+        Client g(cfg("c1c10000c1c10000c1c10000c1c1aaaa", "Quin")), hh(cfg("d1d10000d1d10000d1d10000d1d1bbbb", "Rae"));
+        start(g, hh);
+        g.flow.handoff_failed("Couldn't use the host's save, so the match can't start.", "host_save_unusable");
+        pump(g);
+        CHECK(g.flow.view().dialog && g.flow.view().dialog_text.size() == 1 &&
+              g.flow.view().dialog_text[0] == "Couldn't use the host's save, so the match can't start.");
+        bool reason_logged = false;
+        for (const auto& l : g.logs) reason_logged = reason_logged || l.find("host_save_unusable") != std::string::npos;
+        CHECK(reason_logged);
         // once written, neither applies
         Client e(cfg("a1a10000a1a10000a1a10000a1a1aaaa", "Oli")), f(cfg("b1b10000b1b10000b1b10000b1b1bbbb", "Pat"));
         start(e, f);
         e.flow.handoff_done();
+        CHECK(!e.flow.handoff_wanted());   // written once: never again
         e.flow.handoff_failed();
         press(e, In::Circle);
         CHECK(e.flow.screen() == Screen::Connecting && !e.flow.view().dialog && e.cancels == 0);

@@ -17,12 +17,12 @@
 // "jsr=1;ver=<build>;mode=1v1|2v2;rb=0|1;host=<host's online name>[;name=<room name>]". Only what the Rooms page shows (the host's name is in
 // ROOM_LIST anyway): no address, port, user id or round trip. A tag whose host is not the room's owner now (the host left, and an older
 // build kept the room data) is taken as no tag.
-// A room of an older build (no tag) is listed too: its mode, name and version show as "?", and it is never said to get rollback.
+// A room of an older build (no tag) is listed too: its mode, name and version show as "?", and it is never said to get the best netcode.
 //
 // What a room's mode means (jsp_net_native.cpp versus notes): every Friendly Match room has 4 places and every fight is 2 vs 2 fighters, empty
 // places are COM. "1 vs 1" is the host's choice of 2 humans (each with a COM partner), "2 vs 2" of 3-4 humans. A room without a tag goes in the
 // 1 vs 1 tab while it would have 2 humans with this player, else in 2 vs 2 (its mode still shows "?"). 3 vs 3 is coming later (the user's
-// decision): its tab is disabled, a 3v3 room is never rollback, and this build never tags a room 3v3.
+// decision): its tab is disabled, a 3v3 room never gets the best netcode, and this build never tags a room 3v3.
 #ifndef JSTARS_ONLINE_ROOMS_H
 #define JSTARS_ONLINE_ROOMS_H
 
@@ -76,17 +76,17 @@ enum class Ver { Unknown = 0, Match = 1, Other = 2 };
 enum class Rb { No = 0, Yes = 1, Maybe = 2 };   // Maybe: an untagged room (an older build, version unknown)
 struct Netcode { Rb rb = Rb::No; const char* text = ""; };
 // mode: the room's tab mode; tagged / host_rb: whether it has a tag and the tag's rb; players: the humans the fight would have with this
-// player; max_players_setting: this PC's JSTARS_ROLLBACK_MAX_PLAYERS (jsp4::max_players: 2..4). jsp_net_repsn.h refuses rollback on any build
-// mismatch (no fallback), so only a tag with this build's version can say Rollback.
+// player; max_players_setting: this PC's 3-4 player netcode setting (jsp4::max_players: 2..4). jsp_net_repsn.h refuses the best netcode on any build
+// mismatch (no fallback), so only a tag with this build's version can say Best netcode.
 inline Netcode netcode_for(Mode mode, Ver ver, bool tagged, bool host_rb, int players, int max_players_setting)
 {
     if (mode == Mode::M3v3) return { Rb::No, "3 vs 3: coming later" };
     if (ver == Ver::Other) return { Rb::No, "Other version: game netcode" };
     if (tagged && !host_rb) return { Rb::No, "Game netcode (host's choice)" };
-    if (players > 2 && players > max_players_setting) return { Rb::No, "Game netcode: 3-4 player rollback is off on your PC." };
-    if (ver == Ver::Unknown) return { Rb::Maybe, "Rollback if you both run the same version." };
-    if (players > 2) return { Rb::Yes, "Rollback (3-4 players)" };
-    return { Rb::Yes, "Rollback" };
+    if (players > 2 && players > max_players_setting) return { Rb::No, "Game netcode: the best netcode for 3-4 players is off on your PC." };
+    if (ver == Ver::Unknown) return { Rb::Maybe, "Best netcode if you both run the same version." };
+    if (players > 2) return { Rb::Yes, "Best netcode (3-4 players)" };
+    return { Rb::Yes, "Best netcode" };
 }
 
 // ---- the wire: ROOM_LIST and the Matching2 attribute pack ----
@@ -142,7 +142,7 @@ inline std::vector<Attr> parse_attrs(const std::string& blob)
 constexpr uint16_t kAdvertAttr = 0x4A53;   // 'J' 'S': outside the SDK's external ids 0x004C..0x0056
 constexpr size_t kAdvertMax = 200;         // PS3_M2_ADVERT_MAX
 constexpr size_t kNameMax = 24;
-struct Advert { bool ok = false; uint32_t build = 0; Mode mode = Mode::Unknown; bool rollback = false; std::string host, name; };
+struct Advert { bool ok = false; uint32_t build = 0; Mode mode = Mode::Unknown; bool resim = false; std::string host, name; };
 namespace detail {
 inline bool is_digit(char c) { return c >= '0' && c <= '9'; }
 inline bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
@@ -210,7 +210,7 @@ inline std::string make_advert(const Advert& a)
 {
     if ((a.mode != Mode::M1v1 && a.mode != Mode::M2v2) || !valid_host(a.host)) return std::string();
     char b[64];
-    std::snprintf(b, sizeof b, "jsr=1;ver=%08x;mode=%s;rb=%d", (unsigned)a.build, mode_key(a.mode), a.rollback ? 1 : 0);
+    std::snprintf(b, sizeof b, "jsr=1;ver=%08x;mode=%s;rb=%d", (unsigned)a.build, mode_key(a.mode), a.resim ? 1 : 0);
     std::string s = b;
     s += ";host=" + a.host;
     const std::string n = clean_name(a.name);
@@ -234,7 +234,7 @@ inline Advert parse_advert(const std::string& s)
             a.build = (uint32_t)std::strtoul(v.c_str(), nullptr, 16); have_ver = true;
         }
         else if (k == "mode") a.mode = mode_from_key(v);
-        else if (k == "rb") a.rollback = v == "1";
+        else if (k == "rb") a.resim = v == "1";
         else if (k == "name") a.name = clean_name(v);
         else if (k == "host") a.host = valid_host(v) ? v : std::string();
     }
@@ -252,7 +252,7 @@ inline Advert advert_of(const std::string& external, const std::string& owner)
     }
     return Advert();
 }
-// A port rollback rendezvous room (jsp_net_repsn.h: flag bit 30 and "rb=1;ver=..."): not a room a player joins from the list.
+// A port resim rendezvous room (jsp_net_repsn.h: flag bit 30 and "rb=1;ver=..."): not a room a player joins from the list.
 inline bool is_rendezvous(const WireRoom& r) { return (r.flags & 0x40000000u) && r.external.compare(0, 9, "rb=1;ver=") == 0; }
 
 // ---- one room as the page shows it ----
@@ -267,7 +267,7 @@ struct RoomEntry {
     Mode tab_mode = Mode::Unknown;   // the tab it is listed in: the tag's mode, else by the humans it would have with this player
     bool tagged = false;
     Ver ver = Ver::Unknown; uint32_t build = 0;
-    Rb rb = Rb::No; bool rollback = false; const char* netcode = "";   // for the fight this PC would join (members + 1 humans)
+    Rb rb = Rb::No; bool resim = false; const char* netcode = "";   // for the fight this PC would join (members + 1 humans)
     std::string display_name() const { return name.empty() ? std::string("?") : name; }
     std::string mode_label() const { return mode_text(mode); }
     const char* version_text() const { return ver == Ver::Match ? "Same version" : ver == Ver::Other ? "Another version" : "Not shown"; }
@@ -287,8 +287,8 @@ inline RoomEntry make_entry(const WireRoom& w, const Context& c)
         e.build = a.build; e.ver = a.build == c.own_build ? Ver::Match : Ver::Other;
     }
     else e.tab_mode = humans <= 2 ? Mode::M1v1 : Mode::M2v2;
-    const Netcode n = netcode_for(e.tab_mode, e.ver, e.tagged, a.rollback, humans, c.max_players_setting);
-    e.rb = n.rb; e.rollback = n.rb == Rb::Yes; e.netcode = n.text;
+    const Netcode n = netcode_for(e.tab_mode, e.ver, e.tagged, a.resim, humans, c.max_players_setting);
+    e.rb = n.rb; e.resim = n.rb == Rb::Yes; e.netcode = n.text;
     return e;
 }
 inline bool in_tab(const RoomEntry& e, Tab t) { return tab_enabled(t) && (t == Tab::All || (int)e.tab_mode == (int)t); }
@@ -370,7 +370,7 @@ public:
         return v;
     }
     int count(Tab t) const { int n = 0; for (const RoomEntry& e : rooms_) n += in_tab(e, t) ? 1 : 0; return n; }
-    // Quick Play (port side): a room of the tab that gets rollback for sure (a tag with this build's version), with a free place (has_place:
+    // Quick Play (port side): a room of the tab that gets the best netcode for sure (a tag with this build's version), with a free place (has_place:
     // never a tagged 1 vs 1 room that holds 2); the fullest first
     // (it starts soonest), then the newest. false = none (the page offers Create a Room).
     bool quick_pick(Tab t, RoomEntry* out) const

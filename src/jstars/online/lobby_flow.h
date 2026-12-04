@@ -15,6 +15,7 @@
 #define JSTARS_ONLINE_LOBBY_FLOW_H
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <initializer_list>
 #include <map>
@@ -83,7 +84,8 @@ struct FlowConfig {
     bool launcher = true;        // started by the launcher (see available())
     // The host's shared save (online/session_save.h MakeBlob; "" = none). Sent with Ready only while this player is slot
     // 0 (the host); the joiner gets the blob back in the session and both stash the same text. The joiner plays the
-    // host's save (or both an empty session save), so nothing is compared: save_digest is only written to the log.
+    // host's save (or both an empty session save); the linked games' handshake compares the save each PC actually
+    // started from (session_save.h SaveId), so save_digest is only written to the log.
     std::string save_blob;
     std::string save_digest;
     // The service answered "unavailable" (the platform's own 429 / 5xx page: the daily free quota) a short while ago: the
@@ -110,7 +112,7 @@ enum class OutKind : uint8_t { Http, Handoff, Close, Log, HandoffCancel };
 // them share one HTTP worker, and an old flow's answer must never land on a new flow's request.
 inline int next_request_id()
 {
-    static int n = 0;
+    static std::atomic<int> n{0};
     return ++n;
 }
 struct Out {
@@ -195,8 +197,12 @@ public:
     bool owns(int id) const { return pending_.count(id) != 0; }
     // The glue wrote the hand-off file: Connecting can no longer be cancelled (the game quits for the relaunch).
     void handoff_done() { handoff_written_ = true; }
+    // The glue may write the hand-off now: still on Connecting and not cancelled (Circle in the same frame wins:
+    // PRERELEASE follow-up 2).
+    bool handoff_wanted() const { return screen_ == Screen::Connecting && !handoff_written_; }
     // The hand-off file could not be written: the other PC is told (bye), the player is told, OK closes the lobby.
-    void handoff_failed();
+    // `why`: the dialog text instead of the default one; `bye_reason`: the bye's reason key (req_bye).
+    void handoff_failed(const std::string& why = {}, const std::string& bye_reason = {});
     // The hub is closing or the game quits: leave the room / cancel the search (fire and forget), then Closed.
     void shutdown();
     // A room update the transport pushed (same JSON as a heartbeat answer: {"room": {...}} with the member view). Ignored
@@ -395,11 +401,11 @@ private:
         }
         send(Purpose::Ready, req_ready(room_.id, token_, ready, std::string(), blob));
     }
-    void send_bye()
+    void send_bye(const std::string& reason = {})
     {
         Request req;
-        if (req_bye(link_, &req)) send(Purpose::Bye, std::move(req));
-        log("session_bye", {{"sid", link_.sid}});
+        if (req_bye(link_, &req, reason)) send(Purpose::Bye, std::move(req));
+        log("session_bye", {{"sid", link_.sid}, {"reason", reason}});
     }
     bool digest_logged_ = false;
     int64_t next_hb_ = 0;
@@ -518,12 +524,14 @@ inline void Flow::tick(int64_t now_ms)
     }
 }
 
-inline void Flow::handoff_failed()
+inline void Flow::handoff_failed(const std::string& why, const std::string& bye_reason)
 {
     if (screen_ != Screen::Connecting || handoff_written_) return;
-    send_bye();
-    log("handoff_failed", {{"room", link_.room}});
-    error_text("The online match could not be started on this PC (its files could not be written). You have left the room.",
+    send_bye(bye_reason);
+    log("handoff_failed", {{"room", link_.room}, {"reason", bye_reason}});
+    error_text(!why.empty() ? why
+                            : std::string("The online match could not be started on this PC (its files could not be "
+                                          "written). You have left the room."),
                AfterOk::Close, "Can't start the match");
 }
 

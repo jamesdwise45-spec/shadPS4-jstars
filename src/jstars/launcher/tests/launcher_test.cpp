@@ -5,6 +5,7 @@
 // folder check on made-up folders (no game data), session files, and the page model driven by
 // keyboard/pad inputs and mouse clicks. Scratch folder: the last argument.
 
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -17,12 +18,14 @@
 
 #include <nlohmann/json.hpp>
 
+#include "jstars/assets/hub_layout_data.h"
 #include "jstars/launcher/firewall_prime.h"
 #include "jstars/launcher/game_check.h"
 #include "jstars/launcher/launcher_model.h"
 #include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
 #include "jstars/netcore/tests/check.h"
+#include "jstars/overlay/list_fit.h"
 
 using namespace JStars::Launcher;
 namespace fs = std::filesystem;
@@ -298,94 +301,66 @@ int main(int argc, char** argv) {
         CHECK(t.find("Allow") != std::string::npos && t.find("ollback") == std::string::npos, "prompt text");
     }
 
-    // "Online lobby" (main page, directly under Play): online on through the usual offer, the firewall question once,
-    // then Action::LobbyStart (the app starts the game into the lobby as --lobby does); greyed without a lobby server
+    // Online lives only in the game (owner 2026-12-04): no launcher row turns it on or off, opens the lobby or Host /
+    // Join, and no launcher page or help line mentions online, the lobby, hosting or joining. The game's switch
+    // (online.json) reaches the model through SetOnline (the app reads it before every start and hand-off).
     {
         Settings st;
         st.game_dir = "D:\\g";
         st.release_signal_url = "https://meet.example.workers.dev";
-        const ModelConfig mc{true, false, "tb1-test"};
-        {
-            Model m(st, mc);
-            View v = m.BuildView();
-            const int i = RowIndex(v, RowId::OnlineLobby);
-            CHECK(i == 1 && v.rows[1].label == "Online lobby" && v.rows[1].enabled, "Online lobby row under Play");
-            CHECK(v.rows[1].desc == "Find a match: create a room, join by code, room list, quick match.", "lobby desc");
-            m.Feed(Input::Down);
-            CHECK(Focused(m.BuildView()) == RowId::OnlineLobby, "focusable");
-            CHECK(m.Feed(Input::Confirm) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline,
-                  "online off: Turn online on? first");
-            v = m.BuildView();
-            CHECK(v.dialog_title == "Turn online on?" && v.buttons.size() == 2 && v.buttons[1].focused,
-                  "the usual offer, Cancel focused");
-            CHECK(m.Feed(Input::Confirm) == Action::None && !m.GetSettings().online, "Cancel: stays off, no start");
-            m.Feed(Input::Confirm);
-            m.Feed(Input::Left);
-            CHECK(m.Feed(Input::Confirm) == Action::LobbyStart && m.GetSettings().online,
-                  "Turn on (rule present): straight to the lobby start");
-            CHECK(m.Feed(Input::Confirm) == Action::LobbyStart, "online on: no offer the second time");
+        const auto no_online_words = [](const View& v, const char* where) {
+            std::vector<std::string> texts = {v.title, v.body, v.help};
+            for (const auto& r : v.rows) {
+                texts.push_back(r.label);
+                texts.push_back(r.value);
+                texts.push_back(r.desc);
+            }
+            for (std::string t : texts) {
+                for (auto& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                for (const char* w : {"online", "lobby", "host", "join"}) {
+                    CHECK(t.find(w) == std::string::npos, "%s: \"%s\" names %s", where, t.c_str(), w);
+                }
+            }
+        };
+        for (const bool available : {true, false}) {
+            for (const bool on : {false, true}) {
+                Settings s2 = st;
+                s2.online = on;
+                Model m(s2, ModelConfig{available, false, available ? "tb1-test" : "tb0-x"});
+                View v = m.BuildView();
+                CHECK(RowIndex(v, RowId::Online) < 0 && RowIndex(v, RowId::OnlineLobby) < 0 &&
+                          RowIndex(v, RowId::HostMatch) < 0 && RowIndex(v, RowId::JoinMatch) < 0,
+                      "no online row (available %d, on %d)", available, on);
+                for (size_t i = 0; i < v.rows.size(); ++i) {
+                    m.Point(static_cast<int>(i));
+                    no_online_words(m.BuildView(), "main");
+                }
+                m.Click(RowIndex(v, RowId::OpenSettings));
+                v = m.BuildView();
+                CHECK(v.page == Page::Settings, "settings page");
+                for (size_t i = 0; i < v.rows.size(); ++i) {
+                    m.Point(static_cast<int>(i));
+                    no_online_words(m.BuildView(), "settings");
+                }
+                CHECK(m.Click(RowIndex(v, RowId::CheckPc)) == Action::RunDoctor && m.GetPage() == Page::Doctor,
+                      "check this PC");
+                v = m.BuildView();
+                for (size_t i = 0; i < v.rows.size(); ++i) {
+                    m.Point(static_cast<int>(i));
+                    no_online_words(m.BuildView(), "doctor");
+                }
+            }
         }
-        {
-            // no rule yet: the firewall question once, then the lobby start whatever the answer
-            Model m(st, mc);
-            m.SetFirewallNeeded(true);
-            m.Feed(Input::Down);
-            m.Feed(Input::Confirm);
-            m.Feed(Input::Left);
-            CHECK(m.Feed(Input::Confirm) == Action::None && m.GetDialog() == DialogKind::ConfirmFirewall,
-                  "turned on, then the firewall question");
-            CHECK(m.Feed(Input::Confirm) == Action::AllowFirewall, "Allow");
-            CHECK(m.FirewallDone(true) == Action::LobbyStart && m.GetSettings().online, "then the lobby");
-            CHECK(m.Feed(Input::Confirm) == Action::LobbyStart && m.GetDialog() == DialogKind::None,
-                  "asked once only");
-            Model n(st, mc);
-            n.SetFirewallNeeded(true);
-            n.Feed(Input::Down);
-            n.Feed(Input::Confirm);
-            n.Feed(Input::Left);
-            n.Feed(Input::Confirm);
-            CHECK(n.Feed(Input::Back) == Action::LobbyStart, "Not now: the lobby still starts");
-        }
-        {
-            // launcher.json's own server counts too
-            Settings own = st;
-            own.release_signal_url.clear();
-            own.signal_url = "https://own.example.workers.dev";
-            own.online = true;
-            Model m(own, mc);
-            m.Feed(Input::Down);
-            CHECK(m.Feed(Input::Confirm) == Action::LobbyStart, "launcher.json server");
-        }
-        {
-            // no lobby server: greyed with the reason, focusable, never starts and never turns online on
-            Settings none = st;
-            none.release_signal_url.clear();
-            Model m(none, mc);
-            m.Feed(Input::Down);
-            View v = m.BuildView();
-            CHECK(Focused(v) == RowId::OnlineLobby && !v.rows[1].enabled, "greyed but focusable");
-            CHECK(v.help == "No lobby server is set in this build.", "the reason shows");
-            CHECK(m.Feed(Input::Confirm) == Action::None && m.GetDialog() == DialogKind::None &&
-                      !m.GetSettings().online,
-                  "does nothing");
-            CHECK(m.Click(1) == Action::None, "click does nothing");
-        }
-        {
-            // the Online toggle's desc names the lobby (and the in-game keys)
-            Settings on = st;
-            on.online = true;
-            Model m(on, mc);
-            const View v = m.BuildView();
-            const std::string d = v.rows[static_cast<size_t>(RowIndex(v, RowId::Online))].desc;
-            CHECK(d.find("Online lobby") != std::string::npos && d.find("F2") != std::string::npos, "toggle desc");
-            Model off(st, mc);
-            const View w = off.BuildView();
-            CHECK(w.rows[static_cast<size_t>(RowIndex(w, RowId::Online))].desc.find("Online lobby") != std::string::npos,
-                  "off desc too");
-            // setup-check builds (no online): no lobby row
-            Model t0(st, ModelConfig{false, false, "tb0-x"});
-            CHECK(RowIndex(t0.BuildView(), RowId::OnlineLobby) < 0, "tb0: no lobby row");
-        }
+        // the game's switch reaches the model without a dialog; a setup-check build ignores it
+        Model m(st, ModelConfig{true, false, "tb1-test"});
+        CHECK(!m.GetSettings().online, "fresh: off");
+        m.SetOnline(true);
+        CHECK(m.GetSettings().online && m.GetDialog() == DialogKind::None, "on from the game, nothing asked");
+        m.SetOnline(false);
+        CHECK(!m.GetSettings().online, "off from the game");
+        Model t0(st, ModelConfig{false, false, "tb0-x"});
+        t0.SetOnline(true);
+        CHECK(!t0.GetSettings().online, "tb0: stays off");
     }
 
     // ---- the game folder check ----------------------------------------------------------------
@@ -555,39 +530,36 @@ int main(int argc, char** argv) {
 
         // main page
         v = m.BuildView();
-        CHECK(Focused(v) == RowId::Play && v.rows.size() == 10, "main rows");
-        CHECK(RowIndex(v, RowId::OnlineLobby) == 1, "Online lobby directly under Play");
-        CHECK(RowIndex(v, RowId::HostMatch) == 2 && RowIndex(v, RowId::JoinMatch) == 3, "host / join under it");
-        CHECK(RowValue(v, RowId::Online) == "Off" && RowValue(v, RowId::Enhanced) == "Off", "fresh: off, Base");
+        CHECK(Focused(v) == RowId::Play && v.rows.size() == 6, "main rows");
+        {
+            // owner 2026-12-04: Play, Mode (Base / Enhanced), Game folder, Settings, Make a support bundle, Quit
+            const RowId want[] = {RowId::Play,         RowId::Enhanced, RowId::GameFolder,
+                                  RowId::OpenSettings, RowId::Bundle,   RowId::Quit};
+            bool order = v.rows.size() == 6;
+            for (size_t i = 0; order && i < 6; ++i) order = v.rows[i].id == want[i];
+            CHECK(order, "main page order");
+            CHECK(RowIndex(v, RowId::HostMatch) < 0 && RowIndex(v, RowId::JoinMatch) < 0, "no Host / Join rows");
+            for (const auto& r : v.rows)
+                CHECK(r.desc.find("Host a match") == std::string::npos && r.desc.find("Join a match") == std::string::npos,
+                      "no row text sends players to Host / Join: %s", r.desc.c_str());
+        }
+        CHECK(RowValue(v, RowId::Enhanced) == "Base" && v.rows[1].label == "Mode", "fresh: Mode Base");
         CHECK(m.Feed(Input::Confirm) == Action::Play, "play");
 
-        // online: opt-in with a confirmation that defaults to Cancel
-        m.Feed(Input::Down); // Online lobby (no lobby server in this test: greyed, still focusable)
-        m.Feed(Input::Down); // Host a match
-        m.Feed(Input::Down); // Join a match
-        m.Feed(Input::Down);
-        CHECK(Focused(m.BuildView()) == RowId::Online, "online row");
-        CHECK(m.Feed(Input::Right) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline, "asks first");
-        v = m.BuildView();
-        CHECK(v.buttons.size() == 2 && v.buttons[1].focused, "Cancel focused");
-        CHECK(m.Feed(Input::Confirm) == Action::None && !m.GetSettings().online, "cancel keeps it off");
-        m.Feed(Input::Confirm);
-        m.Feed(Input::Left);
-        CHECK(m.Feed(Input::Confirm) == Action::SaveSettings && m.GetSettings().online, "turned on");
-        CHECK(m.Feed(Input::Left) == Action::SaveSettings && !m.GetSettings().online, "off at once");
-
-        // mode checkbox
+        // Mode: one row, Left / Right or Cross switches Base / Enhanced
         m.Feed(Input::Down);
         v = m.BuildView();
-        CHECK(Focused(v) == RowId::Enhanced, "mode row");
+        CHECK(Focused(v) == RowId::Enhanced, "mode row directly under Play");
         bool change = false;
         for (const auto& g : v.guide) change = change || g.label == "Change";
         CHECK(change, "Change in the guide on a toggle row");
         CHECK(m.Feed(Input::Confirm) == Action::SaveSettings && m.GetSettings().mode == Mode::Enhanced,
               "enhanced on");
-        CHECK(RowValue(m.BuildView(), RowId::Enhanced) == "On", "shows On");
+        CHECK(RowValue(m.BuildView(), RowId::Enhanced) == "Enhanced", "shows Enhanced");
         CHECK(m.Feed(Input::Right) == Action::SaveSettings && m.GetSettings().mode == Mode::Base, "back to Base");
-        CHECK(m.BuildView().help.find("Off") == 0, "help line explains Base");
+        CHECK(m.BuildView().help.find("Base") == 0, "help line explains Base");
+        CHECK(m.Feed(Input::Left) == Action::SaveSettings && m.GetSettings().mode == Mode::Enhanced, "Left switches");
+        m.Feed(Input::Left);
 
         // settings page and back, focus restored
         m.Feed(Input::Down); // game folder
@@ -622,12 +594,6 @@ int main(int argc, char** argv) {
         CHECK(Focused(m.BuildView()) == RowId::Bundle, "hover focuses");
         CHECK(m.Click(RowIndex(v, RowId::Play)) == Action::Play, "click plays");
         CHECK(m.Click(99) == Action::None && m.Click(-1) == Action::None, "click outside");
-        m.Click(RowIndex(v, RowId::Online));
-        CHECK(m.GetDialog() == DialogKind::ConfirmOnline, "click online asks");
-        CHECK(m.Click(0) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline, "rows dead under a dialog");
-        m.PointButton(0);
-        CHECK(m.BuildView().buttons[0].focused, "hover button");
-        CHECK(m.ClickButton(0) == Action::SaveSettings && m.GetSettings().online, "click Turn on");
 
         // the game ended badly: offer a bundle; bundle result
         m.GameEnded(false, "0x00000000");
@@ -635,6 +601,9 @@ int main(int argc, char** argv) {
         m.GameEnded(true, "0xC0000005");
         v = m.BuildView();
         CHECK(v.dialog == DialogKind::Crashed && HasText(v.dialog_text, "0xC0000005"), "crash dialog");
+        CHECK(m.Click(0) == Action::None && m.GetDialog() == DialogKind::Crashed, "rows dead under a dialog");
+        m.PointButton(0);
+        CHECK(m.BuildView().buttons[0].focused, "hover button");
         CHECK(m.Feed(Input::Confirm) == Action::MakeBundle, "make bundle");
         m.SetBusy("Making a support bundle...");
         CHECK(m.BuildView().guide.empty() && !m.BuildView().busy.empty(), "busy view");
@@ -652,12 +621,45 @@ int main(int argc, char** argv) {
         on.online = true;
         Model t0(on, ModelConfig{false, false, "tb0-x"});
         CHECK(!t0.GetSettings().online, "tb0 forces online off");
-        t0.Feed(Input::Down);
-        CHECK(t0.Feed(Input::Confirm) == Action::None && t0.GetDialog() == DialogKind::None, "no dialog");
         v = t0.BuildView();
-        CHECK(v.notice && v.help.find("later test build") != std::string::npos, "tb0 notice");
-        CHECK(RowValue(v, RowId::Online) == "Not in this build", "tb0 value");
+        CHECK(v.rows.size() == 6 && RowIndex(v, RowId::Online) < 0, "tb0: the same six rows");
         CHECK(Model(on, ModelConfig{}).BuildView().page == Page::Main, "folder set: Main first");
+    }
+
+    // ---- list fit (overlay/list_fit.h, hub_painter.cpp RowsCore) ---------------------------------
+    {
+        // the shipped layout, in design space (1920 x 1080 scaled uniformly into the window, so this holds at
+        // 1296 x 759, at the smallest window and at any other size): the last row's bottom, and the panel's padding
+        // under it, stay at or above the help line's top, for the main page (6 rows) and longer lists
+        namespace LF = JStars::Overlay::ListFit;
+        const auto lay = nlohmann::json::parse(JStars::Assets::kHubLayoutJson);
+        const auto& ls = lay.at("list");
+        const float top = lay.at("content").at("top_body").get<float>();
+        const float row_h = ls.at("row_h").get<float>(), gap = ls.at("gap").get<float>();
+        const float pad_bottom = ls.at("panel_pad")[3].get<float>();
+        const float help_top = lay.at("help_band").at("rect")[1].get<float>();
+        const float limit = help_top - pad_bottom - 6.0f; // as RowsCore
+        const float min_pitch = ls.value("min_pitch", 50.0f);
+        CHECK(top + 8 * (row_h + gap) - gap + pad_bottom > help_top, "8 rows at full size would cross the help line");
+        for (const int n : {6, 7, 8, 10, 30}) {
+            for (int focus = 0; focus < n; ++focus) {
+                const LF::Fit f = LF::Compute(n, focus, top, limit, row_h, gap, min_pitch);
+                const float bottom = LF::Bottom(f, top);
+                CHECK(bottom <= help_top && bottom + pad_bottom <= help_top,
+                      "n=%d focus=%d: last row ends at %.1f, help line at %.1f", n, focus, bottom, help_top);
+                CHECK(f.row_h + f.gap >= min_pitch - 0.01f, "n=%d: pitch %.1f >= minimum", n, f.row_h + f.gap);
+                CHECK(focus >= f.first && focus < f.first + f.count, "n=%d: focus %d shown", n, focus);
+                if (n <= 10) {
+                    CHECK(f.first == 0 && f.count == n, "n=%d: every row shown", n);
+                } else {
+                    CHECK(f.count >= 5 && f.count < n && f.first + f.count <= n, "n=%d: a window that scrolls", n);
+                }
+            }
+        }
+        CHECK(LF::Compute(6, 0, top, limit, row_h, gap, min_pitch).row_h == row_h, "the main page's 6 rows keep their size");
+        CHECK(LF::Compute(7, 0, top, limit, row_h, gap, min_pitch).row_h == row_h, "7 rows keep their size");
+        CHECK(LF::Compute(30, 29, top, limit, row_h, gap, min_pitch).first > 0, "focus at the end scrolls the list");
+        CHECK(LF::Compute(0, -1, top, limit, row_h, gap, min_pitch).count == 0, "no rows");
     }
 
     return Check::Finish("launcher_test");

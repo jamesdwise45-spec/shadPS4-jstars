@@ -42,12 +42,9 @@ std::vector<RowId> Model::Rows() const {
     case Page::Welcome:
         return {RowId::ChooseFolder, RowId::Quit};
     case Page::Main:
-        if (c_.online_available) {
-            return {RowId::Play,     RowId::OnlineLobby, RowId::HostMatch,    RowId::JoinMatch, RowId::Online,
-                    RowId::Enhanced, RowId::GameFolder,  RowId::OpenSettings, RowId::Bundle,    RowId::Quit};
-        }
-        return {RowId::Play,         RowId::Online, RowId::Enhanced, RowId::GameFolder,
-                RowId::OpenSettings, RowId::Bundle, RowId::Quit};
+        // owner 2026-12-04: online lives only in the game (the hub: hold the touchpad or press F2; turn online on and
+        // off there). No online row here; the Host / Join pages stay for tests and command-line paths (OpenHostJoin).
+        return {RowId::Play, RowId::Enhanced, RowId::GameFolder, RowId::OpenSettings, RowId::Bundle, RowId::Quit};
     case Page::Settings:
         return {RowId::RecordPerf, RowId::Fullscreen, RowId::RebuildArt, RowId::CheckPc,
                 RowId::Back};
@@ -991,8 +988,7 @@ View Model::BuildView() const {
         switch (r.id) {
         case RowId::Play:
             r.label = "Play";
-            r.desc = std::string("Start the game in ") + Mode::Name(s_.mode) + " mode" +
-                     (s_.online ? ", online on." : ".");
+            r.desc = std::string("Start the game in ") + Mode::Name(s_.mode) + " mode.";
             break;
         case RowId::OnlineLobby:
             r.label = "Online lobby";
@@ -1016,16 +1012,15 @@ View Model::BuildView() const {
             r.value = c_.online_available ? OnOff(s_.online) : "Not in this build";
             r.enabled = true;
             r.desc = !c_.online_available ? "Online play comes in a later test build."
-                     : s_.online ? "On: play online from the Online lobby, or host or join a friend's match with a "
-                                   "code. In the game, hold the touchpad (or press F2) for the lobby."
+                     : s_.online ? "On: play online from the Online lobby. In the game, hold the touchpad (or press "
+                                   "F2) for the lobby."
                                  : "Off: the game opens no network ports. Online lobby turns it on.";
             break;
         case RowId::Enhanced:
-            r.label = "Enhanced mode";
-            r.value = OnOff(enhanced);
-            r.desc = enhanced ? "On: adds HD textures, the new fighter and the extra online menus. "
-                                "Online, both players need the same mode."
-                              : "Off: the original game plus online play.";
+            r.label = "Mode";
+            r.value = enhanced ? "Enhanced" : "Base";
+            r.desc = enhanced ? "Enhanced: adds HD textures and the new fighter. Left / Right or Cross switches."
+                              : "Base: the original game. Left / Right or Cross switches.";
             break;
         case RowId::GameFolder:
             r.label = "Game folder";

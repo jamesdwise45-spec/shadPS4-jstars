@@ -224,6 +224,16 @@ public:
     }
     /// What the game's log says so far.
     void SetLink(const Session::NetplayLog& log);
+    /// The Host / Join pages (join-by-code). No row opens them (owner 2026-12-04: online lives only in the game, the
+    /// launcher has no online row); tests and command-line paths only. Asks to turn online on first, as before.
+    Action OpenHostJoin(Page target) {
+        return target == Page::Host || target == Page::Join ? OpenOnline(target) : Action::None;
+    }
+    /// The in-game online switch (the game's online.json, read by the app before each start and hand-off): no dialog,
+    /// nothing asked. Ignored when this build has no online play.
+    void SetOnline(bool on) {
+        s_.online = on && c_.online_available;
+    }
     /// The online session's game closed: back to Main; `text` (if any) in a dialog.
     void NetplayEnded(const std::string& text, bool stopped_by_player);
     /// The game's connection status file (traversal/status.h) and the seconds since the game started.

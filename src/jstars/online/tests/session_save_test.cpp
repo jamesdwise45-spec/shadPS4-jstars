@@ -181,15 +181,59 @@ int main(int argc, char** argv) {
         CHECK(StashBlob(prev, sid, blob));
         DropStash(prev);
         CHECK(!fs::exists(prev / kStashFile));
-        // a refused blob: an empty session save (never the real one)
-        Put(prev / kStashFile, sid + "\nnot base64!");
-        root = PrepareRoot(prev, sid, work, t / "none", true, &note);
-        CHECK(root == work / "root" && fs::is_empty(root) && note.find("refused") != std::string::npos);
+        // the joiner cannot use the host's save (refused): no fallback (not empty, not minimal); the start is refused
+        // (PRERELEASE follow-up: different saves never start)
+        {
+            const fs::path shipped = t / "exe2" / "user" / "minimal_save";
+            Put(shipped / "CUSA01593" / "SYSTEM-DATA" / "SAVE-DATA.DAT", "minimal");
+            Put(prev / kStashFile, sid + "\nnot base64!");
+            std::string id = "x";
+            bool unusable = false;
+            root = PrepareRoot(prev, sid, work, shipped, true, &note, &id, &unusable);
+            CHECK(root.empty() && unusable && id.empty() && !fs::exists(work / "root"));
+            CHECK(note.find("could not be used") != std::string::npos && !fs::exists(prev / kStashFile));
+            // a blob that decodes but is not zlib: the same
+            const std::string other = Base64Encode(std::string("not zlib at all"));
+            Put(prev / kStashFile, sid + "\n" + other);
+            root = PrepareRoot(prev, sid, work, shipped, true, &note, &id, &unusable);
+            CHECK(root.empty() && unusable);
+            CHECK(std::string(kHostSaveUnusableText) == "Couldn't use the host's save, so the match can't start.");
+        }
+        // both PCs with the host's blob: the same save id on both
+        {
+            const fs::path pc_a = t / "pcA", pc_b = t / "pcB";
+            std::string id_a, id_b;
+            bool unusable = true;
+            CHECK(StashBlob(pc_a / "s", sid, blob) && StashBlob(pc_b / "s", sid, blob));
+            CHECK(PrepareRoot(pc_a / "s", sid, pc_a / "work", t / "none", true, &note, &id_a, &unusable) ==
+                      pc_a / "work" / "root" &&
+                  !unusable);
+            CHECK(PrepareRoot(pc_b / "s", sid, pc_b / "work", t / "none", true, &note, &id_b, &unusable) ==
+                      pc_b / "work" / "root");
+            CHECK(id_a == id_b && id_a.rfind("host-", 0) == 0 && id_a.size() == 21);
+            // the host made no blob: neither PC has a stash, both start from an empty save, same id
+            id_a = id_b = "x";
+            const fs::path ra = PrepareRoot(pc_a / "s", sid, pc_a / "work", t / "none", true, &note, &id_a, &unusable);
+            CHECK(ra == pc_a / "work" / "root" && fs::is_empty(ra) && id_a == "none" && !unusable);
+            const fs::path rb = PrepareRoot(pc_b / "s", sid, pc_b / "work", t / "none", true, &note, &id_b, &unusable);
+            CHECK(rb == pc_b / "work" / "root" && fs::is_empty(rb) && id_b == "none" && !unusable);
+            // a blob lost on the way (the joiner got none, the host has its own): different ids, so the match
+            // settings differ and the handshake refuses on both PCs (netplay_profile_test)
+            CHECK(StashBlob(pc_a / "s", sid, blob));
+            PrepareRoot(pc_a / "s", sid, pc_a / "work", t / "none", true, &note, &id_a, &unusable);
+            PrepareRoot(pc_b / "s", sid, pc_b / "work", t / "none", true, &note, &id_b, &unusable);
+            CHECK(id_a != id_b && id_b == "none");
+            // unlinked: no id
+            PrepareRoot(pc_a / "s", "", pc_a / "work", t / "none", false, &note, &id_a, &unusable);
+            CHECK(id_a.empty());
+        }
         // join-by-code with a minimal save shipped
         const fs::path minimal = t / "exe" / "user" / "minimal_save";
         Put(minimal / "CUSA01593" / "SYSTEM-DATA" / "SAVE-DATA.DAT", "minimal");
-        root = PrepareRoot(sessions / "s3", "", work, minimal, true, &note);
+        std::string min_id;
+        root = PrepareRoot(sessions / "s3", "", work, minimal, true, &note, &min_id);
         CHECK(root == work / "root" && Get(root / "CUSA01593" / "SYSTEM-DATA" / "SAVE-DATA.DAT") == "minimal");
+        CHECK(min_id.rfind("minimal-", 0) == 0);
         // join-by-code without one: an EMPTY session save folder (the game makes a fresh save), never the real save
         root = PrepareRoot(sessions / "s3", "", work, t / "none", true, &note);
         CHECK(root == work / "root" && fs::is_directory(root) && fs::is_empty(root) &&

@@ -262,6 +262,11 @@ std::string ConfigText(const GetEnvFn& get, const std::string& mode, const std::
         add("clock_stop", Set(g("JSTARS_NETPLAY_RESIM_CLOCK_STOP")) ? Word(g("JSTARS_NETPLAY_RESIM_CLOCK_STOP"))
                                                                      : std::string("60"));
     }
+    if (Set(g("JSTARS_NETPLAY_SAVE_ID"))) {
+        // The session save both PCs boot from (online/session_save.h SaveId; the launcher sets it for every linked
+        // start): two PCs on different saves never link. Only when set, so every other text stays as it was.
+        add("save", Word(g("JSTARS_NETPLAY_SAVE_ID")));
+    }
     if (Set(g("JSTARS_NETPLAY_AUTOSTART"))) {
         // The linked autostart's presses are part of the input stream: both PCs must run the same route (a PC that
         // navigates by hand against one that autostarts would split the menus). Only when set (digests of every

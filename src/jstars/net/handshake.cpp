@@ -13,6 +13,7 @@
 
 #include "jstars/netcore/hash.h"
 #include "jstars/netcore/wire.h"
+#include "jstars/online/session_save.h"
 
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
 #define JSTARS_NET_X86 1
@@ -105,6 +106,8 @@ std::string ConfigDifferenceText(const std::string& local_text, const std::strin
         if (a == b)
             continue;
         const std::string both = " (theirs " + b + ", yours " + a + ").";
+        if (k == "save") // the session save ids (online/session_save.h SaveId): hashes mean nothing to a player
+            return std::string("the session save (save) differs. ") + Online::SessionSave::kSavesDifferText;
         if (k == "mode")
             return "the game mode differs" + both + " Both players need the same mode (Base or Enhanced) in the launcher.";
         if (k == "build")

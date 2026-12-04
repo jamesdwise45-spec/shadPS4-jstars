@@ -162,6 +162,10 @@ int main()
         CHECK(Json::parse(rq.body, b) && b.get_str("nonce") == kNonce && b.find("token") == nullptr);
         link.host = true;
         CHECK(req_bye(link, &rq) && rq.path == std::string("/v1/s/") + kSid + "/host/bye");
+        CHECK(Json::parse(rq.body, b) && b.find("reason") == nullptr);   // no reason unless given
+        CHECK(req_bye(link, &rq, "host_save_unusable") && Json::parse(rq.body, b) &&
+              b.get_str("reason") == "host_save_unusable" && b.get_str("nonce") == kNonce);
+        CHECK(req_bye(link, &rq, std::string(40, 'x')) && Json::parse(rq.body, b) && b.find("reason") == nullptr);
         Handoff bad = link;
         bad.sid = "../rooms";
         CHECK(!req_bye(bad, &rq));                      // never a path from a bad id

@@ -325,6 +325,15 @@ void TryHandoff() {
     if (!s.pending || s.handed_off) {
         return;
     }
+    if (s.flow == nullptr || !s.flow->handoff_wanted()) {
+        // the player backed out (Circle may land in the same frame as the save write finishing): nothing is handed off
+        s.pending.reset();
+        s.pending_blob.clear();
+        if (const auto dir = SessionDir()) {
+            JStars::Online::SessionSave::DropStash(*dir);
+        }
+        return;
+    }
     namespace B = Libraries::SaveData::Backup;
     const bool saving = B::GetWorkerStatus() == B::WorkerStatus::Running || B::HasPendingEvents();
     if (saving && NowMs() - s.pending_since < 10000) {
@@ -343,9 +352,20 @@ void TryHandoff() {
     // both PCs start from the same files: the host's save, stashed for the launcher's relaunch of this session
     // (session_save.h; no blob: the launcher gives both PCs an empty session save)
     if (!s.pending_blob.empty()) {
-        const bool ok = JStars::Online::SessionSave::StashBlob(*dir, h.sid, s.pending_blob);
+        namespace SS = JStars::Online::SessionSave;
+        const bool ok = SS::StashBlob(*dir, h.sid, s.pending_blob);
         LOG_INFO(Lib_Pad, "jstars lobby: shared save {} ({} characters, {})", ok ? "stashed" : "NOT stashed",
                  s.pending_blob.size(), h.host ? "own" : "from the host");
+        if (!ok) {
+            // the other PC starts from this save: without it here the two PCs would start from different saves
+            SS::DropStash(*dir);
+            s.pending.reset();
+            s.pending_blob.clear();
+            if (s.flow != nullptr) {
+                s.flow->handoff_failed(SS::kHostSaveUnusableText, SS::kByeReasonSave);
+            }
+            return;
+        }
     } else {
         LOG_INFO(Lib_Pad, "jstars lobby: no shared save for this session; both PCs start from an empty session save");
     }
@@ -617,6 +637,14 @@ void Open(int entry, const Player& player) {
         s.http = std::make_unique<Http>(c.signal_url);
     }
     c.pushed_updates = s.http && s.http->Pushes();
+    if (s.pending && !s.handed_off) {
+        // a replaced flow's hand-off never goes out with the new flow (FIX_REVIEW nit)
+        s.pending.reset();
+        s.pending_blob.clear();
+        if (const auto dir = SessionDir()) {
+            JStars::Online::SessionSave::DropStash(*dir);
+        }
+    }
     if (s.flow != nullptr) {
         // the old flow keeps its outstanding requests (ids are process-wide): their answers reach it, not the new one
         if (s.flow->screen() != L::Screen::Closed) {
