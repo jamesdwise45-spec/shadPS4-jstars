@@ -17,16 +17,25 @@
 
 #include <nlohmann/json.hpp>
 
+#include "jstars/launcher/launcher_model.h"
 #include "jstars/netcore/tests/check.h"
 #include "jstars/overlay/launcher_layout.h"
 
 namespace L = JStars::Overlay::LauncherLayout;
+using namespace JStars::Launcher;
+namespace Mode = JStars::Mode;
 
 namespace {
 
 // wider than the game font (Segoe UI with the menus' bold and outline) for every character
 float Wide(std::string_view t, float size) {
     return static_cast<float>(t.size()) * size * 0.62f + 0.2f * size;
+}
+
+// sentences: the game font averages 0.33 to 0.38 of its size per character over the launcher's
+// descriptions (font_metrics.json); 0.45 leaves room for the bold and the outline
+float Prose(std::string_view t, float size) {
+    return static_cast<float>(t.size()) * size * 0.45f + 0.2f * size;
 }
 
 L::Measure RealMetrics() {
@@ -60,14 +69,14 @@ L::Measure RealMetrics() {
 const std::vector<std::string> kLabels = {"Play", "Mode", "Game folder", "Settings", "Make a support bundle", "Quit"};
 const std::vector<std::string> kHelp = {
     "Start J-Stars Victory VS+ in the mode below.",
-    "Enhanced turns on every improvement. Base is the stock game. Left or Right to change.",
+    "Base is the original game. Enhanced adds every improvement. Both players need the same mode to play each other.",
     "Where your copy of the game is. Confirm to choose another folder.",
     "Frame timing, full screen, rebuild the menu art and Check this PC.",
     "Saves your logs and settings into one file to send with a bug report.",
     "Close the launcher.",
 };
 
-L::Input Page(float w, float h, int focus, const std::string& mode, const std::string& folder) {
+L::Input MainPage(float w, float h, int focus, const std::string& mode, const std::string& folder) {
     L::Input in;
     in.window_w = w;
     in.window_h = h;
@@ -193,7 +202,7 @@ int main(int argc, char** argv) {
                         char what[160];
                         std::snprintf(what, sizeof(what), "%s %gx%g focus %d %s %s", mname, w, h, focus, mode.c_str(),
                                       folder.size() > 40 ? "long path" : "short path");
-                        CheckPage(Page(w, h, focus, mode, folder), m, what);
+                        CheckPage(MainPage(w, h, focus, mode, folder), m, what);
                         ++pages;
                     }
                 }
@@ -204,19 +213,19 @@ int main(int argc, char** argv) {
 
     // a long path keeps its end; a short one is untouched
     {
-        const L::Output o = L::Compute(Page(960, 540, 2, "Enhanced", long_path), Wide);
+        const L::Output o = L::Compute(MainPage(960, 540, 2, "Enhanced", long_path), Wide);
         const std::string& v = o.rows[2].value;
         // the folder's own name stays readable: "...\CUSA01593" at least
         CHECK(v.rfind("...", 0) == 0 && v.size() >= 13 && long_path.ends_with(v.substr(3)),
               "path cut from the left: %s", v.c_str());
         CHECK(o.rows[2].label_size >= L::kGrid.label_size * L::kGrid.min_scale - 0.01f, "label at its floor at most");
-        const L::Output s = L::Compute(Page(960, 540, 2, "Enhanced", "D:\\Games"), Wide);
+        const L::Output s = L::Compute(MainPage(960, 540, 2, "Enhanced", "D:\\Games"), Wide);
         CHECK(s.rows[2].label_size == L::kGrid.label_size, "a short path leaves the label alone");
-        CHECK(L::Compute(Page(960, 540, 2, "Enhanced", "D:\\G"), Wide).rows[2].value == "D:\\G", "short path kept");
+        CHECK(L::Compute(MainPage(960, 540, 2, "Enhanced", "D:\\G"), Wide).rows[2].value == "D:\\G", "short path kept");
     }
     // a description too long for two lines is cut, never spills
     {
-        L::Input in = Page(1280, 720, 0, "Enhanced", "D:\\G");
+        L::Input in = MainPage(1280, 720, 0, "Enhanced", "D:\\G");
         in.help = std::string(600, 'x');
         for (std::size_t i = 0; i < in.help.size(); i += 7) {
             in.help[i] = ' ';
@@ -226,7 +235,7 @@ int main(int argc, char** argv) {
     }
     // without a logo, cut-in or sound effect the boxes are empty (the painter shows text / nothing)
     {
-        L::Input in = Page(1280, 720, 0, "Enhanced", "D:\\G");
+        L::Input in = MainPage(1280, 720, 0, "Enhanced", "D:\\G");
         in.logo_aspect = in.cut_aspect = in.sfx_aspect = 0;
         const L::Output o = L::Compute(in, Wide);
         CHECK(o.logo.w == 0 && o.cut.w == 0 && o.sfx.w == 0, "missing art leaves no box");
@@ -240,6 +249,127 @@ int main(int argc, char** argv) {
               "art for %s", key);
     }
     CHECK(L::FindRowArt("unknown") == nullptr, "no art for unknown rows");
+
+    // the real main page (launcher_model): its rows are the ones laid out above, and every one is
+    // reached by pad / keyboard (Up, Down) and by the mouse at the window sizes the layout allows
+    {
+        Settings st;
+        st.game_dir = "D:\\Games\\CUSA01593";
+        Model m(st, ModelConfig{true, false, "tb1-test"});
+        View v = m.BuildView();
+        CHECK(v.page == Page::Main && v.rows.size() == kLabels.size(), "main page: %zu rows", v.rows.size());
+        for (std::size_t i = 0; i < v.rows.size() && i < kLabels.size(); ++i) {
+            CHECK(v.rows[i].label == kLabels[i], "row %zu is %s", i, v.rows[i].label.c_str());
+            CHECK(!v.rows[i].desc.empty(), "row %zu has a description", i);
+            // the real descriptions fit the plate whole (no "...") at the smallest window, both modes
+            for (const bool enh : {false, true}) {
+                Settings sm = st;
+                sm.mode = enh ? Mode::Mode::Enhanced : Mode::Mode::Base;
+                Model mm(sm, ModelConfig{true, false, "tb1-test"});
+                mm.Point(static_cast<int>(i));
+                const View dv = mm.BuildView();
+                std::vector<std::pair<const char*, L::Measure>> prose = {{"prose estimate", Prose}};
+                if (measures.size() > 1) {
+                    prose.push_back(measures[1]);
+                }
+                for (const auto& [mname, meas] : prose) {
+                    L::Input in = MainPage(960, 540, static_cast<int>(i), dv.rows[1].value, dv.rows[2].value);
+                    in.help = dv.help;
+                    const L::Output o = L::Compute(in, meas);
+                    CHECK(dv.help == dv.rows[i].desc && !o.help_lines.empty() && o.help_lines.size() <= 2 &&
+                              !o.help_lines.back().ends_with("..."),
+                          "%s: row %zu's description fits whole: %s", mname, i, dv.help.c_str());
+                }
+            }
+        }
+        {
+            Model mm(st, ModelConfig{true, false, "tb1-test"});
+            mm.Point(1);
+            const std::string d = mm.BuildView().help;
+            CHECK(d.find("Both players need the same mode") != std::string::npos, "mode row: both players, same mode");
+        }
+        const auto focused = [&m]() {
+            const View fv = m.BuildView();
+            int f = -1, n = 0;
+            for (std::size_t i = 0; i < fv.rows.size(); ++i) {
+                if (fv.rows[i].focused) {
+                    f = static_cast<int>(i);
+                    ++n;
+                }
+            }
+            return n == 1 ? f : -1;
+        };
+        CHECK(focused() == 0, "Play focused first");
+        for (int i = 1; i < 6; ++i) {
+            m.Feed(Input::Down);
+            CHECK(focused() == i, "Down reaches row %d", i);
+        }
+        for (int i = 4; i >= 0; --i) {
+            m.Feed(Input::Up);
+            CHECK(focused() == i, "Up reaches row %d", i);
+        }
+        int clicks = 0;
+        for (const auto& [w, h] : sizes) {
+            v = m.BuildView();
+            L::Input in = MainPage(w, h, 0, v.rows[1].value, v.rows[2].value);
+            const L::Output o = L::Compute(in, Wide);
+            for (std::size_t i = 0; i < o.rows.size(); ++i) {
+                const auto r = L::ToWindow(o, o.rows[i].plate);
+                const float cx = (r[0] + r[2]) / 2, cy = (r[1] + r[3]) / 2;
+                int row = -1;
+                for (std::size_t k = 0; k < o.rows.size(); ++k) { // what the app's mouse code does
+                    const auto hk = L::ToWindow(o, o.rows[k].plate);
+                    if (cx >= hk[0] && cx < hk[2] && cy >= hk[1] && cy < hk[3]) {
+                        row = static_cast<int>(k);
+                    }
+                }
+                if (row < 0) {
+                    CHECK(false, "%gx%g: row %zu has no mouse target", w, h, i);
+                    continue;
+                }
+                Model mm(st, ModelConfig{true, false, "tb1-test"});
+                mm.Point(row);
+                const View pv = mm.BuildView();
+                CHECK(row == static_cast<int>(i) && pv.rows[i].focused, "%gx%g: the mouse points at row %zu", w, h, i);
+                const Mode::Mode before = mm.GetSettings().mode;
+                const Action a = mm.Click(row);
+                bool did = false;
+                switch (pv.rows[i].id) {
+                case RowId::Play:
+                    did = a == Action::Play;
+                    break;
+                case RowId::Enhanced:
+                    did = a == Action::SaveSettings && mm.GetSettings().mode != before;
+                    break;
+                case RowId::GameFolder:
+                    did = a == Action::PickFolder;
+                    break;
+                case RowId::OpenSettings:
+                    did = mm.GetPage() == Page::Settings;
+                    break;
+                case RowId::Bundle:
+                    did = a == Action::MakeBundle;
+                    break;
+                case RowId::Quit:
+                    did = a == Action::Quit;
+                    break;
+                default:
+                    break;
+                }
+                CHECK(did, "%gx%g: a click on %s does it", w, h, pv.rows[i].label.c_str());
+                ++clicks;
+            }
+        }
+        RESULT("mouse_clicks", "%d", clicks);
+        // Left / Right change the mode on its row, and only there
+        Model mk(st, ModelConfig{true, false, "tb1-test"});
+        mk.Feed(Input::Down);
+        const Mode::Mode before = mk.GetSettings().mode;
+        CHECK(mk.BuildView().rows[1].toggle && mk.Feed(Input::Right) == Action::SaveSettings &&
+                  mk.GetSettings().mode != before,
+              "Right changes the mode");
+        CHECK(!mk.BuildView().rows[0].toggle && !mk.BuildView().rows[2].toggle, "only the mode row changes");
+    }
     CHECK(L::RequiredSprites().size() == 7, "required sprites listed");
     return Check::Finish("launcher_art_test");
 }

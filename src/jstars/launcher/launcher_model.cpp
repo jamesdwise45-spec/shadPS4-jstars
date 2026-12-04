@@ -1019,8 +1019,9 @@ View Model::BuildView() const {
         case RowId::Enhanced:
             r.label = "Mode";
             r.value = enhanced ? "Enhanced" : "Base";
-            r.desc = enhanced ? "Enhanced: adds HD textures and the new fighter. Left / Right or Cross switches."
-                              : "Base: the original game. Left / Right or Cross switches.";
+            // owner 2026-12-04: say that both players need the same mode
+            r.desc = "Base is the original game. Enhanced adds every improvement. Both players need the same mode "
+                     "to play each other.";
             break;
         case RowId::GameFolder:
             r.label = "Game folder";

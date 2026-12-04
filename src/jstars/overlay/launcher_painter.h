@@ -27,6 +27,7 @@ struct Row {
 struct View {
     std::vector<Row> rows;
     std::string help;  // the focused row's description
+    bool notice = false; // `help` is a one-off notice (gold)
     std::string chip;  // e.g. "Enhanced"; "" = none
     std::vector<HubPainter::PageGuide> guide;
 };

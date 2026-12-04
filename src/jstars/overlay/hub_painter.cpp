@@ -926,17 +926,19 @@ void Painter::PaintStatus(const StatusLine& st) {
 
 void Painter::PaintPage(const PageView& pv, PageHits* hits) {
     Begin("page:" + pv.key, pv.dialog);
-    Background();
-    TitleText(pv.title, pv.status);
-    float y = F(L("content"), "top_body");
-    if (!pv.body.empty()) {
-        y = BodyText(pv.body, y, pv.rows.empty());
-    }
     std::vector<Rect> row_rects, button_rects;
-    if (!pv.rows.empty()) {
-        RowsCore(pv.rows, y, &row_rects);
+    if (!pv.overlay_only) {
+        Background();
+        TitleText(pv.title, pv.status);
+        float y = F(L("content"), "top_body");
+        if (!pv.body.empty()) {
+            y = BodyText(pv.body, y, pv.rows.empty());
+        }
+        if (!pv.rows.empty()) {
+            RowsCore(pv.rows, y, &row_rects);
+        }
+        HelpLine(pv.help, pv.notice ? "notice" : "help");
     }
-    HelpLine(pv.help, pv.notice ? "notice" : "help");
     if (pv.dialog) {
         Buttons buttons;
         for (const auto& b : pv.dialog_buttons) {
@@ -955,8 +957,10 @@ void Painter::PaintPage(const PageView& pv, PageHits* hits) {
         }
         guide.emplace_back(std::move(icons), g.label);
     }
-    Guide(guide);
-    Fade();
+    if (!pv.overlay_only) {
+        Guide(guide);
+        Fade();
+    }
     if (hits != nullptr) {
         const auto out = [](const std::vector<Rect>& in, std::vector<std::array<float, 4>>& to) {
             to.clear();
@@ -966,7 +970,9 @@ void Painter::PaintPage(const PageView& pv, PageHits* hits) {
             }
         };
         // while a dialog is up only its buttons take the mouse
-        out(pv.dialog ? std::vector<Rect>{} : row_rects, hits->rows);
+        if (!pv.overlay_only || pv.dialog) {
+            out(pv.dialog ? std::vector<Rect>{} : row_rects, hits->rows);
+        }
         out(button_rects, hits->buttons);
     }
 }

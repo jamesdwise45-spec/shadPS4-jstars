@@ -74,6 +74,7 @@
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_controller.h"
 #include "jstars/overlay/hub_painter.h"
+#include "jstars/overlay/launcher_painter.h"
 #include "jstars/overlay/list_fit.h"
 #include "sdl_window.h"
 
@@ -84,6 +85,7 @@ namespace {
 namespace fs = std::filesystem;
 namespace Art = Overlay::Art;
 namespace HubPainter = Overlay::HubPainter;
+namespace LauncherPainter = Overlay::LauncherPainter;
 
 std::string Utf8(const fs::path& p) {
     return Common::FS::PathToUTF8String(p);
@@ -496,6 +498,44 @@ Art::Image LoadSdlImage(const fs::path& png) {
     }
     return Art::Image{reinterpret_cast<ImTextureID>(t), static_cast<unsigned>(w),
                       static_cast<unsigned>(h)};
+}
+
+// The launcher's way: PNGs decode on hub_art's worker, the texture is made here on the drawing
+// thread (Art::Pump), so a first start with a fresh art folder never stalls the window.
+Art::Image UploadSdlImage(const unsigned char* rgba, int w, int h) {
+    if (g_renderer == nullptr || rgba == nullptr || w <= 0 || h <= 0) {
+        return {};
+    }
+    SDL_Texture* t = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
+    if (t == nullptr) {
+        LOG_WARNING(Frontend, "jstars launcher: no texture for a {}x{} art image: {}", w, h, SDL_GetError());
+        return {};
+    }
+    SDL_UpdateTexture(t, nullptr, rgba, w * 4);
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
+    g_textures.push_back(t);
+    return Art::Image{reinterpret_cast<ImTextureID>(t), static_cast<unsigned>(w), static_cast<unsigned>(h)};
+}
+
+// The main page's rows and their art (LauncherLayout::kRowArt).
+const char* RowArtKey(RowId id) {
+    switch (id) {
+    case RowId::Play:
+        return "play";
+    case RowId::Enhanced:
+        return "mode";
+    case RowId::GameFolder:
+        return "folder";
+    case RowId::OpenSettings:
+        return "settings";
+    case RowId::Bundle:
+        return "bundle";
+    case RowId::Quit:
+        return "quit";
+    default:
+        return "";
+    }
 }
 
 // ---- the plain look (before the game's art and font exist) --------------------------------------
@@ -1265,7 +1305,40 @@ void App::Paint() {
         return;
     }
     const View v = model_->BuildView();
-    if (art_started_ && Art::HasManifest() && HubPainter::Ready() && Art::FontReady()) {
+    const bool hub = art_started_ && Art::HasManifest() && HubPainter::Ready() && Art::FontReady();
+    // the main page in the main menu's art; any piece missing (an older art folder, a damaged
+    // copy): the page below, as before
+    if (hub && v.page == Page::Main && LauncherPainter::Ready()) {
+        LauncherPainter::View lv;
+        for (const auto& r : v.rows) {
+            lv.rows.push_back(LauncherPainter::Row{r.label, r.value, RowArtKey(r.id), r.focused,
+                                                   r.id == RowId::GameFolder, r.toggle});
+            if (r.id == RowId::Enhanced) {
+                lv.chip = r.value;
+            }
+        }
+        lv.help = v.help;
+        lv.notice = v.notice;
+        for (const auto& g : v.guide) {
+            lv.guide.push_back(HubPainter::PageGuide{g.icons, g.label});
+        }
+        LauncherPainter::Paint(lv, ImGui::GetTime(), &hits_);
+        if (v.dialog != DialogKind::None || !v.busy.empty()) {
+            HubPainter::PageView pv;
+            pv.key = v.key;
+            pv.overlay_only = true;
+            pv.dialog = v.dialog != DialogKind::None;
+            pv.dialog_title = v.dialog_title;
+            pv.dialog_text = v.dialog_text;
+            for (const auto& b : v.buttons) {
+                pv.dialog_buttons.push_back(HubPainter::NetplayButton{b.label, b.focused});
+            }
+            pv.busy = v.busy;
+            HubPainter::PaintPage(pv, ImGui::GetTime(), &hits_);
+        }
+        return;
+    }
+    if (hub) {
         HubPainter::PageView pv;
         pv.key = v.key;
         pv.title = v.title;
@@ -2059,6 +2132,7 @@ int App::Run(const char* argv0, bool lobby) {
         return 1;
     }
     SDL_SetRenderVSync(renderer_, 1);
+    SDL_SetWindowMinimumSize(window_, 960, 540); // the main page's smallest layout (launcher_art_test)
     g_renderer = renderer_;
     OpenPads();
 
@@ -2074,6 +2148,8 @@ int App::Run(const char* argv0, bool lobby) {
     ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
     ImGui_ImplSDLRenderer3_Init(renderer_);
     Art::SetImageLoader(LoadSdlImage);
+    Art::SetPixelUploader(UploadSdlImage);
+    Art::SetLauncherArt(true);
     ClearStaleHandoffs();
     if (lobby_start_) {
         StartLobby();
@@ -2103,6 +2179,7 @@ int App::Run(const char* argv0, bool lobby) {
         PollFirewallPrime();
         PollJobs();
         EnsureArt();
+        Art::Pump();
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();

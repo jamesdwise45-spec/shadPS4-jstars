@@ -210,7 +210,7 @@ void Paint(const View& v, double now, HubPainter::PageHits* hits) {
         RightColumn(dl, *cur, o, v.chip, fade.previous.empty() ? 1.0f : t);
     }
     Put(dl, "ln_plate", o.plate);
-    const Art::TextStyle hs = Style(o.help_size, kWhite, kBlack, 2.2f, 0.5f, 0.0f);
+    const Art::TextStyle hs = Style(o.help_size, v.notice ? kGold : kWhite, kBlack, 2.2f, 0.5f, 0.0f);
     const float line = g.help_line * o.help_size / g.help_size;
     for (std::size_t i = 0; i < o.help_lines.size(); ++i) {
         Art::Text(dl, o.help_lines[i], ImVec2(o.help_x, o.help_y + i * line), hs);
