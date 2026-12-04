@@ -241,6 +241,31 @@ inline std::vector<Range> Subtract(Range r, std::vector<Range> holes) {
     return out;
 }
 
+/// The pages (power-of-two `page`) touched by `in`, merged and in address order. Empty input
+/// ranges are ignored.
+inline std::vector<Range> ToPages(std::vector<Range> in, u64 page) {
+    std::vector<Range> out;
+    for (Range& r : in) {
+        if (r.start < r.end) {
+            r.start &= ~(page - 1);
+            r.end = (r.end + page - 1) & ~(page - 1);
+        }
+    }
+    std::sort(in.begin(), in.end(),
+              [](const Range& a, const Range& b) { return a.start < b.start; });
+    for (const Range& r : in) {
+        if (r.start >= r.end) {
+            continue;
+        }
+        if (!out.empty() && r.start <= out.back().end) {
+            out.back().end = std::max(out.back().end, r.end);
+        } else {
+            out.push_back(r);
+        }
+    }
+    return out;
+}
+
 /// Copy of `in` (not finalized) where every region loses the bytes already covered by an earlier
 /// region, so overlapping entries (a heap block that contains an object listed on its own, a
 /// mapping walk that contains eboot .data) never make Finalize fail. A region cut in several

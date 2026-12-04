@@ -221,8 +221,18 @@ void HostSegv(int sig, siginfo_t* info, void* uctx) {
     if (t && t->OnWriteFault(info->si_addr)) {
         return;
     }
-    sigaction(SIGSEGV, &g_old_action, nullptr);
-    raise(sig);
+    // Not ours: hand it to the handler that was installed before (it keeps its installation, so
+    // later faults in its own memory still reach it through us).
+    if ((g_old_action.sa_flags & SA_SIGINFO) != 0 && g_old_action.sa_sigaction != nullptr) {
+        g_old_action.sa_sigaction(sig, info, uctx);
+        return;
+    }
+    if (g_old_action.sa_handler != SIG_DFL && g_old_action.sa_handler != SIG_IGN &&
+        g_old_action.sa_handler != nullptr) {
+        g_old_action.sa_handler(sig);
+        return;
+    }
+    sigaction(SIGSEGV, &g_old_action, nullptr); // default action: the re-executed access dies
 }
 #endif
 } // namespace

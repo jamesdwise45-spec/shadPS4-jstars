@@ -6,7 +6,9 @@
 //  - several writer threads running WHILE the tracker collects and re-arms: a shadow copy kept
 //    only from collected granules must equal live memory at the end (no missed write);
 //  - arbiter: effective protection = intersection; a page still protected by another client
-//    ("GPU") passes the fault to the next handler, which lifts its own protection.
+//    ("GPU") passes the fault to the next handler, which lifts its own protection;
+//  - chaining: a write fault outside the tracked range reaches the handler installed BEFORE the
+//    tracker, while a second thread's writes into the tracked range are still recorded.
 
 #include <atomic>
 #include <cstring>
@@ -223,6 +225,77 @@ void Arbiter() {
     FreePages(mem);
 }
 
+// Installed before the tracker; owns one protected page of its own.
+u8* g_other = nullptr;
+std::atomic<int> g_prev_faults{0};
+#ifdef _WIN32
+LONG CALLBACK PrevVeh(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
+    const uintptr_t a = rec->NumberParameters >= 2 ? rec->ExceptionInformation[1] : 0;
+    const uintptr_t o = reinterpret_cast<uintptr_t>(g_other);
+    if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && g_other && a >= o && a < o + 4096) {
+        ++g_prev_faults;
+        DWORD old;
+        VirtualProtect(g_other, 4096, PAGE_READWRITE, &old);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+void Chaining() {
+#ifdef _WIN32
+    const size_t size = 1 << 20;
+    u8* mem = AllocPages(size);
+    g_other = AllocPages(4096);
+    std::memset(mem, 0, size);
+    std::memset(g_other, 0, 4096);
+    void* prev = AddVectoredExceptionHandler(1, PrevVeh); // the emulator's handler stand-in
+    RangeArbiter arb(mem, size);
+    DirtyPageTracker tr(arb, mem, size, 4096);
+    CHECK(InstallHostFaultHandler(&tr)); // runs first now
+    tr.Start();
+    DWORD old;
+    VirtualProtect(g_other, 4096, PAGE_READONLY, &old);
+    // A second thread writes into the tracked range during and after the main thread's fault in
+    // the unrelated page.
+    std::atomic<bool> go{false};
+    std::thread t([&] {
+        while (!go.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < 64; ++i) {
+            mem[(10 + (i % 4)) * 4096 + i] = static_cast<u8>(i + 1);
+        }
+    });
+    go = true;
+    const u64 f0 = tr.Faults();
+    g_other[123] = 7; // not tracked: must reach PrevVeh
+    t.join();
+    CHECK(g_prev_faults == 1);
+    CHECK(g_other[123] == 7);
+    CHECK(tr.IsDirty(10) && tr.IsDirty(11) && tr.IsDirty(12) && tr.IsDirty(13));
+    CHECK(!tr.IsDirty(9) && !tr.IsDirty(14));
+    CHECK(tr.Faults() - f0 == 4); // one fault per granule, none for the unrelated page
+    std::vector<u32> got;
+    CHECK(tr.CollectAndRearm(&got) == 4);
+    // After the collect the second thread writes again: recorded for the next collect.
+    std::thread t2([&] { mem[12 * 4096 + 5] = 99; });
+    t2.join();
+    CHECK(tr.IsDirty(12) && !tr.IsDirty(10));
+    // The previous handler keeps working after the tracker stops and is removed.
+    tr.Stop();
+    RemoveHostFaultHandler();
+    VirtualProtect(g_other, 4096, PAGE_READONLY, &old);
+    g_other[5] = 1;
+    CHECK(g_prev_faults == 2 && g_other[5] == 1);
+    RemoveVectoredExceptionHandler(prev);
+    FreePages(g_other);
+    g_other = nullptr;
+    FreePages(mem);
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -230,5 +303,6 @@ int main() {
     SingleThread(16384);
     MultiThread();
     Arbiter();
+    Chaining();
     return JStars::Snapshot::Test::Finish("page_tracker_test");
 }

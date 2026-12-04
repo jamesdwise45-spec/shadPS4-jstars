@@ -118,7 +118,7 @@ struct Engine::Impl {
 
     // ---- parallel jobs -------------------------------------------------------------------
 
-    enum class JobKind { Keyframe, Save, Load, CopySave, CopyLoad };
+    enum class JobKind { Keyframe, Save, Load, CopySave, CopyLoad, Drift };
     struct Job {
         Impl* self;
         JobKind kind;
@@ -129,6 +129,7 @@ struct Engine::Impl {
         u8* slot = nullptr;     // Copy mode
         bool hash = true;
         const ChunkHint* hint = nullptr;
+        std::vector<std::vector<u32>>* drift = nullptr; // Drift: changed chunks per slice
         std::atomic<u32> next_slice{0};
         std::atomic<u64> changed{0};
     };
@@ -158,6 +159,9 @@ struct Engine::Impl {
                 break;
             case JobKind::CopyLoad:
                 changed += s.CopyLoadSlice(slice, job.slot);
+                break;
+            case JobKind::Drift:
+                changed += s.DriftSlice(slice, (*job.drift)[slice]);
                 break;
             }
         }
@@ -195,6 +199,41 @@ struct Engine::Impl {
         }
         return slice_begin[slice + 1] - slice_begin[slice];
     }
+
+    // Live vs base (the newest saved image) without changing anything.
+    u64 DriftSlice(u32 slice, std::vector<u32>& out) {
+        out.clear();
+        for (u32 c = slice_begin[slice]; c < slice_begin[slice + 1]; ++c) {
+            const Chunk& ch = chunks[c];
+            const bool differs = cfg.detect == EngineConfig::Detect::Hash
+                                     ? Hash64(ch.live, ch.len) != chunk_hash[c]
+                                     : !BytesEqual(ch.live, ch.base, ch.len);
+            if (differs) {
+                out.push_back(c);
+            }
+        }
+        return out.size();
+    }
+
+    // Distinct 4 KiB pages of the given chunks (ascending chunk order = address order).
+    template <typename F>
+    u64 CountPages(u64 n, F&& chunk_at) const {
+        u64 pages = 0;
+        u64 last = ~0ULL;
+        for (u64 i = 0; i < n; ++i) {
+            const Chunk& ch = chunks[chunk_at(i)];
+            const u64 first = reinterpret_cast<u64>(ch.live) >> 12;
+            const u64 end = (reinterpret_cast<u64>(ch.live) + ch.len - 1) >> 12;
+            for (u64 p = first; p <= end; ++p) {
+                if (p != last) {
+                    ++pages;
+                    last = p;
+                }
+            }
+        }
+        return pages;
+    }
+    u64 tracked_pages = 0;
 
     u64 KeyframeSlice(u32 slice, std::vector<u64>& rdelta) {
         for (u32 c = slice_begin[slice]; c < slice_begin[slice + 1]; ++c) {
@@ -358,7 +397,9 @@ Status Engine::Configure(const RegionSet& regions, const EngineConfig& config) {
         return Status::BadRegion;
     }
     s.base_size = base_off;
+    s.tracked_pages = s.CountPages(s.chunks.size(), [](u64 i) { return i; });
     if (config.mode == EngineConfig::Mode::Diff) {
+        s.base.reset(); // a reconfigure frees the old image before allocating the new one
         s.base.reset(new u8[base_off]);
         for (Chunk& ch : s.chunks) {
             ch.base = s.base.get() + ch.off;
@@ -448,8 +489,55 @@ Status Engine::Save(Frame frame, SaveResult* out, const ChunkHint* hint) {
             bytes += p.bytes.size;
         }
         out->delta_bytes = bytes;
+        out->tracked_pages = s.tracked_pages;
+        if (job.kind == Impl::JobKind::Save) {
+            // Slices are in address order and each slice's ids ascend.
+            std::vector<u32> ids;
+            ids.reserve(static_cast<size_t>(out->changed_chunks));
+            for (const SlicePart& p : rec.parts) {
+                ids.insert(ids.end(), p.ids.begin(), p.ids.end());
+            }
+            out->changed_pages = s.CountPages(ids.size(), [&](u64 i) { return ids[i]; });
+        } else {
+            out->changed_pages = s.tracked_pages; // keyframe / copy: everything was copied
+        }
     }
     return Status::Ok;
+}
+
+Status Engine::Drift(std::vector<u32>* out) {
+    Impl& s = *impl;
+    out->clear();
+    if (!s.configured) {
+        return Status::NotConfigured;
+    }
+    if (s.cfg.mode != EngineConfig::Mode::Diff) {
+        return Status::BadConfig;
+    }
+    if (!s.base_valid || s.count == 0) {
+        return Status::FrameNotSaved;
+    }
+    std::vector<std::vector<u32>> per_slice(s.Slices());
+    Impl::Job job;
+    job.self = &s;
+    job.kind = Impl::JobKind::Drift;
+    job.drift = &per_slice;
+    s.pool->Run(&Impl::RunJob, &job);
+    for (const auto& v : per_slice) {
+        out->insert(out->end(), v.begin(), v.end());
+    }
+    return Status::Ok;
+}
+
+void Engine::ChunkSpan(u32 c, const u8** addr, u32* len, u32* region) const {
+    const auto& ch = impl->chunks[c];
+    *addr = ch.live;
+    *len = ch.len;
+    *region = ch.region;
+}
+
+u64 Engine::TrackedPages() const {
+    return impl->tracked_pages;
 }
 
 Status Engine::Load(Frame frame, LoadResult* out, const ChunkHint* hint) {

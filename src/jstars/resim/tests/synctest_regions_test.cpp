@@ -113,6 +113,20 @@ void TestChains() {
 
 // ------------------------------------------------------------------------------------------------ ranges
 
+// Chunks another thread wrote -> whole 4 KiB pages to leave out of the snapshot.
+void TestPages() {
+    auto p = SR::ToPages({{0x5400, 0x5800}, {0x1000, 0x1400}, {0x1c00, 0x2000}, {0x2000, 0x2400}, {0x9000, 0x9000}},
+                         0x1000);
+    CHECK(p.size() == 2, "pages %zu", p.size());
+    if (p.size() == 2) {
+        CHECK(p[0].start == 0x1000 && p[0].end == 0x3000, "adjacent chunks merge into pages 1-2");
+        CHECK(p[1].start == 0x5000 && p[1].end == 0x6000, "single chunk -> its page");
+    }
+    CHECK(SR::ToPages({}, 0x1000).empty(), "nothing in, nothing out");
+    p = SR::ToPages({{0x1ff8, 0x2008}}, 0x1000); // a chunk straddling a page boundary
+    CHECK(p.size() == 1 && p[0].start == 0x1000 && p[0].end == 0x3000, "straddling chunk -> both pages");
+}
+
 void TestRanges() {
     auto pieces = SR::Subtract({0x1000, 0x9000}, {{0x3000, 0x4000}, {0x0, 0x1800}, {0x8000, 0xa000}});
     CHECK(pieces.size() == 2, "pieces %zu", pieces.size());
@@ -373,6 +387,7 @@ int main(int argc, char** argv) {
     Check::Init(argc, argv);
     TestChains();
     TestRanges();
+    TestPages();
     TestParseJsonHooks();
     TestResearchLists();
     return Check::Finish("synctest_regions_test");

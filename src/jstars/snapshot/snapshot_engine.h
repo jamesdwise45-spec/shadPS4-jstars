@@ -57,6 +57,8 @@ struct SaveResult {
     u32 region_count = 0;
     u64 changed_chunks = 0;
     u64 delta_bytes = 0;             // bytes stored for this frame's undo delta
+    u64 tracked_pages = 0;           // 4 KiB pages holding included bytes
+    u64 changed_pages = 0;           // of those, pages with a changed chunk (keyframe: all)
 };
 
 struct LoadResult {
@@ -128,6 +130,19 @@ public:
     /// Hash of one region's live bytes computed from scratch (excluded bytes skipped), in the
     /// same form as the incremental hashes. For tests and desync reports.
     u64 RecomputeRegionHash(u32 region) const;
+
+    /// Chunks whose live bytes differ from the newest saved image, in address order (Diff mode;
+    /// Copy mode or no save yet: BadConfig / FrameNotSaved and `out` empty). Reads live memory
+    /// only. Called while the saving thread is still inside its boundary (it does not run guest
+    /// code), every chunk it returns was written by ANOTHER thread after the save: memory that
+    /// thread uses, which a rewind would change under it.
+    Status Drift(std::vector<u32>* out);
+
+    /// Live address, length and region index of chunk `c` (< ChunkCount()).
+    void ChunkSpan(u32 c, const u8** addr, u32* len, u32* region) const;
+
+    /// 4 KiB pages holding included bytes.
+    u64 TrackedPages() const;
 
     /// Marks every chunk overlapping [addr, addr+size) in `hint` (sized by this engine).
     void HintRange(ChunkHint* hint, const void* addr, u64 size) const;

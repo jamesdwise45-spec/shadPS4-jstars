@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -55,6 +57,7 @@ struct Options {
     u64 max_windows = 0; // 0 = no limit
     u64 chunk = 0;       // engine chunk size (0 = engine default)
     bool detail = true;  // per-4 KiB digests on the first pass: mismatch offsets and words
+    u64 probe_us = 2000; // other-thread write probe: dwell after each first-pass save (0 = off)
     std::string regions_path;
 };
 
@@ -123,6 +126,19 @@ struct State {
     std::string resolve_note;  // why the last entry did not resolve
     u64 deferred = 0;          // windows skipped while pending
 
+    // Memory other threads write. The rewind writes the regions while every other guest thread
+    // keeps running; rewinding bytes such a thread uses (its globals in eboot .data, the libc
+    // heap, its buffers) hands it state it never had and it crashes. While the main thread is
+    // inside this hook it runs no guest code, so whatever changes in the regions between a save
+    // and the probe after it was written by another thread. Those pages are reported, never
+    // rewound, and left out of the region set from the next window on.
+    std::vector<SR::Range> window_foreign; // chunks other threads wrote during this window
+    std::vector<SR::Range> auto_exclude;   // pages left out of every later configuration
+    std::vector<u32> drift;                // scratch
+    u64 probes = 0;                        // probes of the current window
+    u64 unsafe = 0;                        // windows not rewound because of other-thread writes
+    bool first_save_logged = false;
+
     Detail detail;
 };
 thread_local bool State::boundary_pending = false;
@@ -160,6 +176,8 @@ Options ParseOptions() {
             o.chunk = n;
         } else if (k == "detail") {
             o.detail = n != 0;
+        } else if (k == "probe") {
+            o.probe_us = std::min<u64>(n, 50000);
         }
     }
     if (o.every <= o.depth) {
@@ -470,6 +488,17 @@ ConfigResult Configure(State& s, u64 boundary_rsp) {
     for (const auto& n : notes) {
         LOG_INFO(Lib_Pad, "jstars synctest: overlap: {}", n);
     }
+    if (!s.auto_exclude.empty()) {
+        u64 bytes = 0;
+        for (const SR::Range& r : s.auto_exclude) {
+            s.regions.ExcludeRange(reinterpret_cast<const void*>(r.start), r.end - r.start);
+            bytes += r.end - r.start;
+        }
+        LOG_INFO(Lib_Pad,
+                 "jstars synctest: leaving out {} KiB in {} ranges that other threads write "
+                 "(found by the probe)",
+                 bytes >> 10, s.auto_exclude.size());
+    }
     if (s.regions.Finalize() != Status::Ok) {
         LOG_ERROR(Lib_Pad, "jstars synctest: region list rejected");
         return ConfigResult::Fail;
@@ -630,6 +659,76 @@ std::string DetailReport(State& s, u32 k) {
     return first;
 }
 
+// ---- other-thread write probe -----------------------------------------------------------------
+
+// Right after a first-pass save, still inside the hook: wait probe_us, then list the chunks that
+// changed since the save. The main thread ran no guest code in between, so another thread wrote
+// them.
+void Probe(State& s) {
+    if (s.opt.probe_us == 0) {
+        return;
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(s.opt.probe_us);
+    while (std::chrono::steady_clock::now() < until) {
+        std::this_thread::yield();
+    }
+    Snapshot::Engine& e = s.session.GetEngine();
+    if (const Status st = e.Drift(&s.drift); st != Status::Ok) {
+        LOG_WARNING(Lib_Pad, "jstars synctest: other-thread probe skipped: {}",
+                    Snapshot::StatusName(st));
+        return;
+    }
+    ++s.probes;
+    for (const u32 c : s.drift) {
+        const u8* a = nullptr;
+        u32 len = 0, region = 0;
+        e.ChunkSpan(c, &a, &len, &region);
+        const u64 start = reinterpret_cast<u64>(a);
+        s.window_foreign.push_back({start, start + len});
+    }
+}
+
+// Before the rewind: refuse it if other threads wrote the regions during the first pass.
+bool RefuseSharedWrites(State& s) {
+    if (s.window_foreign.empty()) {
+        return false;
+    }
+    const std::vector<SR::Range> pages = SR::ToPages(s.window_foreign, 4096);
+    u64 bytes = 0;
+    for (const SR::Range& p : pages) {
+        bytes += p.end - p.start;
+    }
+    std::string where;
+    const auto& regs = s.regions.Regions();
+    for (size_t i = 0; i < pages.size() && i < 6; ++i) {
+        std::string name = "?";
+        u64 off = 0;
+        for (const auto& r : regs) {
+            const u64 rb = reinterpret_cast<u64>(r.base);
+            if (pages[i].end > rb && pages[i].start < rb + r.size) {
+                name = r.name;
+                off = pages[i].start > rb ? pages[i].start - rb : 0;
+                break;
+            }
+        }
+        where += fmt::format("{}{}+{:#x} ({} KiB)", i ? ", " : "", name, off,
+                             (pages[i].end - pages[i].start) >> 10);
+    }
+    ++s.unsafe;
+    LOG_WARNING(Lib_Pad,
+                "jstars synctest: window at frame {} NOT rewound: other threads wrote {} KiB of "
+                "the regions in {} ranges while the main thread waited in its pad read (a rewind "
+                "would change their memory under them): {}{}",
+                s.window_start, bytes >> 10, pages.size(), where, pages.size() > 6 ? ", ..." : "");
+    LOG_WARNING(Lib_Pad,
+                "jstars synctest: those pages are left out from the next window on (the region "
+                "list should not name them; they are not fight state)");
+    s.auto_exclude.insert(s.auto_exclude.end(), pages.begin(), pages.end());
+    s.auto_exclude = SR::ToPages(s.auto_exclude, 4096);
+    s.configured = false; // reconfigure with the exclusions at the next window
+    return true;
+}
+
 // ---- the window -------------------------------------------------------------------------------
 
 void RecordRead(State& s, const Snapshot::BoundaryFrame* f) {
@@ -670,13 +769,17 @@ void EndWindow(State& s) {
     s.phase = Phase::Idle;
     s.pass1.clear();
     s.detail.Clear();
+    s.window_foreign.clear();
+    s.probes = 0;
     s.session.DiscardBefore(s.frame);
     if (s.opt.max_windows != 0 && s.windows >= s.opt.max_windows) {
         s.phase = Phase::Off;
     }
     if (s.windows % 10 == 0 || s.phase == Phase::Off) {
-        LOG_INFO(Lib_Pad, "jstars synctest: {} windows, {} passed, {} failed, {} refused",
-                 s.windows, s.passed, s.failed, s.refused);
+        LOG_INFO(Lib_Pad,
+                 "jstars synctest: {} windows, {} passed, {} failed, {} refused, {} not rewound "
+                 "(other threads write the regions)",
+                 s.windows, s.passed, s.failed, s.refused, s.unsafe);
     }
 }
 
@@ -706,7 +809,11 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
             }
         }
         Snapshot::SaveResult res;
+        const auto t0 = std::chrono::steady_clock::now();
         const Status st = s.session.Save(s.frame, &res, &f->ctx);
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
         if (st != Status::Ok) {
             ++s.refused;
             LOG_WARNING(Lib_Pad, "jstars synctest: save at frame {} refused: {}", s.frame,
@@ -714,12 +821,20 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
             return;
         }
         ++s.windows;
+        LOG_INFO(Lib_Pad, "jstars synctest: {} at frame {}: {} pages tracked, {} dirty, {:.2f} ms",
+                 s.first_save_logged ? fmt::format("window {} save", s.windows)
+                                     : std::string("first save"),
+                 s.frame, res.tracked_pages, res.changed_pages, ms);
+        s.first_save_logged = true;
         s.window_start = s.frame;
+        s.window_foreign.clear();
+        s.probes = 0;
         s.pass1.assign(1, FrameRecord{res.checksum,
                                       {res.region_hashes, res.region_hashes + res.region_count},
                                       {}});
         s.detail.Clear();
         DetailRecord(s, 0);
+        Probe(s);
         s.phase = Phase::Record;
         return;
     }
@@ -737,8 +852,19 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
                                       {res.region_hashes, res.region_hashes + res.region_count},
                                       {}});
         DetailRecord(s, static_cast<u32>(s.frame - s.window_start));
+        Probe(s);
         if (s.frame - s.window_start < s.opt.depth) {
             return;
+        }
+        if (RefuseSharedWrites(s)) {
+            EndWindow(s);
+            return;
+        }
+        if (s.windows <= 3 && s.opt.probe_us != 0) {
+            LOG_INFO(Lib_Pad,
+                     "jstars synctest: window at frame {}: no other thread wrote the regions "
+                     "({} probes of {} us); rewinding",
+                     s.window_start, s.probes, s.opt.probe_us);
         }
         // Rewind to the window start and play it again with the recorded pad data.
         const Snapshot::BoundaryContext* ctx = nullptr;
