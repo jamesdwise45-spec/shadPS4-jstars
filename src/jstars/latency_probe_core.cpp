@@ -273,7 +273,7 @@ void Detector::OnGameInput(int player, uint32_t buttons, bool rerun, double t_ms
 void Detector::OnSample(const Sample& s) {
     // A later pad's read in the same game frame (2P netplay: pad 1, then pad 2): no simulation ran since the
     // previous boundary, so it is not a new frame.
-    if (cfg_.group_pad_reads && s.read_pad >= 0 && last_read_pad_ >= 0 && s.read_pad > last_read_pad_) {
+    if (ContinuesFrame(s.read_pad)) {
         last_read_pad_ = s.read_pad;
         ++reads_in_frame_;
         return;

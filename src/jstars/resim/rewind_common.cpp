@@ -22,6 +22,8 @@
 #include "jstars/m0/m0_internal.h"
 #include "jstars/net/state_sync.h"
 #include "jstars/resim/rewind_common.h"
+#include "jstars/resim/fighter_reader.h"
+#include "jstars/resim/map_epoch.h"
 #include "jstars/net/audio_probe.h"
 #include "jstars/resim/synctest_regions.h"
 #include "jstars/snapshot/hash64.h"
@@ -484,24 +486,58 @@ bool FighterXZ(int i, float* x, float* z) {
     return false;
 }
 
-bool ReadFighterProbe(int i, FighterProbe* out) {
-    const std::string tf = "tf" + std::to_string(i), st = "st" + std::to_string(i);
-    u64 ta = 0, sa = 0;
-    bool have_tf = false, have_st = false;
-    for (const auto& it : FightItems()) {
-        if (it.name == tf) {
-            have_tf = ItemAddress(it, &ta);
-        } else if (it.name == st) {
-            have_st = ItemAddress(it, &sa);
-        }
-    }
-    if (!have_tf || !have_st) {
+namespace {
+
+bool ReaderModuleBase(const std::string& mod, u64* base) {
+    return ModuleBase(mod, base);
+}
+
+#ifdef _WIN32
+bool ReaderQuery(u64 addr, u64* lo, u64* hi) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) == 0 || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
         return false;
     }
-    // Item tf<i> starts at transform +0x58 (position +0x90 -> +0x38, velocity +0xb0 -> +0x58); item st<i> at status
-    // +0x58 (animation time +0xfc -> +0xa4, state id +0x110 -> +0xb8).
-    return FightRead(ta + 0x38, out->pos, sizeof out->pos) && FightRead(ta + 0x58, out->vel, sizeof out->vel) &&
-           FightRead(sa + 0xa4, &out->anim_t, sizeof out->anim_t) && FightRead(sa + 0xb8, &out->state, sizeof out->state);
+    *lo = reinterpret_cast<u64>(mbi.BaseAddress);
+    *hi = *lo + mbi.RegionSize;
+    return true;
+}
+#endif
+
+u64 ReaderNow() {
+    return MapEpoch::Now();
+}
+
+u64 ReaderLastChange(u64 addr, u64 n) {
+    return MapEpoch::LastChange(addr, n);
+}
+
+FighterReader::Reader& ProbeReader() {
+    FighterReader::Hooks h;
+    h.module_base = &ReaderModuleBase;
+#ifdef _WIN32
+    h.query = &ReaderQuery;
+#endif
+    h.now = &ReaderNow;
+    h.last_change = &ReaderLastChange;
+    // One per thread (the probe reads on the game's main thread only): no lock on the cached ranges.
+    thread_local FighterReader::Reader reader(FightItems(), h);
+    return reader;
+}
+
+} // namespace
+
+bool ReadFighterProbe(int i, FighterProbe* out) {
+    FighterReader::Fields f;
+    if (!ProbeReader().Read(i, &f)) {
+        return false;
+    }
+    out->state = f.state;
+    out->anim_t = f.anim_t;
+    std::memcpy(out->pos, f.pos, sizeof out->pos);
+    std::memcpy(out->vel, f.vel, sizeof out->vel);
+    return true;
 }
 
 namespace {
