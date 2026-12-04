@@ -372,6 +372,9 @@ Status OnSave(State& s, Snapshot::Frame frame, const Snapshot::Quiescence::Token
     fs.frame = frame;
     fs.clock = Net::DetTime::SaveMain();
     if (s.opt.park) {
+        Park::SyncSaved(frame); // event-flag bits / semaphore tokens, and the wake ledger's tick
+    }
+    if (s.opt.park) {
         for (u32 i = 0; i < token.workers; ++i) {
             if (static_cast<int>(i) == token.self || (token.seq[i] & 1) == 0) {
                 continue;
@@ -477,6 +480,20 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
     Net::DetTime::RestoreMain(fs->clock);
     while (!s.side.empty() && s.side.back().frame > frame) {
         s.side.pop_back();
+    }
+    if (s.opt.park) {
+        // Wait objects back to the frame; wake-ups handed out since its save become void (a thread
+        // woken in the frames taken back waits again instead of running into the restored memory).
+        u32 objects = 0;
+        const bool synced = Park::SyncLoaded(frame, &objects);
+        const auto held = s.snap.Workers().LastRestoreHeld();
+        const auto st = Park::GetSyncStats();
+        LOG_WARNING(Lib_Pad,
+                    "jstars resim: rewind to frame {}: wait objects {} ({} put back); threads woken and held at "
+                    "the load {} ({} gate retries, {} still held: they wait again); waits that waited again so "
+                    "far {}",
+                    frame, synced ? "restored" : "NOT SAVED with this frame", objects, held.seen, held.retries,
+                    held.left, st.void_wakes);
     }
     return Status::Ok;
 }
@@ -1601,6 +1618,7 @@ void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) 
     if (s.opt.park) {
         // Before any guest thread starts: every one registers itself for parking.
         s.snap.Workers().EnableGate(true);
+        s.snap.Workers().SetRestoreHeldRetry(true);
         Park::Bind(&s.snap.Workers());
     }
     if (RunAheadEnabled()) {

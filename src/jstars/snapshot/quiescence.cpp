@@ -414,6 +414,7 @@ Status Quiescence::CheckRestore(Frame frame, u64 timeout_us, Token* token, int* 
         return Status::FrameNotSaved;
     }
     const u64 start = Now();
+    last_restore_held = {};
     for (;;) {
         const u64 left = timeout_us - std::min(timeout_us, Now() - start);
         if (const Status st = Begin(left, token, offender, self); st != Status::Ok) {
@@ -433,7 +434,25 @@ Status Quiescence::CheckRestore(Frame frame, u64 timeout_us, Token* token, int* 
             }
         }
         if (mismatch < 0) {
-            return Status::Ok;
+            u32 held = 0;
+            for (u32 i = 0; i < token->workers; ++i) {
+                if (static_cast<int>(i) != self && slots[i].used.load() &&
+                    slots[i].held.load(std::memory_order_seq_cst)) {
+                    ++held;
+                }
+            }
+            last_restore_held.seen += held;
+            const bool time_left = retry_us != 0 && Now() - start + retry_us < timeout_us;
+            if (held == 0 || !restore_held_retry || !gate_on.load(std::memory_order_relaxed) ||
+                !time_left) {
+                last_restore_held.left = held;
+                return Status::Ok;
+            }
+            // Woken while the gate was closed: let it finish that wake-up before memory goes back.
+            ++last_restore_held.retries;
+            Release();
+            PauseFor(retry_us);
+            continue;
         }
         Release();
         if (offender) {

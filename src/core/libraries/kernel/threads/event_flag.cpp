@@ -12,6 +12,7 @@
 #include "core/libraries/libs.h"
 #include "pthread.h"
 #include "jstars/m0/m0.h"
+#include "jstars/resim/park.h"
 
 namespace Libraries::Kernel {
 
@@ -25,7 +26,8 @@ constexpr int ORBIS_KERNEL_EVF_WAITMODE_OR = 0x02;
 constexpr int ORBIS_KERNEL_EVF_WAITMODE_CLEAR_ALL = 0x10;
 constexpr int ORBIS_KERNEL_EVF_WAITMODE_CLEAR_PAT = 0x20;
 
-class EventFlagInternal {
+// jstars: a SyncObject so a resim rewind puts the bit pattern back (park.h, wake_ledger.h).
+class EventFlagInternal final : public JStars::Park::SyncObject {
 public:
     enum class ClearMode { None, All, Bits };
     enum class WaitMode { And, Or };
@@ -47,13 +49,17 @@ public:
         bool timed_out = false;
 
         int priority = 0;
+        JStars::Park::WakeStamp stamp{}; // jstars: when Set handed the bits over
     };
 
     EventFlagInternal(const std::string& name, ThreadMode thread_mode, QueueMode queue_mode,
                       u64 bits)
-        : m_name(name), m_thread_mode(thread_mode), m_queue_mode(queue_mode), m_bits(bits) {}
+        : m_name(name), m_thread_mode(thread_mode), m_queue_mode(queue_mode), m_bits(bits) {
+        JStars::Park::RegisterSync(this);
+    }
 
     ~EventFlagInternal() {
+        JStars::Park::UnregisterSync(this);
         std::unique_lock lock{m_mutex};
         m_deleted = true;
 
@@ -105,7 +111,8 @@ public:
         }
     }
 
-    int Wait(u64 bits, WaitMode wait_mode, ClearMode clear_mode, u64* result, u32* ptr_micros) {
+    int Wait(u64 bits, WaitMode wait_mode, ClearMode clear_mode, u64* result, u32* ptr_micros,
+             JStars::Park::WakeStamp* stamp = nullptr) {
         std::unique_lock lock{m_mutex};
 
         if (m_deleted) {
@@ -128,6 +135,8 @@ public:
                 *result = m_bits;
 
             ApplyClear(waiter);
+            if (stamp)
+                *stamp = JStars::Park::StampWake();
             return ORBIS_OK;
         }
 
@@ -172,6 +181,8 @@ public:
         if (waiter.timed_out)
             return ORBIS_KERNEL_ERROR_ETIMEDOUT;
 
+        if (stamp)
+            *stamp = waiter.stamp;
         return ORBIS_OK;
     }
 
@@ -189,11 +200,16 @@ public:
         std::unique_lock lock{m_mutex};
 
         m_bits |= bits;
+        WakeSatisfied();
+    }
 
+    // Hands the bits to every waiter they satisfy (Set; a rewind's LoadSync). Lock held.
+    void WakeSatisfied() {
         for (auto it : m_waiters) {
             Waiter* waiter = it;
 
-            if (!ConditionMet(*waiter)) {
+            if (waiter->ready || waiter->canceled || waiter->deleted || waiter->timed_out ||
+                !ConditionMet(*waiter)) {
                 continue;
             }
 
@@ -201,8 +217,20 @@ public:
             ApplyClear(*waiter);
 
             waiter->ready = true;
+            waiter->stamp = JStars::Park::StampWake();
             waiter->cv.notify_one();
         }
+    }
+
+    s64 SaveSync() override {
+        std::scoped_lock lock{m_mutex};
+        return static_cast<s64>(m_bits);
+    }
+
+    void LoadSync(s64 value) override {
+        std::scoped_lock lock{m_mutex};
+        m_bits = static_cast<u64>(value);
+        WakeSatisfied();
     }
 
     void Clear(u64 bits) {
@@ -398,11 +426,6 @@ int PS4_SYSV_ABI sceKernelPollEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
 int PS4_SYSV_ABI sceKernelWaitEventFlag(OrbisKernelEventFlag ef, u64 bitPattern, u32 waitMode,
                                         u64* pResultPat, OrbisKernelUseconds* pTimeout) {
     LOG_DEBUG(Kernel_Event, "called bitPattern = {:#x} waitMode = {:#x}", bitPattern, waitMode);
-    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::EventFlag,
-                                   ef != nullptr ? ef->Name().c_str() : nullptr,
-                                   reinterpret_cast<u64>(pResultPat), pResultPat ? 8 : 0,
-                                   reinterpret_cast<u64>(pTimeout),
-                                   pTimeout ? sizeof(*pTimeout) : 0);
     if (ef == nullptr) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
@@ -438,7 +461,22 @@ int PS4_SYSV_ABI sceKernelWaitEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
         UNREACHABLE();
     }
 
-    const int result = ef->Wait(bitPattern, wait, clear, pResultPat, pTimeout);
+    int result;
+    for (;;) {
+        JStars::Park::WakeStamp stamp{};
+        {
+            JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::EventFlag, ef->Name().c_str(),
+                                           reinterpret_cast<u64>(pResultPat), pResultPat ? 8 : 0,
+                                           reinterpret_cast<u64>(pTimeout),
+                                           pTimeout ? sizeof(*pTimeout) : 0);
+            result = ef->Wait(bitPattern, wait, clear, pResultPat, pTimeout, &stamp);
+        } // a resim boundary can hold the thread here (parking gate) and rewind meanwhile
+        // jstars: the bits were handed over in frames a rewind took back: the restored pattern
+        // and the re-run frames decide (wake_ledger.h).
+        if (result != ORBIS_OK || !JStars::Park::WakeVoid(stamp)) {
+            break;
+        }
+    }
     if (result != ORBIS_OK && result != ORBIS_KERNEL_ERROR_ETIMEDOUT) {
         LOG_DEBUG(Kernel_Event, "returned {:#x}", result);
     }

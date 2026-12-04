@@ -163,6 +163,23 @@ public:
     /// On refusal the gate is open again; on success it stays closed until Release().
     Status CheckRestore(Frame frame, u64 timeout_us, Token* token, int* offender = nullptr,
                         int self = -1, u64 retry_us = 500);
+    /// Restore check: also treat a thread that woke and is held at the gate as not yet there
+    /// (open the gate for retry_us so it runs its wake-up in the timeline it belongs to, then
+    /// check again). Bounded by CheckRestore's timeout; when the time is spent the check passes
+    /// with the thread still held (the wait then decides through the wake ledger, park.h).
+    void SetRestoreHeldRetry(bool on) {
+        restore_held_retry = on;
+    }
+    /// The last CheckRestore: held threads it saw (summed over its tries), tries it reopened the
+    /// gate for them, and held threads still there when it passed.
+    struct RestoreHeld {
+        u32 seen = 0;
+        u32 retries = 0;
+        u32 left = 0;
+    };
+    RestoreHeld LastRestoreHeld() const {
+        return last_restore_held;
+    }
     void DiscardBefore(Frame frame);
     void DropAfter(Frame frame);
 
@@ -194,6 +211,8 @@ private:
     bool AtLearnedIdle(const Token& token, int self) const;
     void LearnIdle(const Token& token, int self);
     bool learn_idle = false;
+    bool restore_held_retry = false;
+    RestoreHeld last_restore_held{};
     u64 fast_settles = 0, full_settles = 0;
     bool ReadSlot(u32 i, u64* seq, ParkSite* site) const;
     u64 Now() const;

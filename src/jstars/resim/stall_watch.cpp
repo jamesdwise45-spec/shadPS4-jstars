@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -83,6 +84,88 @@ std::string NameOf(u64 addr, bool* known) {
     return fmt::format("{:#x}", addr);
 }
 
+bool ReadQword(u64 addr, u64* out) {
+#ifdef _WIN32
+    SIZE_T got = 0;
+    return addr >= 0x10000 && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), out,
+                                                sizeof(*out), &got) &&
+           got == sizeof(*out);
+#else
+    (void)addr;
+    (void)out;
+    return false;
+#endif
+}
+
+u64 EbootBase() {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    for (s32 i = 0;; ++i) {
+        Core::Module* m = linker->GetModule(i);
+        if (m == nullptr) {
+            return 0;
+        }
+        if (m->name == "eboot.bin" || m->name == "eboot") {
+            return m->GetBaseAddress();
+        }
+    }
+}
+
+// J-Stars (CUSA01593) main thread inside eboot+0x6efa0, the per-object attachment update that walks
+// [obj+0x1e8] through +0x8 links until NULL (hangs C2 / pf4): finds that frame on the rbp chain
+// (return address eboot+0x6e6ba), takes the object from its saved r15 and walks the list.
+void CheckAttachmentList(const ThreadSample& t) {
+    constexpr u64 kRetIntoWalk = 0x6e6ba; // eboot+0x6e6b5 calls 0x6efa0
+    constexpr u64 kHeadOff = 0x1e8, kNextOff = 0x8;
+    const u64 base = EbootBase();
+    if (base == 0 || t.rbp == 0) {
+        return;
+    }
+    u64 bp = t.rbp;
+    for (int depth = 0; depth < 64; ++depth) {
+        u64 next_bp = 0, ret = 0;
+        if (!ReadQword(bp, &next_bp) || !ReadQword(bp + 8, &ret)) {
+            return;
+        }
+        if (ret == base + kRetIntoWalk) {
+            // bp is 0x6efa0's frame: it pushed r15 (the object, the handler's rdi) first.
+            u64 obj = 0, head = 0;
+            if (!ReadQword(bp - 8, &obj) || !ReadQword(obj + kHeadOff, &head)) {
+                LOG_WARNING(Lib_Pad, "jstars stall watch: main thread is in the attachment walk (eboot+0x6efa0); "
+                                     "its object is not readable");
+                return;
+            }
+            const ListWalk w = WalkList(head, kNextOff, &ReadQword);
+            if (w.cycle) {
+                // The cycle's nodes and pages (up to 16): compare with the last rewind's pages.
+                std::string nodes;
+                u64 n = w.entry;
+                for (u64 i = 0; i < std::min<u64>(w.cycle_len, 16); ++i) {
+                    nodes += fmt::format(" {:#x}", n);
+                    if (!ReadQword(n + kNextOff, &n)) {
+                        break;
+                    }
+                }
+                LOG_WARNING(Lib_Pad,
+                            "jstars stall watch: main thread walks a CYCLIC list (eboot+0x6efa0): object {:#x}, head "
+                            "{:#x}, {} nodes before the cycle, cycle of {} entered at {:#x}; cycle nodes:{}",
+                            obj, head, w.nodes, w.cycle_len, w.entry, nodes);
+            } else {
+                LOG_WARNING(Lib_Pad,
+                            "jstars stall watch: main thread is in the attachment walk (eboot+0x6efa0): object {:#x}, "
+                            "head {:#x}: {} nodes, {}",
+                            obj, head, w.nodes,
+                            w.unreadable ? fmt::format("node {:#x} not readable", w.bad)
+                                         : (w.capped ? "no end within the step cap" : "ends (no cycle)"));
+            }
+            return;
+        }
+        if (next_bp <= bp) {
+            return;
+        }
+        bp = next_bp;
+    }
+}
+
 void Dump(u64 silent_ms) {
     const u64 boundary = g_boundary.load(std::memory_order_relaxed);
     LOG_WARNING(Lib_Pad,
@@ -99,6 +182,11 @@ void Dump(u64 silent_ms) {
     }
     for (const ThreadSample& t : threads) {
         LOG_WARNING(Lib_Pad, "jstars stall watch: {}", FormatThread(t, &NameOf));
+    }
+    for (const ThreadSample& t : threads) {
+        if (t.name == "Game:Main") {
+            CheckAttachmentList(t);
+        }
     }
     LOG_WARNING(Lib_Pad, "jstars stall watch: {} threads; end of dump", threads.size());
 }
@@ -180,6 +268,78 @@ std::string FormatThread(const ThreadSample& t, NameFn name_of, u32 max_frames) 
     return line;
 }
 
+ListWalk WalkList(u64 head, u64 next_off, ReadQwordFn read, u64 max_steps) {
+    ListWalk w;
+    // Floyd: slow one step, fast two; the walk is read-only and bounded.
+    const auto step = [&](u64 node, u64* out) -> bool {
+        if (!read(node + next_off, out)) {
+            w.unreadable = true;
+            w.bad = node;
+            return false;
+        }
+        return true;
+    };
+    u64 slow = head, fast = head;
+    for (u64 i = 0; i < max_steps; ++i) {
+        if (fast == 0) {
+            break;
+        }
+        u64 f1 = 0;
+        if (!step(fast, &f1)) {
+            break;
+        }
+        if (f1 == 0) {
+            fast = 0;
+            break;
+        }
+        u64 f2 = 0;
+        if (!step(f1, &f2)) {
+            break;
+        }
+        fast = f2;
+        u64 s1 = 0;
+        if (!step(slow, &s1)) {
+            break;
+        }
+        slow = s1;
+        if (fast != 0 && slow == fast) {
+            w.cycle = true;
+            break;
+        }
+        if (i + 1 == max_steps) {
+            w.capped = true;
+        }
+    }
+    if (w.unreadable || w.capped) {
+        return w;
+    }
+    if (!w.cycle) {
+        for (u64 n = head; n != 0 && w.nodes < max_steps; ++w.nodes) {
+            if (!step(n, &n)) {
+                break;
+            }
+        }
+        return w;
+    }
+    // Entry: walk from the head and from the meeting point in step.
+    u64 a = head, b = slow;
+    while (a != b && w.nodes < max_steps) {
+        if (!step(a, &a) || !step(b, &b)) {
+            return w;
+        }
+        ++w.nodes;
+    }
+    w.entry = a;
+    u64 c = a;
+    do {
+        if (!step(c, &c)) {
+            return w;
+        }
+        ++w.cycle_len;
+    } while (c != a && w.cycle_len < max_steps);
+    return w;
+}
+
 bool SampleThreads(std::vector<ThreadSample>* out) {
     out->clear();
 #ifdef _WIN32
@@ -220,6 +380,7 @@ bool SampleThreads(std::vector<ThreadSample>* out) {
             if (GetThreadContext(h, &ctx)) {
                 t.rip = ctx.Rip;
                 t.rsp = ctx.Rsp;
+                t.rbp = ctx.Rbp;
                 SIZE_T got = 0;
                 if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(ctx.Rsp), t.stack,
                                       sizeof(t.stack), &got)) {

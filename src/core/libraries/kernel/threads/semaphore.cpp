@@ -18,6 +18,7 @@
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 #include "jstars/m0/m0.h"
+#include "jstars/resim/park.h"
 
 namespace Libraries::Kernel {
 
@@ -151,17 +152,37 @@ static s32 PthreadSemWait(PthreadSem* sem, const OrbisKernelTimespec* abstime, u
     }
 }
 
-class OrbisSem {
+// jstars: a SyncObject so a resim rewind puts the token count back (park.h, wake_ledger.h).
+class OrbisSem final : public JStars::Park::SyncObject {
 public:
     OrbisSem(s32 init_count, s32 max_count, std::string_view name, bool is_fifo)
         : name{name}, token_count{init_count}, max_count{max_count}, init_count{init_count},
-          is_fifo{is_fifo} {}
-    ~OrbisSem() = default;
+          is_fifo{is_fifo} {
+        JStars::Park::RegisterSync(this);
+    }
+    ~OrbisSem() {
+        JStars::Park::UnregisterSync(this);
+    }
 
-    s32 Wait(bool can_block, s32 need_count, u32* timeout) {
+    s64 SaveSync() override {
+        std::scoped_lock lk{mutex};
+        return token_count;
+    }
+
+    void LoadSync(s64 value) override {
+        std::scoped_lock lk{mutex};
+        token_count = static_cast<s32>(value);
+        WakeSatisfied();
+    }
+
+    s32 Wait(bool can_block, s32 need_count, u32* timeout,
+             JStars::Park::WakeStamp* stamp = nullptr) {
         std::unique_lock lk{mutex};
         if (token_count >= need_count) {
             token_count -= need_count;
+            if (stamp) {
+                *stamp = JStars::Park::StampWake();
+            }
             return ORBIS_OK;
         }
         if (!can_block) {
@@ -181,6 +202,9 @@ public:
         if (result == ORBIS_KERNEL_ERROR_ETIMEDOUT) {
             wait_list.erase(it);
         }
+        if (result == ORBIS_OK && stamp) {
+            *stamp = waiter.stamp;
+        }
         return result;
     }
 
@@ -190,8 +214,12 @@ public:
             return false;
         }
         token_count += signal_count;
+        WakeSatisfied();
+        return true;
+    }
 
-        // Wake up threads in order of priority.
+    // Wake up threads in order of priority (Signal; a rewind's LoadSync). Lock held.
+    void WakeSatisfied() {
         for (auto it = wait_list.begin(); it != wait_list.end();) {
             auto* waiter = *it;
             if (waiter->need_count > token_count) {
@@ -201,10 +229,9 @@ public:
             it = wait_list.erase(it);
             token_count -= waiter->need_count;
             waiter->was_signaled = true;
+            waiter->stamp = JStars::Park::StampWake();
             waiter->sem.release();
         }
-
-        return true;
     }
 
     s32 Cancel(s32 set_count, s32* num_waiters) {
@@ -239,6 +266,7 @@ public:
         bool was_signaled{};
         bool was_deleted{};
         bool was_canceled{};
+        JStars::Park::WakeStamp stamp{}; // jstars: when Signal handed the tokens over
 
         explicit WaitingThread(s32 need_count, bool is_fifo)
             : sem{0}, priority{0}, need_count{need_count} {
@@ -333,10 +361,24 @@ s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTim
     if (!orbis_sems.IsAllocated(sem)) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-    JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Sema, nullptr,
-                                   reinterpret_cast<u64>(pTimeout),
-                                   pTimeout ? sizeof(*pTimeout) : 0);
-    return orbis_sems[sem].Wait(true, needCount, pTimeout);
+    for (bool again = false;; again = true) {
+        if (again && !orbis_sems.IsAllocated(sem)) {
+            return ORBIS_KERNEL_ERROR_ESRCH;
+        }
+        JStars::Park::WakeStamp stamp{};
+        s32 result;
+        {
+            JStars::M0::ScopedWait m0_wait(JStars::M0::Wait::Sema, nullptr,
+                                           reinterpret_cast<u64>(pTimeout),
+                                           pTimeout ? sizeof(*pTimeout) : 0);
+            result = orbis_sems[sem].Wait(true, needCount, pTimeout, &stamp);
+        } // a resim boundary can hold the thread here (parking gate) and rewind meanwhile
+        // jstars: the tokens were handed over in frames a rewind took back: the restored count
+        // and the re-run frames decide (wake_ledger.h).
+        if (result != ORBIS_OK || !JStars::Park::WakeVoid(stamp)) {
+            return result;
+        }
+    }
 }
 
 s32 PS4_SYSV_ABI sceKernelSignalSema(OrbisKernelSema sem, s32 signalCount) {
