@@ -15,6 +15,11 @@ namespace JStars::M0 {
 /// are only compared in fights, after loads, when no loader thread changes mappings.
 bool SafeCopy(void* dst, const void* src, size_t n);
 
+/// Host-view WRITE into guest memory: memcpy that returns false instead of crashing when the
+/// destination faults, and never zero-fills (dst is the guest page: zeroing it would be a second
+/// write into the page that just faulted). The bytes written before the fault stay written.
+bool SafeWrite(void* dst, const void* src, size_t n);
+
 /// True while SafeCopy runs on this thread: the Windows exception handler leaves an access
 /// violation to SafeCopy's own handler instead of reporting it as unhandled (core/signals.cpp).
 bool SafeCopyActive() noexcept;

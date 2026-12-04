@@ -633,7 +633,7 @@ bool GuestWrite(u64 addr, const void* src, size_t n) {
     if (addr == 0 || addr + n < addr || !JStars::M0::InGuestSpace(addr, n) || !HostAccessible(addr, n, true)) {
         return false;
     }
-    return JStars::M0::SafeCopy(reinterpret_cast<void*>(addr), src, n);
+    return JStars::M0::SafeWrite(reinterpret_cast<void*>(addr), src, n); // no zero-fill of the guest page
 #else
     (void)addr;
     (void)src;
