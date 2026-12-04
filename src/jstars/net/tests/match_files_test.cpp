@@ -262,6 +262,63 @@ int main(int argc, char** argv) {
         RESULT("match_files_exit_wait_inputs_bytes", "%zu", bin.size());
     }
 
+    // fight_items.csv: the desync item ring (off by default, written on a desync only, re-runs replace rows)
+    {
+        MatchFiles::Facts fi;
+        fi.side = "host";
+        fi.session_id = 0x1122334455667788ull;
+        MatchFiles::Recorder off;
+        off.Begin(fi);
+        const uint64_t h3[3] = {1, 2, 3};
+        off.Items(10, h3, 3);
+        CHECK(off.ItemFrames() == 0, "ring off by default");
+
+        MatchFiles::Recorder ir;
+        ir.Begin(fi);
+        ir.SetItemRing(4);
+        for (int fr = 0; fr < 10; ++fr) {
+            const uint64_t h[3] = {uint64_t(fr), uint64_t(fr) * 16, 0xabcull};
+            ir.Items(fr, h, 3);
+        }
+        CHECK(ir.ItemFrames() == 4, "ring keeps the newest 4 (%zu)", ir.ItemFrames());
+        const uint64_t rerun[3] = {0x77, 0x88, 0x99};
+        ir.Items(7, rerun, 3);  // a re-run after a rewind replaces frame 7
+        ir.Items(2, rerun, 3);  // older than the ring: ignored
+        CHECK(ir.ItemFrames() == 4, "re-run and old frames add nothing");
+        const std::string csv = ir.FightItemsCsv({"timer", "hp,1"});
+        CHECK(csv.rfind("frame,timer,hp_1,item2\n", 0) == 0, "header with names, commas replaced: %s", csv.c_str());
+        CHECK(csv.find("\n6,0000000000000006,0000000000000060,0000000000000abc\n") != std::string::npos,
+              "frame 6 row");
+        CHECK(csv.find("\n7,0000000000000077,0000000000000088,0000000000000099\n") != std::string::npos,
+              "frame 7 replaced by its re-run");
+        CHECK(csv.find("\n5,") == std::string::npos, "frame 5 dropped");
+        std::vector<uint64_t> wide(MatchFiles::kMaxItems + 20, 5);
+        ir.Items(10, wide.data(), wide.size());
+        CHECK(ir.FightItemsCsv({}).find(",item" + std::to_string(MatchFiles::kMaxItems) + ",") == std::string::npos,
+              "items capped at kMaxItems");
+
+        const std::string d5 = work + "/items_quit", d6 = work + "/items_desync";
+        MatchFiles::EndFacts quit;
+        quit.kind = "peer left";
+        ir.Write(d5, quit);
+        CHECK(!fs::exists(fs::path(d5) / "fight_items.csv"), "no fight_items.csv without a desync");
+        MatchFiles::Recorder ir2;
+        ir2.Begin(fi);
+        ir2.SetItemRing(8);
+        ir2.Items(1, h3, 3);
+        MatchFiles::EndFacts ds;
+        ds.kind = "desync";
+        ds.frame = 1;
+        ds.item_names = {"a", "b", "c"};
+        CHECK(ir2.Write(d6, ds), "desync write");
+        const std::string fic = ReadAll(fs::path(d6) / "fight_items.csv");
+        CHECK(fic == "frame,a,b,c\n1,0000000000000001,0000000000000002,0000000000000003\n", "fight_items.csv: %s",
+              fic.c_str());
+        MatchFiles::Recorder big;
+        big.SetItemRing(100000);
+        CHECK(big.ItemRingFrames() == MatchFiles::kMaxItemFrames, "ring size capped");
+    }
+
     // folder choice and JSON escaping
     CHECK(MatchFiles::SessionDir("C:/s/x", "user", "20261204-101500", "host") == "C:/s/x", "launcher folder wins");
     CHECK(MatchFiles::SessionDir(nullptr, "user", "20261204-101500", "host") ==

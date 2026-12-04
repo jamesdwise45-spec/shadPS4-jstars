@@ -43,11 +43,26 @@ struct Settings {
     int end_exit_s = 8;                    // JSTARS_NETPLAY_END_EXIT_S: the game closes this long after a match
                                            // ended (the end line stays on screen meanwhile); 0 = keeps running
     std::string fightstate = kBuiltinFightState; // JSTARS_FIGHTSTATE
+    int desync_items = 180;                // JSTARS_NETPLAY_DESYNC_ITEMS: per-item fight-state hashes of the newest N
+                                           // run frames kept in memory, written (fight_items.csv) on a desync only;
+                                           // 0 = off. Not a simulation setting (not in ConfigText).
 };
 Settings Tester();
 
 using EnvList = std::vector<std::pair<std::string, std::string>>;
 using GetEnvFn = std::function<const char*(const char*)>;
+
+/// The support-bundle diagnostics the tester launcher turns on for every game start, online or not (launcher_app.cpp
+/// StartGame). Cheap, and off unless the launcher sets them: test runs and plain shadps4.exe starts are unchanged.
+struct SessionSettings {
+    int perf_threads_s = 10;  // JSTARS_PERF_THREADS_S: per-thread CPU time every N s into threads.csv next to
+                              // JSTARS_PERF_FILE (telemetry.cpp); only when a perf file is written
+    bool crash_report = true; // JSTARS_CRASH_REPORT: a crash writes crash_report.txt into JSTARS_SESSION_DIR
+                              // (exception, module + offset, the stack as module + offset; never memory)
+};
+SessionSettings TesterSession();
+/// TesterSession() as (name, value) pairs; `record_perf` false leaves JSTARS_PERF_THREADS_S out.
+EnvList TesterSessionEnv(bool record_perf);
 
 /// For the launcher: the variables of the tester profile, JSTARS_NETPLAY_PROFILE=tester first. Put them into the
 /// game's environment together with JSTARS_NETPLAY (host / join:<code>), JSTARS_NETPLAY_ONLINE=1,

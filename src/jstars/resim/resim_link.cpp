@@ -1204,6 +1204,9 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                 LOG_INFO(Lib_Pad, "jstars resim: itemlog run {}{}:{}", s.last_run, s.last_resim ? " re-run" : "",
                          hs);
             }
+            if (s.last_run != Netcore::kNoFrame) {
+                Net::GameLink::RecordFightItems(s.last_run, out); // desync item ring (tester profile only)
+            }
             for (const u64 h : out) {
                 if (h != 0) {
                     ++s.hashed_live;
