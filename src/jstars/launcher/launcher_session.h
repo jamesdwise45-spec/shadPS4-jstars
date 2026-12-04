@@ -47,7 +47,8 @@ std::string InfoJson(const Info& info);
 int CollectLogs(const std::filesystem::path& log_dir, const std::filesystem::path& session_dir,
                 std::filesystem::file_time_type since);
 
-/// Deletes all but the newest `keep` (at least 1) session folders (by name). Returns how many.
+/// Deletes all but the newest `keep` (at least 1) game-start folders (by name) and, separately, all but the newest
+/// `keep` session recorder folders (<16 hex>-<host|join|local>, by last write time). Returns how many.
 int Prune(const std::filesystem::path& sessions_root, int keep);
 
 /// The bundle path from New-SupportBundle.ps1's console output ("" when none).
