@@ -212,20 +212,6 @@ s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
         return 0;
     }
 
-    if (JStars::Net::DetTime::On() &&
-        (clock_id == ORBIS_CLOCK_MONOTONIC || clock_id == ORBIS_CLOCK_MONOTONIC_PRECISE ||
-         clock_id == ORBIS_CLOCK_MONOTONIC_FAST || clock_id == ORBIS_CLOCK_UPTIME ||
-         clock_id == ORBIS_CLOCK_UPTIME_PRECISE || clock_id == ORBIS_CLOCK_UPTIME_FAST))
-        [[unlikely]] {
-        // Frame-derived on the game's main thread (netplay DET_TIME / synctest dettime=1), like
-        // the process time; other threads keep the real clock.
-        u64 det = 0;
-        if (JStars::Net::DetTime::ProcessTimeUs(0, det)) {
-            ts->tv_sec = static_cast<s64>(det / 1'000'000);
-            ts->tv_nsec = static_cast<s64>((det % 1'000'000) * 1000);
-            return 0;
-        }
-    }
     if (clock_id == ORBIS_CLOCK_PROCTIME) {
         const auto us = sceKernelGetProcessTime();
         ts->tv_sec = static_cast<s64>(us / 1'000'000);
