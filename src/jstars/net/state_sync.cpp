@@ -88,7 +88,7 @@ std::string Fmt(const char* f, ...) {
 
 constexpr const char* kDefaultV102 =
     "# J-Stars Victory VS+ v1.02 (CUSA01593) netplay sync items: name chain size [seed|check]\n"
-    "# Chains from D:/jstars-ps4/research/fightstate_v102.json (M0 run C).\n"
+    "# Chains from research/fightstate_v102.json (M0 run C).\n"
     "grng  eboot+0x7f1bd0->0xf0->0x10->0x10->0x188->0x28->0x78 0x10 seed\n"
     "timer eboot+0x7f1bd0->0xf0->0x10->0x10->0x188->0x80->0x8 0x60 check\n"
     "tf0 eboot+0x7e5bb8->0xd0->0x60->0x58 0x78 check\n"
