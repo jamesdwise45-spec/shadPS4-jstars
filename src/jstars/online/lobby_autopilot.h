@@ -19,6 +19,9 @@
 //                       join: waits for <dir>/room.txt, opens Room List, refreshes until that room is listed (up to
 //                       120 s), joins it, Ready.
 //             step 2  (JSTARS_LOBBY_AUTOPILOT_REMATCH=1) Rematch once with the last session, Ready; then it stops.
+// Room-page shots: once both players are in the room the autopilot asks the glue for one shot with the overlays drawn
+// ("room_two"), waits up to 14 s for the room ping ("Ping about N ms", a Worker with the rtt field) and asks for another
+// ("room_ping"), then presses Ready.
 // Every step logs "jstars lobby autopilot: ...". Pure: the glue gives it the flow, the time and the code file.
 #pragma once
 
@@ -48,6 +51,7 @@ inline constexpr const char* kAutopilotRoomFile = "room.txt";   // list: the hos
 inline constexpr int64_t kAutopilotListWaitMs = 120000;       // list: room.txt, then the room in the list
 inline constexpr int64_t kAutopilotListRefreshMs = 5000;      // list: Triangle (refresh) while the room is not listed
 inline constexpr int64_t kAutopilotQuickWaitMs = 180000;      // quick: paired within
+inline constexpr int64_t kAutopilotPingWaitMs = 14000;        // two in the room: wait this long for "Ping about" before Ready (two heartbeats)
 inline constexpr int64_t kAutopilotCodeWaitMs = 120000;
 inline constexpr int64_t kAutopilotStartWaitMs = 180000;   // Ready -> session start
 inline constexpr int kAutopilotLeaveDefaultS = 8;
@@ -128,6 +132,8 @@ public:
     const ApConfig& config() const { return cfg_; }
     const std::string& code() const { return code_; }
     std::vector<std::string> take_log() { std::vector<std::string> l; l.swap(log_); return l; }
+    // Shots the glue should take now (with the overlays drawn), by name: "room_two", "room_ping".
+    std::vector<std::string> take_shots() { std::vector<std::string> l; l.swap(shots_); return l; }
 
 private:
     enum class St : uint8_t { Start, Opening, InRoom, Readied, Done };
@@ -170,6 +176,10 @@ private:
     }
     ApDo tick_list_join(int64_t now, Flow* flow);
     std::vector<std::string> log_;
+    std::vector<std::string> shots_;
+    bool shot_two_ = false, shot_ping_ = false;
+    int64_t two_at_ = 0;
+    void shot(const char* name) { shots_.push_back(name); say(std::string("shot ") + name + " (room page)"); }
 };
 
 inline ApDo Autopilot::tick(int64_t now, Flow* flow)
@@ -279,6 +289,22 @@ inline ApDo Autopilot::tick(int64_t now, Flow* flow)
         if (flow->room().players() < 2) {   // Ready counts once both are in (as a player waits for the other)
             if (now - room_at_ >= kAutopilotStartWaitMs) fail("nobody joined the room within 180 s");
             return ApDo::None;
+        }
+        if (!shot_two_) {   // the room with both players, before Ready (the shot is taken at the next present)
+            shot_two_ = true;
+            two_at_ = now;
+            shot("room_two");
+            return ApDo::None;
+        }
+        if (!shot_ping_ && v.body.find("Ping about") != std::string::npos) {
+            shot_ping_ = true;
+            shot("room_ping");
+            return ApDo::None;
+        }
+        if (!shot_ping_ && now - two_at_ < kAutopilotPingWaitMs) return ApDo::None;
+        if (!shot_ping_) {
+            shot_ping_ = true;   // once
+            say("no room ping within 14 s (a Worker without the rtt field); Ready");
         }
         press_ready(flow, now);
         st_ = St::Readied;

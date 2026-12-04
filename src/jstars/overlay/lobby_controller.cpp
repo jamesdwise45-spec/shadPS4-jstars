@@ -37,6 +37,7 @@
 #include "jstars/overlay/hub_painter.h"
 #include "jstars/overlay/lobby_controller.h"
 #include "jstars/profile/profile_store.h"
+#include "video_core/renderdoc.h"
 
 namespace JStars::Overlay::LobbyController {
 
@@ -785,6 +786,11 @@ void AutopilotTick() {
         break;
     default:
         break;
+    }
+    for (const auto& name : s.ap->take_shots()) {
+        // TEST ONLY: the room page with the overlays drawn (the lobby is an overlay; game-only shots miss it)
+        VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::WithOverlays);
+        LOG_INFO(Lib_Pad, "jstars lobby autopilot: with-overlays shot requested for {}", name);
     }
     for (const auto& line : s.ap->take_log()) {
         if (line.rfind("FAILED", 0) == 0) {
