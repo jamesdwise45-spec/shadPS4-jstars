@@ -35,7 +35,14 @@ std::vector<GuestRange> WritableRanges();
 
 /// Copies guest memory without faulting: through the backing alias where there is one,
 /// directly for private host memory that is readable, zeros otherwise.
+/// Addresses outside the guest address space (stale or garbage pointers) read as zeros.
 void ReadGuest(VAddr addr, u8* dst, u64 size);
+
+/// True when all of [addr, addr + size) lies inside the guest address space the emulator reserved
+/// (and below the backing page table's 40-bit limit). Says nothing about whether it is mapped now.
+/// Readers of guest pointer chains use it so a stale pointer never reads host memory (which
+/// differs between the two netplay copies) or indexes past the backing page table.
+bool InGuestSpace(VAddr addr, u64 size);
 
 namespace Dump {
 

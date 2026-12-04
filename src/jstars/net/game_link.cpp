@@ -574,6 +574,11 @@ bool GuestRead(u64 addr, void* dst, size_t n) {
     if (addr == 0 || addr + n < addr) {
         return false;
     }
+    // A stale pointer chain can point outside the guest address space (host memory, different on the two
+    // copies): unresolved, never read.
+    if (!JStars::M0::InGuestSpace(addr, n)) {
+        return false;
+    }
 #ifdef _WIN32
     // Readable ranges seen this frame (VirtualQuery is slow over the emulator's huge reservation: answering every
     // small read with it cost the main thread ~35 ms per fight frame, pair run 20261204-033424). A range that gets
@@ -617,7 +622,7 @@ bool GuestRead(u64 addr, void* dst, size_t n) {
 
 bool GuestWrite(u64 addr, const void* src, size_t n) {
 #ifdef _WIN32
-    if (addr == 0 || addr + n < addr || !HostAccessible(addr, n, true)) {
+    if (addr == 0 || addr + n < addr || !JStars::M0::InGuestSpace(addr, n) || !HostAccessible(addr, n, true)) {
         return false;
     }
     std::memcpy(reinterpret_cast<void*>(addr), src, n);
