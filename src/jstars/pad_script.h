@@ -20,6 +20,11 @@ namespace JStars::PadScript {
 // OPTIONS, UP, DOWN, LEFT, RIGHT, TOUCHPAD) or '-' for none. lx/ly: left stick 0-255.
 // Time counts from the first pad read. While a step is active its buttons are OR-ed into
 // that pad's data and its stick replaces the left stick. Pad N is the N-th handle opened.
+//
+// Markers: "<t> MARK <name> [volatile]", "<t> END", "<t> FRAMEZERO".
+// A time written f<N> counts gameplay frames (frame clock, JSTARS_FRAME_LOG) since FRAMEZERO
+// fired; a step starting at f<N> takes its duration in frames ("f120 6 1 CROSS"). Frame times
+// make inputs land on the same frame in every run, which determinism tests need.
 bool Enabled();
 
 // Applies active steps to `num` entries of pad data read for `handle`.

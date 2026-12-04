@@ -89,9 +89,14 @@ u16 StartLocked(P2PState& state, u16 udp_port, bool allow_fallback) {
     P2P::TransportConfig config;
     config.signaling_channels = ChannelCount;
     config.classify_signaling = ClassifySignaling;
+    // jstars: while online is off the game still makes its P2P socket at boot. Bind it to
+    // loopback so the socket works but nothing is reachable from outside (no firewall prompt).
+    const auto hooks = GetSystemHooks();
+    const bool online = !hooks.is_online || hooks.is_online();
+    const char* bind_addr = online ? "0.0.0.0" : "127.0.0.1";
     const auto try_port = [&](u16 port, Error* error) {
         auto codec = std::make_unique<P2P::FramingCodec>(state.keyring, LogBroadcast);
-        return P2P::Transport::Create(AF_INET, P2P::Endpoint::IPv4("0.0.0.0", port),
+        return P2P::Transport::Create(AF_INET, P2P::Endpoint::IPv4(bind_addr, port),
                                       std::move(codec), config, error);
     };
     Error error;
@@ -122,7 +127,8 @@ u16 StartLocked(P2PState& state, u16 udp_port, bool allow_fallback) {
                     "instead. Set p2p_port to choose one.",
                     udp_port, port);
     } else {
-        LOG_INFO(Lib_Net, "P2P transport on UDP port {}", port);
+        LOG_INFO(Lib_Net, "P2P transport on UDP {}:{}{}", bind_addr, port,
+                 online ? "" : " (online is off: loopback only)");
     }
     return port;
 }

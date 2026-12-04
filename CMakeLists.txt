@@ -594,6 +594,10 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/core/libraries/pad/pad_errors.h
             src/jstars/pad_script.cpp
             src/jstars/pad_script.h
+            src/jstars/telemetry.cpp
+            src/jstars/telemetry.h
+            src/jstars/frame_clock.cpp
+            src/jstars/frame_clock.h
 )
 
 set(SYSTEM_GESTURE_LIB

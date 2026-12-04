@@ -17,6 +17,8 @@
 #include <optional>
 
 #include "jstars/pad_script.h"
+#include "jstars/frame_clock.h"
+#include "jstars/telemetry.h"
 
 namespace Libraries::Pad {
 
@@ -444,9 +446,12 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);
     const int result = ProcessStates(pData, states.data(), ret_num);
+    // Frame clock first, so a boundary read already sees the new frame number.
+    JStars::FrameClock::OnPadRead(handle);
     if (result > 0) {
         JStars::PadScript::Apply(handle, pData, result);
     }
+    JStars::Telemetry::OnPadRead();
     return result;
 }
 
