@@ -27,6 +27,11 @@ namespace JStars::PadScript {
 // A time written f<N> counts gameplay frames (frame clock, JSTARS_FRAME_LOG) since FRAMEZERO
 // fired; a step starting at f<N> takes its duration in frames ("f120 6 1 CROSS"). Frame times
 // make inputs land on the same frame in every run, which determinism tests need.
+//
+// Several FRAMEZERO lines split the script into segments, each with its own frame 0, and a
+// FRAMEZERO may wait for a game state before it sets frame 0 ("<t> FRAMEZERO quiet 30",
+// "... when <spec> <type> <op> <value>", "... fight", "... now", optional "max <N>"); f<N> times
+// count from the segment of the last FRAMEZERO above them. See pad_script_core.h.
 bool Enabled();
 
 // Applies active steps to `num` entries of pad data read for `handle`.
