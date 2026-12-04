@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -60,6 +61,8 @@ struct Side {
     Frame reached = 0;
     uint64_t waits = 0, runs = 0;
     std::unique_ptr<Net::HostLoop> loop;
+    // Optional: what this PC does to its pad before handing it in (no_pause_test: the online-fight OPTIONS mask).
+    std::function<Input8(const Side&, Input8)> filter;
 
     explicit Side(int i, uint64_t seed) : index(i), pad(seed) {}
 
@@ -87,6 +90,8 @@ struct Side {
         if (!have_cur) {
             cur = pad.Next();
             cur.buttons = uint16_t((cur.buttons & 0x3FFF) | kMarker[index]);
+            if (filter)
+                cur = filter(*this, cur);
             have_cur = true;
         }
         return cur;
@@ -183,6 +188,7 @@ struct SimRun {
     int64_t limit_us = 0;            // 0: frames x tick x 3 + 60 s
     int handshake_timeout_ms = 15000;
     bool only_side1 = false;         // the host never starts (timeout test)
+    std::function<Input8(const Side&, Input8)> filter[2]; // optional per-PC pad filter (Side::filter)
 };
 
 struct SimResult {
@@ -219,6 +225,8 @@ inline SimResult RunSim(SimRun cfg) {
         hc.handshake_timeout_ms = cfg.handshake_timeout_ms;
         sides[i]->loop = std::make_unique<Net::HostLoop>(hc, net.Endpoint(i == 0 ? e0 : e1), sides[i]->Hooks());
     }
+    res.s0->filter = cfg.filter[0];
+    res.s1->filter = cfg.filter[1];
     res.s1->flip_frame = cfg.flip_side == 1 ? cfg.flip_frame : -1;
     res.s0->flip_frame = cfg.flip_side == 0 ? cfg.flip_frame : -1;
 
