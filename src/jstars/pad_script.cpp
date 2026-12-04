@@ -423,13 +423,20 @@ void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num) {
         }
         // JSTARS_MARK_SHOTS=1: the presenter's game-only screenshot (guest output before host
         // scaling) at every mark, for runs where window captures come out black.
-        static const bool mark_shots = [] {
+        // JSTARS_MARK_SHOTS=overlay: the presenter's shot with the overlays drawn (the swapchain
+        // image after ImGui: the hub, the status line, the autostart's Connecting cover).
+        static const int mark_shots = [] {
             const char* v = std::getenv("JSTARS_MARK_SHOTS");
-            return v != nullptr && *v != '\0' && std::string_view(v) != "0";
+            if (v == nullptr || *v == '\0' || std::string_view(v) == "0") {
+                return 0;
+            }
+            return std::string_view(v) == "overlay" ? 2 : 1;
         }();
-        if (mark_shots && mark.name != "FRAMEZERO" && mark.name != "END") {
-            VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::GameOnly);
-            LOG_INFO(Lib_Pad, "jstars pad script: game-only shot requested for mark {}", mark.name);
+        if (mark_shots != 0 && mark.name != "FRAMEZERO" && mark.name != "END") {
+            VideoCore::RequestScreenshot(mark_shots == 2 ? VideoCore::ScreenshotRequest::WithOverlays
+                                                         : VideoCore::ScreenshotRequest::GameOnly);
+            LOG_INFO(Lib_Pad, "jstars pad script: {} shot requested for mark {}",
+                     mark_shots == 2 ? "with-overlays" : "game-only", mark.name);
         }
     }
 

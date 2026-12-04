@@ -51,7 +51,11 @@ struct Tuning {
     int boot_tap_every = 60;   // probe mode, before the first known screen: one Cross tap this often (host)
     int settle = 20;           // ready boundaries in a row before a press
     int retry = 150;           // confirm press repeated after this long on an unchanged screen
-    int move_gap = 30;         // between cursor moves
+    // ... on the save screen (its first press often comes before the "loaded" dialog takes input; a press that is
+    // taken leaves the screen within ~35 boundaries (pair 20261204-123010), and the menu after it needs 48 more plus
+    // settle, so a repeat at 60 cannot reach the menu)
+    int retry_save = 60;
+    int move_gap = 20;         // between cursor moves (tap 12 + the cursor read; the cursor probe checks every move)
     int max_tries = 6;         // confirm presses per screen visit before giving up
     int stall = 900;           // unknown screen this long after the route started -> Circle (back)
     int max_backs = 3;
