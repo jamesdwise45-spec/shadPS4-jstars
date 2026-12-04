@@ -425,6 +425,84 @@ int main(int argc, char** argv) {
         fs::remove(noeboot / "eboot.bin");
         c = CheckGame(noeboot);
         CHECK(!c.ok && HasText(c.problems, "No eboot.bin"), "no eboot");
+
+        // a 1.00 game folder with the 1.02 update beside it (the emulator lays <folder>-UPDATE over it)
+        const auto update_only = [](const fs::path& d) { // an update: eboot, sfo, modules, no game data
+            MakeGame(d, "CUSA01593", "01.02", false, true, false);
+            Put(d / "eboot.bin", "a newer made-up eboot");
+        };
+        const fs::path two = work / "two";
+        MakeGame(two / "CUSA01593", "CUSA01593", "01.00");
+        update_only(two / "CUSA01593-UPDATE");
+        CHECK(SiblingUpdateFolder(two / "CUSA01593") == two / "CUSA01593-UPDATE", "sibling -UPDATE");
+        c = CheckGame(two / "CUSA01593");
+        CHECK(c.ok && c.problems.empty(), "base + -UPDATE accepted: %s", c.problems.empty() ? "" : c.problems[0].c_str());
+        CHECK(c.app_ver == "01.02" && c.base_app_ver == "01.00" && c.update_dir == two / "CUSA01593-UPDATE" &&
+                  c.cpk_count == 1 && c.npbind,
+              "base + -UPDATE facts");
+        CHECK(c.eboot_sha256 == FileSha256(two / "CUSA01593-UPDATE" / "eboot.bin"), "the update's eboot is hashed");
+        CHECK(ResolveGameFolder(two) == two / "CUSA01593", "parent of base + update: the base");
+        CHECK(CheckGame(two / "CUSA01593" / "").ok, "trailing separator");
+        // the -patch spelling, and a game folder not named after the title id
+        const fs::path twop = work / "twop";
+        MakeGame(twop / "J-Stars", "CUSA01593", "01.00");
+        update_only(twop / "J-Stars-patch");
+        c = CheckGame(twop / "J-Stars");
+        CHECK(c.ok && c.update_dir == twop / "J-Stars-patch", "base + -patch accepted");
+        // the update split the data: a module folder only in the update still counts
+        fs::remove_all(twop / "J-Stars" / "sce_module");
+        CHECK(CheckGame(twop / "J-Stars").ok, "sce_module from the update");
+        // the update picked on its own, the game folder beside it: name the folder to pick
+        c = CheckGame(two / "CUSA01593-UPDATE");
+        CHECK(!c.ok && c.problems.size() == 1 && HasText(c.problems, "update on its own") &&
+                  HasText(c.problems, "named CUSA01593 instead"),
+              "update alone, base beside it: %s", c.problems.empty() ? "" : c.problems[0].c_str());
+        c = CheckGame(twop / "J-Stars-patch");
+        CHECK(!c.ok && HasText(c.problems, "named J-Stars instead"), "-patch alone");
+        // even an update that carries game data: the game folder beside it is the one to pick
+        Put(two / "CUSA01593-UPDATE" / "data" / "PS4" / "patch.cpk", "x");
+        c = CheckGame(two / "CUSA01593-UPDATE");
+        CHECK(!c.ok && HasText(c.problems, "named CUSA01593 instead"), "update with data, base beside it");
+        CHECK(CheckGame(two / "CUSA01593").cpk_count == 2, "cpks of both folders");
+        // the update alone with no game folder beside it
+        const fs::path lone = work / "lone" / "CUSA01593-UPDATE";
+        update_only(lone);
+        c = CheckGame(lone);
+        CHECK(!c.ok && c.problems.size() == 1 && HasText(c.problems, "Pick the main game folder") &&
+                  HasText(c.problems, "-UPDATE at the end"),
+              "update alone, nothing beside it");
+        // a full 1.02 copy named -patch with nothing beside it is fine
+        const fs::path fullp = work / "fullp" / "CUSA01593-patch";
+        MakeGame(fullp, "CUSA01593", "01.02");
+        CHECK(CheckGame(fullp).ok, "full copy named -patch");
+        // a 1.00 folder alone: say how to add the update
+        c = CheckGame(old);
+        CHECK(!c.ok && HasText(c.problems, "needs the 1.02 update") && HasText(c.problems, "name it old-UPDATE"),
+              "old version, how to add the update: %s", c.problems.empty() ? "" : c.problems[0].c_str());
+        CHECK(SiblingUpdateFolder(old).empty(), "no sibling");
+        // an update beside it that is not 1.02
+        const fs::path wrong = work / "wrong";
+        MakeGame(wrong / "CUSA01593", "CUSA01593", "01.00");
+        MakeGame(wrong / "CUSA01593-UPDATE", "CUSA01593", "01.01", false, true, false);
+        c = CheckGame(wrong / "CUSA01593");
+        CHECK(!c.ok && HasText(c.problems, "is not the 1.02 update (it is version 01.01)"), "wrong update version");
+        // -UPDATE wins over -patch, as in the emulator
+        update_only(wrong / "CUSA01593-patch");
+        c = CheckGame(wrong / "CUSA01593");
+        CHECK(!c.ok && SiblingUpdateFolder(wrong / "CUSA01593") == wrong / "CUSA01593-UPDATE", "-UPDATE first");
+        // another title's update does not count
+        const fs::path alien = work / "alien";
+        MakeGame(alien / "CUSA01593", "CUSA01593", "01.00");
+        MakeGame(alien / "CUSA01593-UPDATE", "CUSA00001", "01.02", false, true, false);
+        CHECK(!CheckGame(alien / "CUSA01593").ok, "other title's update");
+        // the problem lines are plain words for players
+        for (const fs::path& d : {two / "CUSA01593-UPDATE", lone, old, wrong / "CUSA01593"}) {
+            for (const auto& p : CheckGame(d).problems) {
+                CHECK(p.find("overlay") == std::string::npos && p.find("mount") == std::string::npos &&
+                          p.find("APP_VER") == std::string::npos && p.find("merged") == std::string::npos,
+                      "plain words: %s", p.c_str());
+            }
+        }
     }
 
     // ---- sessions ---------------------------------------------------------------------------

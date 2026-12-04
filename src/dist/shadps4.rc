@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "winresrc.h"
@@ -16,6 +17,8 @@ IDI_ICON1 ICON "shadps4.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "shadps4.manifest"
 
 // VERSION
+// J-Stars: Windows names the program by FileDescription (UAC, Task Manager, firewall alerts), so it
+// says J-Stars Victory VS+. The file name stays shadps4.exe; the version is the emulator's.
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION    EMULATOR_VERSION_MAJOR, EMULATOR_VERSION_MINOR, EMULATOR_VERSION_PATCH, 0
  PRODUCTVERSION EMULATOR_VERSION_MAJOR, EMULATOR_VERSION_MINOR, EMULATOR_VERSION_PATCH, 0
@@ -29,13 +32,14 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "\0"
-            VALUE "FileDescription", "shadPS4 - PlayStation 4 Emulator\0"
+            VALUE "CompanyName", "J-Stars Victory VS+ PC project\0"
+            VALUE "FileDescription", "J-Stars Victory VS+\0"
             VALUE "FileVersion", xstr(EMULATOR_VERSION_MAJOR) "." xstr(EMULATOR_VERSION_MINOR) "." xstr(EMULATOR_VERSION_PATCH) ".0\0"
             VALUE "InternalName", "shadPS4\0"
-            VALUE "LegalCopyright", "Copyright 2026 shadPS4 Team\0"
-            VALUE "OriginalFilename", "shadPS4.exe\0"
-            VALUE "ProductName", "shadPS4\0"
+            VALUE "LegalCopyright", "Copyright 2026 shadPS4 Team and J-Stars Victory VS+ PC contributors. GPL-2.0-or-later\0"
+            VALUE "OriginalFilename", "shadps4.exe\0"
+            VALUE "ProductName", "J-Stars Victory VS+\0"
+            VALUE "Comments", "Built on the shadPS4 emulator (GPL-2.0-or-later)\0"
             VALUE "ProductVersion", xstr(EMULATOR_VERSION_MAJOR) "." xstr(EMULATOR_VERSION_MINOR) "." xstr(EMULATOR_VERSION_PATCH) ".0\0"
         END
     END

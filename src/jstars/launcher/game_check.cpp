@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <fstream>
@@ -155,6 +156,104 @@ std::string FileSha256(const fs::path& file) {
     return out;
 }
 
+namespace {
+
+/// The folder itself without a trailing separator, so its name and siblings can be taken.
+fs::path Trimmed(const fs::path& dir) {
+    return dir.has_filename() ? dir : dir.parent_path();
+}
+
+bool IEndsWith(const std::string& s, std::string_view tail) {
+    if (s.size() <= tail.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < tail.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[s.size() - tail.size() + i])) !=
+            std::tolower(static_cast<unsigned char>(tail[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsDir(const fs::path& p) {
+    std::error_code ec;
+    return fs::is_directory(p, ec);
+}
+
+struct SfoFacts {
+    bool present = false, readable = false;
+    std::string title_id, app_ver;
+};
+
+SfoFacts ReadSfoFacts(const fs::path& folder) {
+    SfoFacts f;
+    const fs::path sfo = folder / "sce_sys" / "param.sfo";
+    if (!Exists(sfo)) {
+        return f;
+    }
+    f.present = true;
+    const auto bytes = ReadAll(sfo, 1 << 20);
+    const auto s = bytes ? ParseSfo(*bytes) : std::nullopt;
+    if (!s) {
+        return f;
+    }
+    f.readable = true;
+    if (const auto it = s->strings.find("TITLE_ID"); it != s->strings.end()) {
+        f.title_id = it->second;
+    }
+    if (const auto it = s->strings.find("APP_VER"); it != s->strings.end()) {
+        f.app_ver = it->second;
+    }
+    return f;
+}
+
+/// The .cpk file names (lower case) in <folder>/data/PS4.
+void AddCpks(const fs::path& folder, std::vector<std::string>& names) {
+    std::error_code ec;
+    for (fs::directory_iterator it(folder / "data" / "PS4", ec), end; !ec && it != end;
+         it.increment(ec)) {
+        if (LowerExt(it->path()) != ".cpk") {
+            continue;
+        }
+        std::string n = Utf8(it->path().filename());
+        for (auto& c : n) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (std::find(names.begin(), names.end(), n) == names.end()) {
+            names.push_back(std::move(n));
+        }
+    }
+}
+
+/// When `dir` is named <base>-UPDATE or <base>-patch: the <base> part of its name.
+std::optional<std::string> UpdateBaseName(const fs::path& dir) {
+    const std::string name = Utf8(Trimmed(dir).filename());
+    for (const std::string_view tail : {std::string_view("-UPDATE"), std::string_view("-patch")}) {
+        if (IEndsWith(name, tail)) {
+            return name.substr(0, name.size() - tail.size());
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+fs::path SiblingUpdateFolder(const fs::path& dir) {
+    const fs::path d = Trimmed(dir);
+    if (d.empty() || !d.has_filename()) {
+        return {};
+    }
+    for (const char* tail : {"-UPDATE", "-patch"}) {
+        fs::path p = d;
+        p += tail;
+        if (IsDir(p)) {
+            return p;
+        }
+    }
+    return {};
+}
+
 GameCheck CheckGame(const fs::path& dir, std::span<const std::string_view> known) {
     GameCheck r;
     if (dir.empty() || !Exists(dir)) {
@@ -167,52 +266,69 @@ GameCheck CheckGame(const fs::path& dir, std::span<const std::string_view> known
                                  : "Pick the game folder (the one holding eboot.bin), not a file.");
         return r;
     }
-    const fs::path sfo = dir / "sce_sys" / "param.sfo";
-    const fs::path eboot = dir / "eboot.bin";
-    if (!Exists(eboot)) {
-        r.problems.push_back("No eboot.bin in this folder. Pick the unpacked game folder (it holds "
-                             "eboot.bin, sce_sys and sce_module).");
-    }
-    if (!Exists(sfo)) {
+    const std::string name = Utf8(Trimmed(dir).filename());
+    const SfoFacts own = ReadSfoFacts(dir);
+    // The emulator lays <dir>-UPDATE (or -patch) over the folder: used when the folder itself is older.
+    fs::path update;
+    if (!own.present) {
         r.problems.push_back("No sce_sys\\param.sfo in this folder.");
+    } else if (!own.readable) {
+        r.problems.push_back("sce_sys\\param.sfo could not be read.");
     } else {
-        const auto bytes = ReadAll(sfo, 1 << 20);
-        const auto s = bytes ? ParseSfo(*bytes) : std::nullopt;
-        if (!s) {
-            r.problems.push_back("sce_sys\\param.sfo could not be read.");
-        } else {
-            if (const auto it = s->strings.find("TITLE_ID"); it != s->strings.end()) {
-                r.title_id = it->second;
-            }
-            if (const auto it = s->strings.find("APP_VER"); it != s->strings.end()) {
-                r.app_ver = it->second;
-            }
-            if (r.title_id != kTitleId) {
-                r.problems.push_back("This is " + r.title_id + ", not " + std::string(kTitleId) +
-                                     " (J-Stars Victory VS+ for PS4).");
-            } else if (r.app_ver != kAppVer) {
-                r.problems.push_back("This copy is version " + r.app_ver + ". This build needs version " +
-                                     std::string(kAppVer) +
-                                     " (the base game with the 1.02 update merged in).");
+        r.title_id = own.title_id;
+        r.app_ver = own.app_ver;
+        if (r.title_id != kTitleId) {
+            r.problems.push_back("This is " + r.title_id + ", not " + std::string(kTitleId) +
+                                 " (J-Stars Victory VS+ for PS4).");
+        } else if (r.app_ver != kAppVer) {
+            const fs::path sib = SiblingUpdateFolder(dir);
+            const SfoFacts up = sib.empty() ? SfoFacts{} : ReadSfoFacts(sib);
+            if (!sib.empty() && up.title_id == kTitleId && up.app_ver == kAppVer) {
+                update = sib;
+                r.update_dir = sib;
+                r.base_app_ver = r.app_ver;
+                r.app_ver = up.app_ver;
+            } else if (!sib.empty()) {
+                r.problems.push_back(
+                    "This copy of the game is version " + r.app_ver + ", and the folder next to it, " +
+                    Utf8(sib.filename()) + ", is not the 1.02 update" +
+                    (up.app_ver.empty() ? std::string() : " (it is version " + up.app_ver + ")") +
+                    ". This build needs the game with the 1.02 update.");
+            } else {
+                r.problems.push_back(
+                    "This copy of the game is version " + r.app_ver +
+                    ". This build needs the 1.02 update as well. If you have the update as its own "
+                    "folder, put it next to this game folder and name it " +
+                    name + "-UPDATE, then pick this game folder again.");
             }
         }
     }
-    if (!Exists(dir / "sce_module")) {
+    // A file counts when it is in the update folder or in the game folder, as the game sees them.
+    const auto has = [&](const fs::path& rel) {
+        return (!update.empty() && Exists(update / rel)) || Exists(dir / rel);
+    };
+    const fs::path eboot =
+        !update.empty() && Exists(update / "eboot.bin") ? update / "eboot.bin" : dir / "eboot.bin";
+    if (!Exists(eboot)) {
+        r.problems.insert(r.problems.begin(),
+                          "No eboot.bin in this folder. Pick the unpacked game folder (it holds "
+                          "eboot.bin, sce_sys and sce_module).");
+    }
+    if (!has("sce_module")) {
         r.problems.push_back("No sce_module folder (the game's own libraries).");
     }
     {
-        std::error_code ec;
-        for (fs::directory_iterator it(dir / "data" / "PS4", ec), end; !ec && it != end;
-             it.increment(ec)) {
-            if (LowerExt(it->path()) == ".cpk") {
-                ++r.cpk_count;
-            }
+        std::vector<std::string> cpks;
+        if (!update.empty()) {
+            AddCpks(update, cpks);
         }
+        AddCpks(dir, cpks);
+        r.cpk_count = static_cast<int>(cpks.size());
     }
     if (r.cpk_count == 0) {
         r.problems.push_back("No data\\PS4\\*.cpk files (the game data).");
     }
-    r.npbind = Exists(dir / "sce_sys" / "npbind.dat");
+    r.npbind = has(fs::path("sce_sys") / "npbind.dat");
     if (!r.npbind) {
         r.warnings.push_back("No sce_sys\\npbind.dat: trophies use a fallback. Unpack again with a "
                              "tool that keeps it if you can.");
@@ -222,6 +338,26 @@ GameCheck CheckGame(const fs::path& dir, std::span<const std::string_view> known
         // Only the caller's list (none by default): the game is identified by TITLE_ID and APP_VER.
         for (const auto k : known) {
             r.eboot_known = r.eboot_known || r.eboot_sha256 == k;
+        }
+    }
+    // The update picked on its own: one plain line naming the folder to pick instead. With the game
+    // folder beside it that is always right (the game reads the update from there); without one only
+    // when this folder cannot start the game (a full copy may be named -patch).
+    if (const auto base = UpdateBaseName(dir)) {
+        const fs::path base_dir = Trimmed(dir).parent_path() /
+                                  fs::path(std::u8string(reinterpret_cast<const char8_t*>(base->data()),
+                                                         base->size()));
+        if (IsDir(base_dir)) {
+            r.problems.clear();
+            r.problems.push_back("This is the game's update on its own, not the game. Pick the folder "
+                                 "next to it named " +
+                                 *base + " instead. The update is used from where it is.");
+        } else if (!r.problems.empty()) {
+            r.problems.clear();
+            r.problems.push_back(
+                "This is the game's update on its own, not the game. Pick the main game folder instead "
+                "(the one with the game data in it). Keep this update folder next to it, named like "
+                "the game folder with -UPDATE at the end.");
         }
     }
     r.ok = r.problems.empty();
