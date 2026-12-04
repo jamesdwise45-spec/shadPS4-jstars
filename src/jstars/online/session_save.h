@@ -25,6 +25,7 @@
 #ifndef JSTARS_ONLINE_SESSION_SAVE_H
 #define JSTARS_ONLINE_SESSION_SAVE_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -155,8 +156,11 @@ inline std::string Unpack(const std::string& in, std::vector<File>* out) {
         if (!Travels(f.path))
             return "bad path";
         for (const File& g : *out)
-            if (g.path == f.path)
-                return "same path twice";
+            if (g.path.size() == f.path.size() &&
+                std::equal(g.path.begin(), g.path.end(), f.path.begin(), [](char x, char y) {
+                    return (x >= 'A' && x <= 'Z' ? x - 'A' + 'a' : x) == (y >= 'A' && y <= 'Z' ? y - 'A' + 'a' : y);
+                }))
+                return "same path twice"; // Windows names ignore case: "a" and "A" are one file
         if (!GetU32(in, at, &size) || in.size() - at < size)
             return "cut short";
         total += size;

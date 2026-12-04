@@ -104,6 +104,9 @@ int main(int argc, char** argv) {
         CHECK(!Unpack(Pack({{"save.", "x"}}), &out).empty());           // trailing dot
         CHECK(!Unpack(Pack({{"a/icon0.png", "x"}}), &out).empty());
         CHECK(!Unpack(Pack({{"a", "1"}, {"a", "2"}}), &out).empty()); // same path twice
+        CHECK(!Unpack(Pack({{"a", "1"}, {"A", "2"}}), &out).empty()); // same file on Windows
+        CHECK(!Unpack(Pack({{"CUSA01593/SaveData/x.DAT", "1"}, {"cusa01593/savedata/X.dat", "2"}}), &out).empty());
+        CHECK(Unpack(Pack({{"a", "1"}, {"ab", "2"}, {"b", "3"}}), &out).empty() && out.size() == 3);
         std::vector<File> many(kMaxFiles + 1);
         for (size_t i = 0; i < many.size(); ++i)
             many[i].path = "f" + std::to_string(i);
