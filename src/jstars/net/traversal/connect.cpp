@@ -69,11 +69,13 @@ std::string JsonEscape(const std::string& s) {
 }
 
 // The relay proxy (joiner, relay path): the game's socket talks to `game_side` on 127.0.0.1; this thread carries its
-// datagrams through the TURN allocation on the ladder socket, and the other PC's answers back.
+// datagrams through the TURN allocation on the ladder socket, and the other PC's answers back. It also renews the
+// relay credentials before they end (API v1.3: 20 minutes) while the match runs.
 class RelayProxy {
 public:
-    RelayProxy(std::unique_ptr<LadderSocket> wan, std::unique_ptr<TurnClient> turn, NetAddress peer)
-        : wan_(std::move(wan)), turn_(std::move(turn)), peer_(peer) {}
+    RelayProxy(std::unique_ptr<LadderSocket> wan, std::unique_ptr<TurnClient> turn, NetAddress peer,
+               RelayRenewer renew)
+        : wan_(std::move(wan)), turn_(std::move(turn)), peer_(peer), renew_(renew) {}
     ~RelayProxy() { Stop(); }
 
     bool Start(std::string* err) {
@@ -128,12 +130,14 @@ private:
                 turn_->SendTo(peer_, buf.data(), n, now);
             }
             turn_->Tick(now);
+            renew_.Tick(now, turn_.get());
         }
     }
 
     std::unique_ptr<LadderSocket> wan_;
     std::unique_ptr<TurnClient> turn_;
     NetAddress peer_;
+    RelayRenewer renew_;
     LadderSocket game_side_;
     std::thread thread_;
     std::atomic<bool> stop_{false};
@@ -308,9 +312,9 @@ ConnectPlan Connect(const ConnectOptions& opt) {
     // 3. The router port (host), the Worker.
     {
         std::lock_guard lk(ss.mu);
+        ss.proxy.reset(); // first: it may use the signal port (relay renewal)
         ss.mapper.reset();
         ss.signal.reset();
-        ss.proxy.reset();
         if (!opt.joiner && opt.port_map && ln.have_gateway && !opt.loopback_only) {
             MapRequest req;
             req.internal_port = port;
@@ -327,6 +331,7 @@ ConnectPlan Connect(const ConnectOptions& opt) {
             wc.nonce = opt.nonce;
             wc.joiner = opt.joiner;
             wc.token = opt.token;
+            wc.key = opt.key;
             wc.lobby = opt.lobby;
             ss.signal = MakeWorkerSignal(wc, MakeSystemHttpClient());
         }
@@ -355,6 +360,7 @@ ConnectPlan Connect(const ConnectOptions& opt) {
     lc.timeout_us = opt.joiner ? (sig != nullptr ? 20'000'000 : 12'000'000) : 0;
     lc.give_up_on_peer_loss = opt.lobby || opt.joiner;
     lc.hard_cap_us = opt.lobby ? 240'000'000 : 0;
+    lc.relay_allowed = opt.lobby; // API v1.3: the Worker gives relay credentials to lobby sessions only
     LadderSocket* raw = sock.get();
     Ladder ladder(lc, [raw](const NetAddress& to, const uint8_t* p, size_t n) { raw->Send(to, p, n); }, sig);
 
@@ -435,7 +441,9 @@ ConnectPlan Connect(const ConnectOptions& opt) {
         }
         if (r.via_relay) {
             std::unique_ptr<TurnClient> turn = ladder.TakeTurn();
-            auto proxy = std::make_unique<RelayProxy>(std::move(sock), std::move(turn), r.peer);
+            // The signal port lives in the session until Shutdown, which stops the proxy first.
+            RelayRenewer renew(opt.lobby ? sig : nullptr, ladder.TurnCredsAtUs(), ladder.TurnTtlS());
+            auto proxy = std::make_unique<RelayProxy>(std::move(sock), std::move(turn), r.peer, renew);
             if (proxy->Start(&err)) {
                 plan.port = 0;
                 plan.loopback = true;

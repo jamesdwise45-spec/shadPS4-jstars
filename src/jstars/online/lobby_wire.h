@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "mini_json.h"
@@ -49,6 +50,8 @@ struct Session {
     bool host = false;   // role "host" (slot 0) or "join"
     std::vector<Candidate> peer_cands;
     std::string save_blob;   // joiner only, once: the host's netplay save (online/session_save.h; "" = none)
+    std::string key;         // 32 hex (API v1.3): this member's own role key, the linked game's proof for signalling
+                             // lists, GETs and relay (JSTARS_NETPLAY_KEY); never shown, never logged
 };
 
 struct Room {
@@ -265,6 +268,7 @@ struct Reply {
     std::string token;
     bool quick_waiting = false;   // quick: state "waiting"
     std::string ticket;
+    bool closed_today = false;    // the Worker's own "closed_today" (v1.3: from any endpoint, Room ones too), not a guess
     bool ok() const { return err == Err::None; }
 };
 
@@ -299,6 +303,10 @@ inline bool parse_room(const Json::Value& j, Room& r)
         se.host = s->get_str("role") == "host";
         se.save_blob = s->get_str("save_blob");
         if (se.save_blob.size() > 4096) se.save_blob.clear();   // the server's own limit; never trusted
+        se.key = s->get_str("key");
+        bool hex32 = se.key.size() == 32;
+        for (char c : se.key) hex32 = hex32 && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+        if (!hex32) se.key.clear();   // v1.2 servers send none: the linked game then has no list / relay proof
         bool hex16 = se.nonce.size() == 16;
         for (char c : se.nonce) hex16 = hex16 && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
         se.present = hex16;
@@ -324,6 +332,7 @@ inline Reply parse(int status, const std::string& body)
         // daily free quota is used up, error 1027; a 5xx page) means the service is out for a long time.
         if (!json) { r.err = (status == 429 || status >= 500) ? Err::Unavailable : Err::BadAnswer; return r; }
         r.err = err_from(j.get_str("error"));
+        r.closed_today = j.get_str("error") == "closed_today";
         r.retry_after_s = static_cast<int>(j.get_num("retry_after_s"));
         if (r.err == Err::Unknown && status == 429) r.err = Err::RateLimited;
         return r;
@@ -348,6 +357,10 @@ inline Reply parse(int status, const std::string& body)
 // The player-facing text for an answer: err_text, with the wait the server asked for when it gave one.
 inline std::string reply_text(const Reply& r)
 {
+    if (r.err == Err::Busy && r.retry_after_s > 0 && r.retry_after_s <= 15) {
+        // v1.3: an unexpected server error or a short overload ("busy", retry_after_s 5): not "closed for today"
+        return "The lobby server is busy. Try again in a few seconds.";
+    }
     if ((r.err == Err::Busy || r.err == Err::RateLimited) && r.retry_after_s > 0) {
         const int m = (r.retry_after_s + 59) / 60;
         return r.err == Err::Busy ? (r.retry_after_s < 60 ? std::string("The lobby server is full right now. Try again in a minute.")
@@ -359,7 +372,7 @@ inline std::string reply_text(const Reply& r)
 
 // A name from the server, made safe to paint (LOBBY_REVIEW F8): the server is never trusted. Printable ASCII and the Latin-1
 // letters (the game's system font has them) are kept; anything else (bidi and other format characters, combining marks,
-// private use, emoji, invalid UTF-8) becomes '?'. Runs of spaces collapse, the ends are trimmed, at most max_chars characters;
+// private use, emoji, invalid UTF-8) becomes '?'; the server's markup set (API v1.3) is dropped. Runs of spaces collapse, the ends are trimmed, at most max_chars characters;
 // empty -> fallback.
 inline std::string display_name(const std::string& in, int max_chars, const char* fallback)
 {
@@ -388,6 +401,9 @@ inline std::string display_name(const std::string& in, int max_chars, const char
             space = true;
             continue;
         }
+        // the server's markup set (API v1.3 "Names"): dropped, as the server drops them
+        if (ok && cp < 0x80 && std::string_view("%\\<>{}[]~^|\"`").find(static_cast<char>(cp)) != std::string_view::npos)
+            continue;
         space = false;
         const bool ascii = ok && cp > 0x20 && cp < 0x7F;
         const bool latin1 = ok && cp >= 0xC0 && cp <= 0xFF && cp != 0xD7 && cp != 0xF7;

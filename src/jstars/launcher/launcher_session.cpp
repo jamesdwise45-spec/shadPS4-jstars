@@ -222,7 +222,8 @@ std::vector<std::pair<std::string, std::string>> NetplayEnv(const NetplayProfile
     for (const char* k : {"JSTARS_NETPLAY_TEST_LAG_MS", "JSTARS_NETPLAY_TEST_LOSS_PCT",
                           "JSTARS_NETPLAY_TEST_SEED", "JSTARS_NETPLAY_TEST_LAG_WHEN",
                           // lobby sessions only (the lobby sets them itself)
-                          "JSTARS_NETPLAY_NONCE", "JSTARS_NETPLAY_SID", "JSTARS_NETPLAY_TOKEN"}) {
+                          "JSTARS_NETPLAY_NONCE", "JSTARS_NETPLAY_SID", "JSTARS_NETPLAY_TOKEN",
+                          "JSTARS_NETPLAY_KEY"}) {
         env.emplace_back(k, std::string());
     }
     return env;

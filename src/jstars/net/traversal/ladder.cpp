@@ -83,8 +83,10 @@ struct Ladder::Impl {
     int stun_sends = 0;
     int64_t stun_next = 0, stun_began = -1;
     bool mapping_pending = false;
-    // relay (joiner): 0 idle, 1 credentials asked, 2 allocating, 3 allocated, -1 unavailable
+    // relay (joiner): 0 idle, 1 credentials asked, 2 allocating, 3 allocated, -1 unavailable, -2 not for join codes
     int relay_state = 0;
+    int64_t turn_creds_us = 0;
+    int turn_ttl_s = 0;
     std::unique_ptr<TurnClient> turn;
     NetAddress turn_server;
     // joiner nomination
@@ -386,6 +388,10 @@ struct Ladder::Impl {
         if (!cfg.joiner || sig == nullptr) {
             return;
         }
+        if (relay_state == 0 && !cfg.relay_allowed) {
+            relay_state = -2; // API v1.3: the relay is for lobby matches only
+            return;
+        }
         if (relay_state == 0 && first_direct_ok < 0 && now - start >= cfg.relay_after_us) {
             sig->RequestTurn();
             relay_state = 1;
@@ -407,6 +413,8 @@ struct Ladder::Impl {
                 tc.server = turn_server;
                 tc.username = creds.username;
                 tc.password = creds.credential;
+                turn_creds_us = now;
+                turn_ttl_s = creds.ttl_s;
                 turn = std::make_unique<TurnClient>(
                     tc, [fn = send](const NetAddress& to, const uint8_t* p, size_t n) { fn(to, p, n); }); // outlives the ladder (TakeTurn)
                 turn->Start(now);
@@ -472,6 +480,11 @@ struct Ladder::Impl {
         if (sig == nullptr) {
             return "Could not reach the other player. Check that your friend is still hosting and that you "
                    "pasted the newest code.";
+        }
+        if (relay_state == -2) {
+            return "Could not reach the other player directly. The relay server is only for lobby matches, so join-code "
+                   "games need a direct path: check that your friend is still hosting, and that Windows Firewall allows "
+                   "J-Stars on both PCs, or meet in the online lobby instead.";
         }
         return "Could not reach the other player, not even through the relay server. Check that your friend is "
                "still in the game, and that Windows Firewall allows J-Stars on both PCs.";
@@ -676,6 +689,14 @@ std::unique_ptr<TurnClient> Ladder::TakeTurn() {
     return std::move(impl_->turn);
 }
 
+int64_t Ladder::TurnCredsAtUs() const {
+    return impl_->turn_creds_us;
+}
+
+int Ladder::TurnTtlS() const {
+    return impl_->turn_ttl_s;
+}
+
 std::string Ladder::Detail() const {
     const Impl& d = *impl_;
     std::string s;
@@ -699,7 +720,10 @@ std::string Ladder::Detail() const {
         } else if (tried) {
             word = "no answer";
         } else if (k == PathKind::Relay) {
-            word = d.sig == nullptr ? "not set" : d.relay_state < 0 ? "unavailable" : "not needed";
+            word = d.sig == nullptr          ? "not set"
+                   : d.relay_state == -2       ? "lobby matches only"
+                   : d.relay_state < 0         ? "unavailable"
+                                               : "not needed";
         } else if (k == PathKind::Reflexive && d.sig == nullptr) {
             word = "not set";
         } else {

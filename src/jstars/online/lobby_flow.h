@@ -352,6 +352,16 @@ private:
     std::string token_;
     std::string peer_blob_;      // the host's save, as the server handed it to this joiner
     bool blob_refused_ = false;  // the server refused the blob (too_large): readies go without it
+    int64_t ready_retry_at_ = 0; // a ready the server asked to wait for (rate_limited / busy), sent again then
+    bool ready_retry_value_ = false;
+    // "closed_today" from a Room endpoint (API v1.3): the room is gone for today; the lobby closes with the usual words
+    void closed_today_in_room()
+    {
+        token_.clear();
+        unavailable_ = true;
+        error(Err::Unavailable, AfterOk::Close, "J-Stars Online");
+        log("room_closed_today", {{"room", room_.id}});
+    }
     void send_ready(bool ready)
     {
         const bool host_slot = room_.you == 0;
@@ -453,6 +463,13 @@ inline void Flow::push_room(const std::string& body)
 inline void Flow::tick(int64_t now_ms)
 {
     now_ = now_ms;
+    if (screen_ == Screen::Room && in_room() && ready_retry_at_ != 0 && now_ >= ready_retry_at_ &&
+        !waiting(Purpose::Ready) && dlg_ == Dlg::None) {
+        ready_retry_at_ = 0;
+        const int me = room_.you < 0 ? 0 : room_.you;
+        room_.slots[me].ready = ready_retry_value_;
+        send_ready(ready_retry_value_);
+    }
     if (screen_ == Screen::Room && in_room() && now_ >= next_hb_ && !waiting(Purpose::Heartbeat)) {
         send(Purpose::Heartbeat, req_heartbeat(room_.id, token_));
         next_hb_ = now_ + hb_interval(room_);
@@ -511,6 +528,7 @@ inline void Flow::reply(int id, int status, const std::string& body)
     case Purpose::Heartbeat:
         if (screen_ != Screen::Room || !in_room()) return;
         if (r.ok() && r.has_room) { hb_misses_ = 0; update_room(r.room); return; }
+        if (r.closed_today) { closed_today_in_room(); return; }   // v1.3: Room endpoints say it too
         if (r.err == Err::RateLimited || (r.err == Err::Busy && r.retry_after_s > 0)) {   // not a miss: wait as asked (F7)
             next_hb_ = now_ + std::max<int64_t>(hb_interval(room_), static_cast<int64_t>(r.retry_after_s) * 1000);
             return;
@@ -529,7 +547,17 @@ inline void Flow::reply(int id, int status, const std::string& body)
         return;
     case Purpose::Ready:
         if (screen_ != Screen::Room || !in_room()) return;
-        if (r.ok() && r.has_room) { update_room(r.room); return; }
+        if (r.ok() && r.has_room) { ready_retry_at_ = 0; update_room(r.room); return; }
+        if (r.closed_today) { closed_today_in_room(); return; }
+        if (r.err == Err::RateLimited || (r.err == Err::Busy && r.retry_after_s > 0)) {
+            // v1.3: ready changes are limited (4 at once, then 1 per 3 s) and an unexpected server error is "busy" with
+            // retry_after_s 5: keep the player's choice and send it again after the wait, no dialog
+            const int me = room_.you < 0 ? 0 : room_.you;
+            ready_retry_value_ = room_.slots[me].ready;
+            ready_retry_at_ = now_ + std::max<int64_t>(1000, static_cast<int64_t>(r.retry_after_s) * 1000);
+            log("room_ready_retry", {{"room", room_.id}, {"err", err_key(r.err)}});
+            return;
+        }
         if (r.err == Err::BadToken || r.err == Err::NotFound || r.err == Err::Expired) {
             token_.clear();
             error_text("This room has closed.", AfterOk::Close, "Room closed");
@@ -560,6 +588,11 @@ inline void Flow::reply(int id, int status, const std::string& body)
             if (r.ok() && r.has_room && !r.token.empty()) send(Purpose::Leave, req_leave(r.room.id, r.token));
             else if (r.ok() && !r.ticket.empty()) send(Purpose::QuickCancel, req_quick_cancel(r.ticket, r.token));
             return;
+        }
+        if (!r.ok() && p == Purpose::QuickPoll && !ticket_.empty() &&
+            (r.err == Err::RateLimited || (r.err == Err::Busy && r.retry_after_s > 0 && r.retry_after_s <= 15))) {
+            next_poll_ = now_ + std::max<int64_t>(kQuickPollMs, static_cast<int64_t>(r.retry_after_s) * 1000);
+            return;   // a short wait the server asked for: the ticket lives 15 s after its last poll
         }
         if (!r.ok()) {
             ticket_.clear();
@@ -622,6 +655,7 @@ inline void Flow::room_input(In in)
             const int me = room_.you < 0 ? 0 : room_.you;
             const bool ready = !room_.slots[me].ready;
             room_.slots[me].ready = ready;   // shown at once; the answer corrects it
+            ready_retry_at_ = 0;   // the player's newest choice wins over a pending retry
             send_ready(ready);
             log("room_ready", {{"room", room_.id}, {"ready", ready ? "1" : "0"}});
         }

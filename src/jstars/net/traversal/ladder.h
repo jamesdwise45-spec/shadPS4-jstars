@@ -43,6 +43,9 @@ struct LadderConfig {
     // for 45 s. A join-code host keeps waiting instead (a friend may try the same code again).
     bool give_up_on_peer_loss = false;
     int64_t hard_cap_us = 0;              // give up after this whatever happens (lobby: 4 minutes; 0 = none)
+    // API v1.3: the Worker gives relay credentials to lobby sessions only. false (join-code sessions): no relay is
+    // asked for, and the support line says why.
+    bool relay_allowed = true;
 };
 
 struct PathReport {
@@ -92,6 +95,10 @@ public:
     const LadderResult& Result() const;
     // Joiner with a relay path: hands over the TURN client (the relay proxy keeps it alive). Null otherwise.
     std::unique_ptr<TurnClient> TakeTurn();
+    // The relay credentials in use: when they came (the ladder's clock) and how long they last (0 = not said). For
+    // RelayRenewer.
+    int64_t TurnCredsAtUs() const;
+    int TurnTtlS() const;
     // One line per path kind for the support bundle: "lan ok 3 ms; vpn none; ipv6 no answer; ..."
     std::string Detail() const;
 

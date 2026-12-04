@@ -67,6 +67,12 @@ public:
     // Refresh with lifetime 0 (frees the allocation on the server).
     void Close(int64_t now_us);
 
+    // Renewed credentials (the Worker's last 20 minutes, API v1.3): requests in flight go again with them and a Refresh
+    // checks them at once. RFC 8656 lets a server insist on the username the allocation was made with: a server that
+    // refuses the new ones (441, or 401 with no new nonce) gets the previous ones back and RenewRefused() turns true.
+    void SetCredentials(const std::string& username, const std::string& password, int64_t now_us);
+    bool RenewRefused() const;
+
     ~TurnClient();
     TurnClient(const TurnClient&) = delete;
     TurnClient& operator=(const TurnClient&) = delete;

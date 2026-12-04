@@ -568,7 +568,7 @@ int main(int argc, char** argv) {
                   e["JSTARS_SIGNAL_URL"] == p.signal_url,
               "ladder environment");
         CHECK(e.count("JSTARS_NETPLAY_SID") && e["JSTARS_NETPLAY_SID"].empty() && e["JSTARS_NETPLAY_NONCE"].empty() &&
-                  e["JSTARS_NETPLAY_TOKEN"].empty(),
+                  e["JSTARS_NETPLAY_TOKEN"].empty() && e.count("JSTARS_NETPLAY_KEY") && e["JSTARS_NETPLAY_KEY"].empty(),
               "lobby switches cleared");
     }
 

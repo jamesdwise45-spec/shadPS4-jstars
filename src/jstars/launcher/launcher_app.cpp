@@ -1559,7 +1559,7 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
             netplay_env.emplace_back(std::move(kv));
         }
     } else {
-        for (const char* k : {JStars::Online::Lobby::kEnvNonce, JStars::Online::Lobby::kEnvSid,
+        for (const char* k : {JStars::Online::Lobby::kEnvNonce, JStars::Online::Lobby::kEnvSid, JStars::Online::Lobby::kEnvKey,
                               JStars::Online::Lobby::kEnvAutostart, JStars::Online::Lobby::kEnvLobbySession,
                               JStars::Online::Lobby::kEnvLobbyRoom, JStars::Online::Lobby::kEnvLobbyOpen,
                               JStars::Online::Lobby::kEnvLobbyReason, JStars::Online::Lobby::kEnvLobbyRematch,

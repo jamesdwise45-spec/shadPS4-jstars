@@ -369,6 +369,8 @@ struct TurnClient::Impl {
     std::string error;
     std::string realm, nonce, password_algorithms;
     bool have_auth = false;
+    std::string prev_user, prev_pass; // SetCredentials: the ones before, while the new ones are on trial
+    bool trial = false, renew_refused = false;
     Crypto::Md5Digest key{};
     NetAddress relayed, mapped;
     int64_t alloc_refresh_at = kNever;
@@ -565,6 +567,8 @@ struct TurnClient::Impl {
         if (cls == kSuccess) {
             if (have_auth && !has_mi)
                 return;
+            if (has_mi)
+                trial = false; // the renewed credentials were accepted
             Txn t = std::move(txns[idx]);
             txns.erase(txns.begin() + std::ptrdiff_t(idx));
             OnSuccess(t, m, now_us);
@@ -634,6 +638,22 @@ struct TurnClient::Impl {
     void OnError(size_t idx, const Msg& m, int64_t now_us) {
         Txn& t = txns[idx];
         const int code = ErrorCode(m);
+        if (trial && !t.closing) {
+            const std::string nn = m.Str(kAttrNonce), nr = m.Str(kAttrRealm);
+            const bool fresh_nonce = !nn.empty() && (nn != nonce || (!nr.empty() && nr != realm));
+            if (code == 441 || (code == 401 && !fresh_nonce)) {
+                // The server keeps the allocation's own username: back to the previous credentials.
+                cfg.username = prev_user;
+                cfg.password = prev_pass;
+                key = LongTermKeyOf(cfg.username, realm, cfg.password);
+                trial = false;
+                renew_refused = true;
+                for (Txn& x : txns)
+                    if (!x.closing)
+                        Launch(x, now_us);
+                return;
+            }
+        }
         if (code == 401 || code == 438) {
             const std::string new_realm = m.Str(kAttrRealm), new_nonce = m.Str(kAttrNonce);
             const bool changed = !new_nonce.empty() && (new_nonce != nonce || (!new_realm.empty() && new_realm != realm));
@@ -796,6 +816,33 @@ void TurnClient::Tick(int64_t now_us) {
     for (Impl::Chan& c : d.chans)
         if (c.bound && !c.pending && now_us >= c.refresh_at)
             d.RequestChannel(c, now_us);
+}
+
+void TurnClient::SetCredentials(const std::string& username, const std::string& password, int64_t now_us) {
+    Impl& d = *impl_;
+    if (d.state == Impl::State::Failed || d.state == Impl::State::Closed)
+        return;
+    if (username == d.cfg.username && password == d.cfg.password)
+        return;
+    if (!d.trial) {
+        d.prev_user = d.cfg.username;
+        d.prev_pass = d.cfg.password;
+    }
+    d.cfg.username = username;
+    d.cfg.password = password;
+    if (!d.have_auth)
+        return; // no challenge yet: the next request uses them anyway
+    d.key = LongTermKeyOf(d.cfg.username, d.realm, d.cfg.password);
+    d.trial = true;
+    for (Impl::Txn& t : d.txns)
+        if (!t.closing)
+            d.Launch(t, now_us); // an answer to the old bytes would not verify with the new key
+    if (d.state == Impl::State::Allocated && !d.refresh_in_flight)
+        d.RequestRefresh(d.cfg.lifetime_s, false, now_us);
+}
+
+bool TurnClient::RenewRefused() const {
+    return impl_->renew_refused;
 }
 
 bool TurnClient::Allocated() const {

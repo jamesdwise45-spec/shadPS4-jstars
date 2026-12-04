@@ -27,6 +27,7 @@ struct ConnectOptions {
     std::vector<Candidate> remote;  // joiner: the host's candidates from the join code (empty in a lobby session)
     std::string signal_url;         // launcher.json signal_url / JSTARS_SIGNAL_URL; "" = steps 1-4 only
     std::string token;              // lobby member token (JSTARS_NETPLAY_TOKEN), "" for join codes
+    std::string key;                // lobby role key (JSTARS_NETPLAY_KEY, API v1.3), "" for join codes
     std::string stun_server = "stun.cloudflare.com:3478";
     std::string code_file;          // host, join-code games: the join code goes here once the candidates are known
     std::string status_file;        // status.h; "" = none

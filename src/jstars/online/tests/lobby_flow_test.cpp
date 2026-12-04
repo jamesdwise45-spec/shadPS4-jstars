@@ -37,6 +37,7 @@ static void pump(Client& c)
         for (auto& o : outs) {
             switch (o.kind) {
             case OutKind::Http: {
+                g_srv.now_ms = g_now;
                 const auto a = g_srv.handle(o.req.method, o.req.path, o.req.body);
                 c.flow.reply(o.id, a.first, a.second);
                 break;
@@ -551,6 +552,127 @@ int main()
         if (a->blobs.size() == 1 && b->blobs.size() == 1) CHECK(a->blobs[0].empty() && b->blobs[0].empty());
         delete a;
         delete b;
+    }
+
+    // ---- 11. API v1.3: role keys, closed_today from room calls, busy and ready limits wait, names, idle rooms ----
+    {
+        const auto meet = [](Client& a, Client& b) {
+            a.flow.open(Entry::CreateRoom);
+            pump(a);
+            press(a, In::Down);
+            press(a, In::Cross);   // code room
+            b.flow.open(Entry::JoinCode);
+            pump(b);
+            type_code(b, a.flow.room().code);
+            press(b, In::Cross);
+        };
+        // each member gets its own role key in the session; the hand-off carries it, the relaunch passes it on
+        {
+            Client a(cfg("5656000056560000565600005656aaaa", "Kai")), b(cfg("7878000078780000787800007878bbbb", "Lu"));
+            meet(a, b);
+            press(b, In::Cross);
+            press(a, In::Cross);
+            advance({&a, &b}, 7000);
+            CHECK(a.handoffs.size() == 1 && b.handoffs.size() == 1);
+            if (a.handoffs.size() == 1 && b.handoffs.size() == 1) {
+                const Handoff& ha = a.handoffs[0];
+                const Handoff& hb = b.handoffs[0];
+                CHECK(is_hex(ha.key, 32) && is_hex(hb.key, 32) && ha.key != hb.key);   // per role, never shared
+                CHECK(ha.sid == hb.sid && ha.nonce == hb.nonce);
+                bool key_set = false;
+                for (const auto& kv : handoff_env(hb))
+                    if (kv.first == kEnvKey) key_set = kv.second == hb.key;
+                CHECK(key_set);
+                Handoff back;
+                const Handoff withid = [&] { Handoff h = hb; h.launch_id = "0123456789abcdef"; h.made_ms = 1000; return h; }();
+                CHECK(parse_handoff(handoff_json(withid), "0123456789abcdef", 1000, &back).empty() && back.key == hb.key);
+                for (const auto& l : a.logs) CHECK(l.find(ha.key) == std::string::npos);   // never logged
+            }
+        }
+        // closed_today from a Room endpoint (heartbeat): the room closes at once with the closed words, the glue backs off
+        {
+            Client a(cfg("9a9a00009a9a00009a9a00009a9aaaaa", "Mo"));
+            a.flow.open(Entry::CreateRoom);
+            pump(a);
+            press(a, In::Down);
+            press(a, In::Cross);
+            CHECK(a.flow.in_room());
+            g_srv.inject.push_back({503, "{\"error\":\"closed_today\",\"message\":\"x\",\"retry_after_s\":3600}"});
+            advance({&a}, 11000);
+            CHECK(a.flow.view().dialog && a.flow.view().dialog_text[0].find("closed for today") != std::string::npos);
+            CHECK(a.flow.unavailable() && !a.flow.in_room());
+        }
+        // busy (503, retry_after_s 5) on a heartbeat: not a miss, not "closed for today"
+        {
+            Client a(cfg("abab0000abab0000abab0000ababaaaa", "No"));
+            a.flow.open(Entry::CreateRoom);
+            pump(a);
+            press(a, In::Down);
+            press(a, In::Cross);
+            for (int i = 0; i < 4; i++) g_srv.inject.push_back(MockWorker::Server::err(503, "busy"));
+            advance({&a}, 60000);
+            CHECK(a.flow.in_room() && !a.flow.view().dialog && !a.flow.unavailable());
+            Reply busy = parse(503, MockWorker::Server::err(503, "busy").second);
+            CHECK(busy.err == Err::Busy && busy.retry_after_s == 5 && !busy.closed_today);
+            CHECK(reply_text(busy).find("few seconds") != std::string::npos && reply_text(busy).find("today") == std::string::npos);
+            Reply closed = parse(503, "{\"error\":\"closed_today\",\"message\":\"x\",\"retry_after_s\":100}");
+            CHECK(closed.err == Err::Unavailable && closed.closed_today);
+            CHECK(!parse(502, "<html>bad gateway</html>").closed_today);   // a platform page: a guess, not the Worker's word
+        }
+        // busy on Ready: no dialog; the ready goes again after the wait and counts
+        {
+            Client a(cfg("cdcd0000cdcd0000cdcd0000cdcdaaaa", "Oz")), b(cfg("efef0000efef0000efef0000efefbbbb", "Pi"));
+            meet(a, b);
+            advance({&a, &b}, 500);   // the clients' clocks run (the glue ticks every frame)
+            g_srv.inject.push_back(MockWorker::Server::err(503, "busy"));
+            press(b, In::Cross);   // answered busy
+            CHECK(!b.flow.view().dialog);
+            advance({&a, &b}, 3000);
+            CHECK(!g_srv.rooms[b.flow.room().id].slot[1]->ready);   // not yet: waits 5 s
+            advance({&a, &b}, 4000);
+            CHECK(g_srv.rooms[b.flow.room().id].slot[1]->ready);
+            bool retry_logged = false;
+            for (const auto& l : b.logs) retry_logged = retry_logged || l.find("room_ready_retry") != std::string::npos;
+            CHECK(retry_logged);
+        }
+        // ready changes are limited (4 at once, then 1 per 3 s): a fast toggler is slowed down, never shown an error, and
+        // its last choice wins
+        {
+            Client a(cfg("1313000013130000131300001313aaaa", "Qi")), b(cfg("2424000024240000242400002424bbbb", "Ra"));
+            meet(a, b);
+            for (int i = 0; i < 7; i++) press(b, In::Cross);   // ready, not, ready, ... ends on ready
+            CHECK(!b.flow.view().dialog);
+            advance({&a, &b}, 12000);
+            CHECK(g_srv.rooms[b.flow.room().id].slot[1]->ready && b.flow.room().slots[1].ready);
+        }
+        // a repeated ready with the same values changes nothing on the server (v1.3) and is still answered with the room
+        {
+            MockWorker::Server s2;
+            auto c = s2.handle("POST", "/v1/rooms", "{\"pid\":\"aa\",\"name\":\"A\",\"room_name\":\"R\",\"mode\":\"enhanced\",\"build\":\"b1\",\"privacy\":\"code\"}");
+            Reply rc = parse(c.first, c.second);
+            const std::string id = rc.room.id, tok = rc.token;
+            for (int i = 0; i < 10; i++) {
+                auto a = s2.handle("POST", "/v1/rooms/" + id + "/ready", "{\"token\":\"" + tok + "\",\"ready\":false}");
+                CHECK(a.first == 200);
+            }
+        }
+        // names: the server's markup set is dropped by the client cleaner too
+        CHECK(display_name("<b>Gon</b>", 16, "Player") == "bGon/b");
+        CHECK(display_name("%{x}~^|\"`\\[y]", 16, "Player") == "xy");
+        CHECK(display_name("<>{}", 16, "Player") == "Player");
+        CHECK(display_name("Zoe [JP]", 16, "Player") == "Zoe JP");
+        // a waiting host keeps its room open: a real room call (the HTTP heartbeat) well inside 5 minutes; the client has no
+        // WebSocket, so the {"t":"hb"} message has no sender (the heartbeat is the real message, v1.3 "Room idle")
+        {
+            Client a(cfg("3535000035350000353500003535aaaa", "Su"));
+            a.flow.open(Entry::CreateRoom);
+            pump(a);
+            press(a, In::Down);
+            press(a, In::Cross);
+            const int calls = g_srv.calls;
+            advance({&a}, 5 * 60 * 1000);
+            CHECK(g_srv.calls - calls >= 25 && a.flow.in_room());   // every 10 s alone
+        }
     }
 
     // ---- 9. no text says rollback ----

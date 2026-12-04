@@ -105,6 +105,7 @@ public:
         out->username = "u-123";
         out->credential = "secret-pass";
         out->servers = {w_.turn};
+        out->ttl_s = 1200;
         return 1;
     }
     int TakeStun(std::vector<NetAddress>* out) override {
@@ -417,10 +418,14 @@ struct Case {
     // what is expected
     bool ok = true;
     PathKind kind = PathKind::Lan;
+    bool relay_allowed = true; // false: a join-code session (API v1.3: no relay)
 };
 
 struct Outcome {
     bool joiner_ok = false, host_ok = false, traffic = false;
+    bool asked_turn = false;
+    int64_t turn_creds_us = 0;
+    int turn_ttl_s = 0;
     PathKind kind{};
     int64_t ms = 0;
     std::string detail, reason;
@@ -459,6 +464,7 @@ Outcome Run(Sim& s, const Case& c, std::vector<Candidate> host_local, std::vecto
     jc.remote = host.ladder->CodeCandidates(8);
     jc.broadcast_port = kHostPort;
     jc.relay_after_us = 2'000'000;
+    jc.relay_allowed = c.relay_allowed;
     Pc& join = s.pcs[1];
     join.ladder = std::make_unique<Ladder>(
         jc, [&s](const NetAddress& to, const uint8_t* p, size_t n) { s.Send(1, to, p, n); },
@@ -479,6 +485,9 @@ Outcome Run(Sim& s, const Case& c, std::vector<Candidate> host_local, std::vecto
     o.ms = jr.elapsed_us / 1000;
     o.detail = join.ladder->Detail();
     o.reason = jr.reason;
+    o.asked_turn = js.asked_turn;
+    o.turn_creds_us = join.ladder->TurnCredsAtUs();
+    o.turn_ttl_s = join.ladder->TurnTtlS();
     if (o.joiner_ok && o.host_ok) {
         // the game: joiner -> host, host answers to whatever address it saw
         std::unique_ptr<TurnClient> turn = join.ladder->TakeTurn();
@@ -678,6 +687,32 @@ void TestRelayUnavailable() {
     Expect(c, Run(s, c, Lan(s, 0), Lan(s, 1)));
 }
 
+// API v1.3: a join-code session gets no relay. Two symmetric NATs then cannot meet: the ladder never asks for TURN,
+// fails with a plain reason that says the relay is for lobby matches, and the support line says so too. The same pair in
+// a lobby session goes through the relay, and the ladder reports when its credentials came and how long they last.
+void TestJoinCodeNoRelay() {
+    {
+        Sim s;
+        TwoHomes(s, NatType::Symmetric, NatType::Symmetric);
+        Case c{"symmetric both, join code (no relay)", true, true, false, PathKind::Relay};
+        c.relay_allowed = false;
+        const Outcome o = Run(s, c, Lan(s, 0), Lan(s, 1));
+        Expect(c, o);
+        CHECK(!o.asked_turn, "join code: no relay credentials asked");
+        CHECK(o.reason.find("lobby") != std::string::npos, "the reason names the lobby: %s", o.reason.c_str());
+        CHECK(o.detail.find("relay lobby matches only") != std::string::npos, "detail: %s", o.detail.c_str());
+    }
+    {
+        Sim s;
+        TwoHomes(s, NatType::Symmetric, NatType::Symmetric);
+        Case c{"symmetric both, lobby (relay)", true, true, true, PathKind::Relay};
+        const Outcome o = Run(s, c, Lan(s, 0), Lan(s, 1));
+        Expect(c, o);
+        CHECK(o.asked_turn && o.turn_creds_us > 0 && o.turn_ttl_s == 1200, "relay creds time %lld, ttl %d",
+              (long long)o.turn_creds_us, o.turn_ttl_s);
+    }
+}
+
 void TestCodeCandidates() {
     LadderConfig cfg;
     cfg.local = {C(PathKind::Ipv6, V6(0x2001, 1, 5)), C(PathKind::Lan, NetAddress::V4(192, 168, 1, 2, 5)),
@@ -847,5 +882,6 @@ int main(int argc, char** argv) {
               PathKind::Relay);
     TestNoServerFails();
     TestRelayUnavailable();
+    TestJoinCodeNoRelay();
     return Check::Finish("traversal_ladder_test");
 }
