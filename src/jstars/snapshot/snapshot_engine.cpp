@@ -129,9 +129,11 @@ struct Engine::Impl {
         u8* slot = nullptr;     // Copy mode
         bool hash = true;
         const ChunkHint* hint = nullptr;
+        const ChunkHint* verify = nullptr; // full detection; count changes it does not name
         std::vector<std::vector<u32>>* drift = nullptr; // Drift: changed chunks per slice
         std::atomic<u32> next_slice{0};
         std::atomic<u64> changed{0};
+        std::atomic<u64> missed{0};
     };
 
     static void RunJob(void* ctx, unsigned worker) {
@@ -149,7 +151,7 @@ struct Engine::Impl {
                 changed += s.KeyframeSlice(slice, rdelta);
                 break;
             case JobKind::Save:
-                changed += s.SaveSlice(slice, job.rec->parts[slice], job.hint, rdelta);
+                changed += s.SaveSlice(slice, job.rec->parts[slice], job, rdelta);
                 break;
             case JobKind::Load:
                 changed += s.LoadSlice(slice, job, rdelta);
@@ -168,11 +170,54 @@ struct Engine::Impl {
         job.changed.fetch_add(changed, std::memory_order_relaxed);
     }
 
-    void RunAll(Job& job) {
+    // ---- job width ----------------------------------------------------------------------------
+
+    u32 last_width = 0;
+    u32 hinted_width = 0; // width of the last hinted save (0: none yet); Prewake wakes as many
+
+    // Auto width (dirty_bench, 950 dirty pages per frame): a hinted save names ~3 MiB of chunks,
+    // most of them unchanged (one 1 KiB compare each); the caller alone is as fast as 1-2 helpers
+    // there and burns the least CPU. An undone chunk costs about four times as much (delta copy,
+    // compare, copy back, rehash), so a load undoing two or more frames gets two helpers.
+    static constexpr u64 kUndoneWeight = 4;
+    static constexpr u64 kOneHelperBytes = 8ull << 20;  // below: the caller alone
+    static constexpr u64 kTwoHelperBytes = 12ull << 20; // below: one helper, above: two
+
+    u64 HintedChunks(const ChunkHint& h) const {
+        u64 n = 0;
+        for (const u64 w : h.bits) {
+            n += static_cast<u64>(__builtin_popcountll(w));
+        }
+        return n;
+    }
+
+    // Width (caller included) for a hinted job over `hinted` hinted and `undone` undone chunks.
+    u32 HintedWidth(u64 hinted, u64 undone = 0) {
+        u32 helpers = cfg.hinted_helpers;
+        if (helpers == EngineConfig::kAutoHelpers) {
+            const u64 bytes = (hinted + kUndoneWeight * undone) * cfg.chunk_size;
+            helpers = bytes < kOneHelperBytes ? 0 : bytes < kTwoHelperBytes ? 1 : 2;
+        }
+        return std::min<u32>(helpers, cfg.threads - 1) + 1;
+    }
+
+    void RunWidth(Job& job, u32 width, u32 spin) {
+        last_width = width;
+        pool->Run(&Impl::RunJob, &job, width, spin);
+    }
+    void RunFull(Job& job) {
+        RunWidth(job, cfg.threads, cfg.full_spin_us);
+    }
+
+    void RunAll(Job& job, u32 width = 0, u32 spin = 0) {
         for (auto& v : worker_region_delta) {
             std::fill(v.begin(), v.end(), 0);
         }
-        pool->Run(&Impl::RunJob, &job);
+        if (width == 0) {
+            RunFull(job);
+        } else {
+            RunWidth(job, width, spin);
+        }
         for (const auto& v : worker_region_delta) {
             for (size_t r = 0; r < v.size(); ++r) {
                 region_sum[r] += v[r];
@@ -257,28 +302,44 @@ struct Engine::Impl {
         chunk_hash[c] = h;
     }
 
-    u64 SaveSlice(u32 slice, SlicePart& part, const ChunkHint* hint, std::vector<u64>& rdelta) {
+    u64 SaveSlice(u32 slice, SlicePart& part, Job& job, std::vector<u64>& rdelta) {
         part.Clear();
         const u32 begin = slice_begin[slice];
         const u32 end = slice_begin[slice + 1];
-        if (hint) {
-            for (u32 c = begin; c < end; ++c) {
+        if (const ChunkHint* hint = job.hint) {
+            // Skip whole zero words of the hint (most of the set is clean).
+            u32 c = begin;
+            while (c < end) {
+                if ((c & 63) == 0 && c + 64 <= end && hint->bits[c >> 6] == 0) {
+                    c += 64;
+                    continue;
+                }
                 if (hint->Test(c) && !BytesEqual(chunks[c].live, chunks[c].base, chunks[c].len)) {
                     SaveChunk(c, part, rdelta);
                 }
+                ++c;
             }
-        } else if (cfg.detect == EngineConfig::Detect::Hash) {
+            return part.ids.size();
+        }
+        u64 missed = 0;
+        const ChunkHint* verify = job.verify;
+        if (cfg.detect == EngineConfig::Detect::Hash) {
             for (u32 c = begin; c < end; ++c) {
                 if (Hash64(chunks[c].live, chunks[c].len) != chunk_hash[c]) {
+                    missed += verify != nullptr && !verify->Test(c);
                     SaveChunk(c, part, rdelta);
                 }
             }
         } else {
             for (u32 c = begin; c < end; ++c) {
                 if (!BytesEqual(chunks[c].live, chunks[c].base, chunks[c].len)) {
+                    missed += verify != nullptr && !verify->Test(c);
                     SaveChunk(c, part, rdelta);
                 }
             }
+        }
+        if (missed) {
+            job.missed.fetch_add(missed, std::memory_order_relaxed);
         }
         return part.ids.size();
     }
@@ -311,24 +372,55 @@ struct Engine::Impl {
         // 2. Write back every chunk where live differs from the target image. Chunks restored
         //    in step 1 are copied without checking (they almost always differ).
         u64 restored = 0;
+        u64 missed = 0;
         const u32 begin = slice_begin[slice];
         const u32 end = slice_begin[slice + 1];
+        if (const ChunkHint* hint = job.hint) {
+            for (u32 c = begin; c < end; ++c) {
+                const Chunk& ch = chunks[c];
+                bool differs;
+                if (stamp[c] == epoch) {
+                    differs = true;
+                } else if ((c & 63) == 0 && c + 64 <= end && hint->bits[c >> 6] == 0) {
+                    // A clean hint word: only undone chunks can need a copy in it.
+                    for (u32 k = c; k < c + 64; ++k) {
+                        if (stamp[k] == epoch) {
+                            std::memcpy(chunks[k].live, chunks[k].base, chunks[k].len);
+                            ++restored;
+                        }
+                    }
+                    c += 63;
+                    continue;
+                } else {
+                    differs = hint->Test(c) && !BytesEqual(ch.live, ch.base, ch.len);
+                }
+                if (differs) {
+                    std::memcpy(ch.live, ch.base, ch.len);
+                    ++restored;
+                }
+            }
+            return restored;
+        }
         for (u32 c = begin; c < end; ++c) {
             const Chunk& ch = chunks[c];
             bool differs;
             if (stamp[c] == epoch) {
                 differs = true;
-            } else if (job.hint) {
-                differs = job.hint->Test(c) && !BytesEqual(ch.live, ch.base, ch.len);
-            } else if (cfg.detect == EngineConfig::Detect::Hash) {
-                differs = Hash64(ch.live, ch.len) != chunk_hash[c];
             } else {
-                differs = !BytesEqual(ch.live, ch.base, ch.len);
+                if (cfg.detect == EngineConfig::Detect::Hash) {
+                    differs = Hash64(ch.live, ch.len) != chunk_hash[c];
+                } else {
+                    differs = !BytesEqual(ch.live, ch.base, ch.len);
+                }
+                missed += differs && job.verify != nullptr && !job.verify->Test(c);
             }
             if (differs) {
                 std::memcpy(ch.live, ch.base, ch.len);
                 ++restored;
             }
+        }
+        if (missed) {
+            job.missed.fetch_add(missed, std::memory_order_relaxed);
         }
         return restored;
     }
@@ -421,6 +513,8 @@ Status Engine::Configure(const RegionSet& regions, const EngineConfig& config) {
     if (!s.pool || s.pool->Size() != config.threads) {
         s.pool = std::make_unique<WorkerPool>(config.threads);
     }
+    s.hinted_width = 0;
+    s.last_width = 0;
     s.worker_region_delta.assign(config.threads, std::vector<u64>(regs.size(), 0));
     s.ring.clear();
     s.ring.resize(config.max_frames);
@@ -433,7 +527,7 @@ Status Engine::Configure(const RegionSet& regions, const EngineConfig& config) {
     return Status::Ok;
 }
 
-Status Engine::Save(Frame frame, SaveResult* out, const ChunkHint* hint) {
+Status Engine::Save(Frame frame, SaveResult* out, const ChunkHint* hint, const ChunkHint* verify) {
     Impl& s = *impl;
     if (!s.configured) {
         return Status::NotConfigured;
@@ -471,7 +565,13 @@ Status Engine::Save(Frame frame, SaveResult* out, const ChunkHint* hint) {
     } else {
         job.kind = Impl::JobKind::Save;
         job.hint = hint;
-        s.RunAll(job);
+        job.verify = hint == nullptr ? verify : nullptr;
+        if (hint != nullptr) {
+            s.hinted_width = s.HintedWidth(s.HintedChunks(*hint));
+            s.RunAll(job, s.hinted_width, s.cfg.hinted_spin_us);
+        } else {
+            s.RunAll(job);
+        }
         rec.has_delta = s.count > 0;
         if (!rec.has_delta) {
             rec.ClearDelta();
@@ -484,6 +584,7 @@ Status Engine::Save(Frame frame, SaveResult* out, const ChunkHint* hint) {
         out->region_hashes = rec.region_hashes.data();
         out->region_count = static_cast<u32>(rec.region_hashes.size());
         out->changed_chunks = job.changed.load();
+        out->missed_chunks = job.missed.load();
         u64 bytes = 0;
         for (const SlicePart& p : rec.parts) {
             bytes += p.bytes.size;
@@ -522,7 +623,7 @@ Status Engine::Drift(std::vector<u32>* out) {
     job.self = &s;
     job.kind = Impl::JobKind::Drift;
     job.drift = &per_slice;
-    s.pool->Run(&Impl::RunJob, &job);
+    s.RunFull(job);
     for (const auto& v : per_slice) {
         out->insert(out->end(), v.begin(), v.end());
     }
@@ -540,7 +641,22 @@ u64 Engine::TrackedPages() const {
     return impl->tracked_pages;
 }
 
-Status Engine::Load(Frame frame, LoadResult* out, const ChunkHint* hint) {
+void Engine::ChunksAfter(Frame frame, std::vector<u32>* out) const {
+    const Impl& s = *impl;
+    u32 k = s.count;
+    for (u32 i = 0; i < s.count; ++i) {
+        if (s.At(i).frame == frame) {
+            k = i;
+        }
+    }
+    for (u32 i = k + 1; i < s.count; ++i) {
+        for (const SlicePart& p : s.At(i).parts) {
+            out->insert(out->end(), p.ids.begin(), p.ids.end());
+        }
+    }
+}
+
+Status Engine::Load(Frame frame, LoadResult* out, const ChunkHint* hint, const ChunkHint* verify) {
     Impl& s = *impl;
     if (!s.configured) {
         return Status::NotConfigured;
@@ -559,14 +675,25 @@ Status Engine::Load(Frame frame, LoadResult* out, const ChunkHint* hint) {
     if (s.cfg.mode == EngineConfig::Mode::Copy) {
         job.kind = Impl::JobKind::CopyLoad;
         job.slot = s.At(k).slot.get();
-        s.pool->Run(&Impl::RunJob, &job);
+        s.RunFull(job);
     } else {
         job.kind = Impl::JobKind::Load;
         job.undo_from = s.count;
         job.undo_to = k + 1;
         job.hint = hint;
+        job.verify = hint == nullptr ? verify : nullptr;
         s.NextLoadEpoch();
-        s.RunAll(job);
+        if (hint != nullptr) {
+            u64 undone = 0;
+            for (u32 i = k + 1; i < s.count; ++i) {
+                for (const SlicePart& p : s.At(i).parts) {
+                    undone += p.ids.size();
+                }
+            }
+            s.RunAll(job, s.HintedWidth(s.HintedChunks(*hint), undone), s.cfg.hinted_spin_us);
+        } else {
+            s.RunAll(job);
+        }
     }
     for (u32 i = k + 1; i < s.count; ++i) {
         s.At(i).ClearDelta();
@@ -574,6 +701,7 @@ Status Engine::Load(Frame frame, LoadResult* out, const ChunkHint* hint) {
     }
     if (out) {
         out->restored_chunks = job.changed.load();
+        out->missed_chunks = job.missed.load();
         out->frames_undone = s.count - (k + 1);
     }
     s.count = k + 1;
@@ -581,9 +709,18 @@ Status Engine::Load(Frame frame, LoadResult* out, const ChunkHint* hint) {
 }
 
 void Engine::Prewake() {
-    if (impl->pool) {
-        impl->pool->Wake();
+    Impl& s = *impl;
+    if (!s.pool) {
+        return;
     }
+    const u32 width = s.hinted_width != 0 ? s.hinted_width : s.cfg.threads;
+    if (width > 1) {
+        s.pool->Wake(width, s.cfg.prewake_spin_us);
+    }
+}
+
+u32 Engine::LastWidth() const {
+    return impl->last_width;
 }
 
 Status Engine::DropNewest() {

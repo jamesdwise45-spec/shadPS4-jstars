@@ -88,6 +88,9 @@ void ApplyInput(const Netcore::Input8& in, Libraries::Pad::OrbisPadData* data, i
 
 /// Resim mode: local prediction cap (0 = lockstep until the game can be saved and rewound).
 void SetPredictionLimit(int frames);
+/// Resim mode: measured cost of one re-run frame and the per-tick re-run budget (ms) for the adaptive delay
+/// (values <= 0 keep the current one). Applied when the session starts if it does not exist yet.
+void SetResimCost(double sim_ms, double budget_ms);
 struct ResimNetInfo {
     Netcore::Frame confirmed = Netcore::kNoFrame, finalized = Netcore::kNoFrame, current = 0;
     Netcore::Frame agreed = Netcore::kNoFrame;

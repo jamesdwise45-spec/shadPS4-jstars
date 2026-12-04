@@ -49,6 +49,15 @@ struct EngineConfig {
     u32 max_frames = 12;        // saved frames kept (ring depth); oldest dropped on overflow
     u32 threads = 8;            // compare threads including the caller (8 = measured best)
     u32 slices_per_thread = 4;  // load balancing granularity
+    /// Width of a hinted Save/Load (a dirty-page hint names a few MiB at most): helper threads
+    /// beside the caller. kAutoHelpers: chosen per job from the bytes to compare (0-2 helpers).
+    /// Unhinted operations (keyframe, full, verify, Copy mode, Drift) always use `threads`.
+    /// The width never changes the results (slices are the unit of work, sums are per slice).
+    static constexpr u32 kAutoHelpers = ~0u;
+    u32 hinted_helpers = kAutoHelpers;
+    u32 hinted_spin_us = 0;    // helpers spin after a hinted job (0: block at once)
+    u32 full_spin_us = 0;      // helpers spin after an unhinted job
+    u32 prewake_spin_us = 300; // Prewake(): spin of the woken helpers while waiting for the job
 };
 
 struct SaveResult {
@@ -59,11 +68,13 @@ struct SaveResult {
     u64 delta_bytes = 0;             // bytes stored for this frame's undo delta
     u64 tracked_pages = 0;           // 4 KiB pages holding included bytes
     u64 changed_pages = 0;           // of those, pages with a changed chunk (keyframe: all)
+    u64 missed_chunks = 0;           // verify mode: changed chunks the verify hint did not name
 };
 
 struct LoadResult {
     u64 restored_chunks = 0;  // chunks written back to live memory
     u32 frames_undone = 0;    // deltas applied
+    u64 missed_chunks = 0;    // verify mode: restored chunks neither undone nor in the verify hint
 };
 
 struct RingStats {
@@ -104,13 +115,29 @@ public:
 
     /// Saves live memory as frame `frame` (must be newer than the newest saved frame).
     /// The first save after Configure is a keyframe (full copy + full hash).
-    Status Save(Frame frame, SaveResult* out = nullptr, const ChunkHint* hint = nullptr);
+    /// `hint`: only the hinted chunks may differ from the newest saved image (dirty-page hint).
+    /// `verify` (only without `hint`): full change detection, and every changed chunk that
+    /// `verify` does not name is counted in SaveResult::missed_chunks (checks a dirty-page hint).
+    Status Save(Frame frame, SaveResult* out = nullptr, const ChunkHint* hint = nullptr,
+                const ChunkHint* verify = nullptr);
 
     /// Restores live memory to saved frame `frame` and drops newer frames.
-    Status Load(Frame frame, LoadResult* out = nullptr, const ChunkHint* hint = nullptr);
+    /// `hint`: only chunks in an undone delta or in `hint` are compared; the others are known
+    /// equal to the newest saved image. `verify`: as for Save (LoadResult::missed_chunks).
+    Status Load(Frame frame, LoadResult* out = nullptr, const ChunkHint* hint = nullptr,
+                const ChunkHint* verify = nullptr);
 
-    /// Wakes the compare helpers ahead of a Save/Load (see WorkerPool::Wake).
+    /// Chunks a Load(frame) would undo (in the deltas of the saved frames newer than `frame`),
+    /// appended to `out` (unordered, may repeat). Nothing if `frame` is not saved or the newest.
+    void ChunksAfter(Frame frame, std::vector<u32>* out) const;
+
+    /// Wakes the compare helpers ahead of a Save/Load (see WorkerPool::Wake): as many as the last
+    /// hinted save used (none for a caller-only save), all of them while no hinted save ran yet.
+    /// Helpers a job needs beyond those are woken by the job itself.
     void Prewake();
+
+    /// Workers (caller included) the last Save/Load/Drift ran with.
+    u32 LastWidth() const;
 
     /// Forgets the newest save without touching live memory (e.g. a worker raced the copy).
     Status DropNewest();

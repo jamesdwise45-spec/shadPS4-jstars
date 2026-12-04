@@ -127,8 +127,24 @@ public:
     /// site is busy, not idle), or timeout_us is spent (then the last successful Begin stands: parked, maybe
     /// not settled). Used for a frame the boundary may rewind to, so the threads are at their
     /// idle waits rather than wherever a frame's work had them. Same contract as Begin.
+    ///
+    /// Learned idle sites (SetLearnIdle(true)): every site a thread sat at when a full settle
+    /// proved it idle is remembered for that slot (a few per slot). When the first Begin already
+    /// finds every thread parked at one of its learned sites and none of them woken and held, the
+    /// save is accepted as settled at once, without the release / settle_us pause / second Begin.
+    /// The restore check (CheckRestore) is unchanged.
     Status BeginSettled(u64 timeout_us, u64 settle_us, Token* token, int* offender = nullptr,
                         int self = -1, bool* settled = nullptr);
+    void SetLearnIdle(bool on) {
+        learn_idle = on;
+    }
+    /// Settled saves accepted at once (learned sites) / after the full settle.
+    u64 FastSettles() const {
+        return fast_settles;
+    }
+    u64 FullSettles() const {
+        return full_settles;
+    }
 
     /// After the copy: Ok if no thread ran guest code or wrote its wait outputs into the copied
     /// memory since Begin, else WorkerRaced. Without the gate any transition is a race. With the
@@ -170,7 +186,15 @@ private:
         std::atomic<bool> ready{false}; // name written (readers on other threads)
         u32 depth = 0;                  // nested waits; touched by the owner thread only
         std::string name;
+        // Learned idle sites (boundary thread only; reset by Register).
+        std::array<ParkSite, 4> idle{};
+        std::atomic<u32> idle_n{0};
+        u32 idle_next = 0;
     };
+    bool AtLearnedIdle(const Token& token, int self) const;
+    void LearnIdle(const Token& token, int self);
+    bool learn_idle = false;
+    u64 fast_settles = 0, full_settles = 0;
     bool ReadSlot(u32 i, u64* seq, ParkSite* site) const;
     u64 Now() const;
     void Pause() const;

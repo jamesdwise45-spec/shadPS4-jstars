@@ -48,10 +48,15 @@ public:
     bool Contains(uintptr_t addr) const override {
         return (addr >> address_bits) == 0;
     }
+    void ResyncLocked(uintptr_t addr, size_t size) override;
 
     /// Pages the Snapshot client currently denies anything on.
     u64 SnapshotPages() const {
         return snapshot_pages;
+    }
+    /// Pages the SnapshotCpu client (resim region dirty tracker) currently denies anything on.
+    u64 CpuPages() const {
+        return cpu_pages;
     }
     u64 gpu_calls = 0;      // Gpu-client calls seen
     u64 gpu_split = 0;      // ... of them split because Snapshot protections were present
@@ -67,6 +72,7 @@ private:
     unsigned address_bits;
     std::vector<std::unique_ptr<u8[]>> l1; // denied bits: 2 per client (bit set = denied)
     u64 snapshot_pages = 0;
+    u64 cpu_pages = 0;
 };
 
 class CowJournal {

@@ -34,7 +34,10 @@ enum Access : u8 { kAccessNone = 0, kAccessRead = 1, kAccessWrite = 2, kAccessRe
 
 class ProtectionArbiter {
 public:
-    enum Client : u32 { Mapping = 0, Gpu = 1, Snapshot = 2, kClients = 3 };
+    /// Snapshot: the GPU-mapped copy-on-write journal (gpu_cow.h) and the single-range tracker
+    /// below. SnapshotCpu: the region dirty tracker of resim netplay (dirty_hint.h), so it never
+    /// lifts or re-arms a protection the journal still needs.
+    enum Client : u32 { Mapping = 0, Gpu = 1, Snapshot = 2, SnapshotCpu = 3, kClients = 4 };
 
     virtual ~ProtectionArbiter() = default;
 
@@ -50,6 +53,10 @@ public:
     /// What client `c` alone allows on the page containing addr.
     virtual u8 AllowedLocked(Client c, uintptr_t addr) const = 0;
     virtual bool Contains(uintptr_t addr) const = 0;
+    /// Issues the OS protection call(s) for [addr, addr+size) with the effective access the
+    /// arbiter holds, whether or not it believes the OS already has it. For a range whose OS
+    /// protection may have been changed behind the arbiter's back (guest mprotect / map).
+    virtual void ResyncLocked(uintptr_t addr, size_t size) = 0;
 
     void Lock() {
         while (lock_flag.test_and_set(std::memory_order_acquire)) {
@@ -84,6 +91,7 @@ public:
     bool Contains(uintptr_t addr) const override {
         return addr >= base && addr < base + size;
     }
+    void ResyncLocked(uintptr_t addr, size_t size) override;
     size_t PageSize() const {
         return page_size;
     }
@@ -94,7 +102,7 @@ private:
     size_t size;
     size_t page_size;
     OsProtectFn os_protect;
-    std::vector<u8> wish;      // 2 bits per client; all-allowed initially
+    std::vector<u8> wish;      // 2 bits per client (4 clients); all-allowed initially
     std::vector<u8> effective; // last protection applied to the OS
 };
 
@@ -142,6 +150,9 @@ private:
 /// Host-only helper: routes write faults of this process to `tracker` (Windows vectored
 /// exception handler / POSIX SIGSEGV). The fork uses Core::Signals instead.
 bool InstallHostFaultHandler(DirtyPageTracker* tracker);
+/// Same, for any write-fault consumer: fn(ctx, addr) true = retry the access now.
+using HostWriteFaultFn = bool (*)(void* ctx, void* addr);
+bool InstallHostWriteFaultHook(HostWriteFaultFn fn, void* ctx);
 void RemoveHostFaultHandler();
 
 } // namespace JStars::Snapshot

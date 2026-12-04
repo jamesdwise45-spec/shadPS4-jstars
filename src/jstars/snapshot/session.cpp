@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include "jstars/snapshot/snapshot.h"
 
 namespace JStars::Snapshot {
@@ -18,6 +19,14 @@ Status Session::Configure(const RegionSet& regions, const SessionConfig& config)
     std::sort(spans.begin(), spans.end());
     const Status st = engine.Configure(regions, config.engine);
     configured = st == Status::Ok;
+    workers.SetLearnIdle(config.settle_fast);
+    if (dirty != nullptr) {
+        if (configured) {
+            dirty->Configure(engine);
+        } else {
+            dirty->Disarm();
+        }
+    }
     return st;
 }
 
@@ -37,6 +46,13 @@ Status Session::Parked(bool load, Frame frame, const Quiescence::Token& token) {
     return parked_hook(parked_user, load, frame, token);
 }
 
+namespace {
+using TimeClock = std::chrono::steady_clock;
+double Ms(TimeClock::time_point a, TimeClock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+} // namespace
+
 Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
     if (!configured) {
         return Refuse(Status::NotConfigured);
@@ -46,6 +62,9 @@ Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
             return Refuse(st);
         }
     }
+    OpTiming& tm = save_timing;
+    tm = {};
+    const auto t0 = TimeClock::now();
     last_offender = -1;
     last_woke = 0;
     Quiescence::Token token;
@@ -59,20 +78,46 @@ Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
         st != Status::Ok) {
         return Refuse(st); // Begin released the gate
     }
+    const auto t1 = TimeClock::now();
     if (const Status st = Parked(false, frame, token); st != Status::Ok) {
         workers.Release();
         return Refuse(st);
     }
-    if (const Status st = engine.Save(frame, out); st != Status::Ok) {
+    const auto t2 = TimeClock::now();
+    RegionDirtyTracker::Plan plan;
+    if (dirty != nullptr) {
+        plan = dirty->BeforeSave(engine);
+    }
+    const auto t3 = TimeClock::now();
+    SaveResult local;
+    SaveResult* res = out != nullptr ? out : &local;
+    if (const Status st = engine.Save(frame, res, plan.hint, plan.verify); st != Status::Ok) {
+        if (dirty != nullptr) {
+            dirty->After(false, 0);
+        }
         workers.Release();
         return Refuse(st);
+    }
+    const auto t4 = TimeClock::now();
+    if (dirty != nullptr) {
+        dirty->After(true, res->missed_chunks);
     }
     const Status end = workers.End(token, &last_offender, &Overlaps, this, &last_woke);
     if (end != Status::Ok || !hold_after_save) {
         workers.Release();
     }
+    tm.park_ms = Ms(t0, t1);
+    tm.hook_ms = Ms(t1, t2);
+    tm.prep_ms = Ms(t2, t3);
+    tm.engine_ms = Ms(t3, t4);
+    tm.hint_pages = plan.dirty_pages;
+    tm.full = plan.hint == nullptr;
+    tm.missed = res->missed_chunks;
     if (end != Status::Ok) {
         engine.DropNewest();
+        if (dirty != nullptr) {
+            dirty->Invalidate(); // base went back one frame: live differs outside the dirty set
+        }
         return Refuse(end);
     }
     workers.RecordFrame(frame, token);
@@ -84,6 +129,9 @@ Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
     // The ring may have dropped its oldest frame: keep the side tables in step.
     DiscardBefore(engine.Oldest());
     ++counters.saves;
+    const auto t5 = TimeClock::now();
+    tm.end_ms = Ms(t4, t5);
+    tm.total_ms = Ms(t0, t5);
     return Status::Ok;
 }
 
@@ -103,6 +151,9 @@ Status Session::Load(Frame frame, const BoundaryContext** resume) {
     if (resume && !ctx) {
         return Refuse(Status::NoContext);
     }
+    OpTiming& tm = load_timing;
+    tm = {};
+    const auto t0 = TimeClock::now();
     last_offender = -1;
     last_woke = 0;
     Quiescence::Token token;
@@ -112,17 +163,39 @@ Status Session::Load(Frame frame, const BoundaryContext** resume) {
         st != Status::Ok) {
         return Refuse(st); // gate released, memory untouched
     }
+    const auto t1 = TimeClock::now();
     if (const Status st = Parked(true, frame, token); st != Status::Ok) {
         workers.Release();
         return Refuse(st);
     }
-    if (const Status st = engine.Load(frame); st != Status::Ok) {
+    const auto t2 = TimeClock::now();
+    RegionDirtyTracker::Plan plan;
+    if (dirty != nullptr) {
+        plan = dirty->BeforeLoad(engine, frame);
+    }
+    const auto t3 = TimeClock::now();
+    LoadResult lr;
+    if (const Status st = engine.Load(frame, &lr, plan.hint, plan.verify); st != Status::Ok) {
+        if (dirty != nullptr) {
+            dirty->After(false, 0);
+        }
         workers.Release();
         return Refuse(st);
+    }
+    const auto t4 = TimeClock::now();
+    if (dirty != nullptr) {
+        dirty->After(true, lr.missed_chunks);
     }
     // Memory holds frame `frame` from here on: the resume context is handed out whatever follows.
     const Status end = workers.End(token, &last_offender, &Overlaps, this, &last_woke);
     workers.Release();
+    tm.park_ms = Ms(t0, t1);
+    tm.hook_ms = Ms(t1, t2);
+    tm.prep_ms = Ms(t2, t3);
+    tm.engine_ms = Ms(t3, t4);
+    tm.hint_pages = plan.dirty_pages;
+    tm.full = plan.hint == nullptr;
+    tm.missed = lr.missed_chunks;
     journal.Restore(frame);
     const Status sync = journal.RestoreSync(frame);
     workers.DropAfter(frame);
@@ -132,6 +205,9 @@ Status Session::Load(Frame frame, const BoundaryContext** resume) {
     if (resume) {
         *resume = ctx;
     }
+    const auto t5 = TimeClock::now();
+    tm.end_ms = Ms(t4, t5);
+    tm.total_ms = Ms(t0, t5);
     if (end != Status::Ok) {
         return Refuse(end); // a thread's wait outputs were written during the copy
     }

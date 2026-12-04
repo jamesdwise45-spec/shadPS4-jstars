@@ -13,6 +13,7 @@
 #include "core/tls.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "jstars/m0/m0.h"
+#include "jstars/snapshot/dirty_hint.h"
 
 namespace Core {
 
@@ -105,6 +106,10 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
         if (auto* entry = backing_pages.find(page); entry && *entry) {
             std::memcpy(*entry + offset_in_page, src, copy_size);
             written = true;
+            // Resim netplay: this write bypasses the guest view's write protection (null check
+            // only otherwise).
+            JStars::Snapshot::GuestBackingWritten(reinterpret_cast<const void*>(virtual_addr),
+                                                  copy_size);
         }
         size -= copy_size;
         virtual_addr += copy_size;
@@ -425,6 +430,9 @@ s32 MemoryManager::Protect(VAddr start, u64 size, MemoryProt new_prot) {
 
 s32 MemoryManager::ProtectType(VAddr start, u64 size, DmemMemoryType new_mtype,
                                MemoryProt new_prot) {
+    // Changes the OS protection like Protect: counted the same way, so a dirty-page tracker over
+    // this range re-arms (its write protection may have been replaced).
+    JStars::M0::Count(JStars::M0::Ev::Protect);
     if (new_mtype > DmemMemoryType::WbGarlic || new_mtype < DmemMemoryType::WbOnion) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }

@@ -14,6 +14,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
 #include "core/signals.h"
+#include "jstars/snapshot/dirty_hint.h"
 #include "jstars/snapshot/gpu_cow.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -469,10 +470,10 @@ struct SignalImpl : public PageManager::Impl {
         const auto is_gpu_thread =
             std::this_thread::get_id() == rasterizer->GetGpuCommandProcessorThread();
         if (Common::IsWriteError(context)) {
-            // Snapshot journal first (synctest gpu=1 only): takes the page's pre-image and lifts
-            // its own protection; if the GPU caches still watch the page, they handle it next.
-            if (JStars::Snapshot::GuestWriteFault(addr, is_gpu_thread) ==
-                JStars::Snapshot::CowJournal::Fault::Retry) {
+            // Snapshot clients first (synctest gpu=1 / resim netplay only): the GPU-mapped journal
+            // takes the page's pre-image, the resim region tracker marks the page dirty; each lifts
+            // its own protection. If the GPU caches still watch the page, they handle it next.
+            if (JStars::Snapshot::GuestSnapshotWriteFault(addr, is_gpu_thread)) {
                 return true;
             }
             return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
