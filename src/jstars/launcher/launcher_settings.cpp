@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include "jstars/launcher/launcher_settings.h"
+#include "jstars/online/lobby_wire.h"
 
 namespace JStars::Launcher {
 
@@ -95,7 +96,7 @@ Settings ParseSettings(std::string_view text, std::string* note_out) {
     }
     s.online_name = Str(j, "online_name");
     s.signal_url = Str(j, "signal_url");
-    if (s.signal_url.rfind("https://", 0) != 0 && s.signal_url.rfind("http://127.0.0.1", 0) != 0) {
+    if (!JStars::Online::Lobby::signal_url_ok(s.signal_url)) {
         s.signal_url.clear();
     }
     s.install_id = Str(j, "install_id");

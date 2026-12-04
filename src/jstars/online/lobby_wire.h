@@ -66,6 +66,8 @@ struct Room {
 enum class Err : uint8_t {
     None,
     BadRequest, BadToken, NotFound, RoomFull, Incompatible, WrongState, Expired, RateLimited, TurnUnavailable, Busy,
+    SaveDiffers, // "save_differs" (requested, LOBBY_REVIEW F3): the two players' game data differ (unlocks, buttons, rules)
+    Unavailable, // the service is out for a long time: a non-JSON 429 / 5xx / Cloudflare page (daily free quota, LOBBY_REVIEW F2)
     Network,     // no answer: DNS, TCP, TLS or timeout (status 0 from the glue)
     BadAnswer,   // an answer we cannot read
     Unknown,     // an error code this build does not know
@@ -76,7 +78,8 @@ inline Err err_from(const std::string& code)
     static const std::pair<const char*, Err> k[] = {
         {"bad_request", Err::BadRequest}, {"bad_token", Err::BadToken}, {"not_found", Err::NotFound}, {"room_full", Err::RoomFull},
         {"incompatible", Err::Incompatible}, {"wrong_state", Err::WrongState}, {"expired", Err::Expired},
-        {"rate_limited", Err::RateLimited}, {"turn_unavailable", Err::TurnUnavailable}, {"busy", Err::Busy}};
+        {"rate_limited", Err::RateLimited}, {"turn_unavailable", Err::TurnUnavailable}, {"busy", Err::Busy},
+        {"save_differs", Err::SaveDiffers}};
     for (const auto& [s, e] : k) if (code == s) return e;
     return Err::Unknown;
 }
@@ -94,6 +97,8 @@ inline const char* err_key(Err e)
     case Err::RateLimited: return "rate_limited";
     case Err::TurnUnavailable: return "turn_unavailable";
     case Err::Busy: return "busy";
+    case Err::SaveDiffers: return "save_differs";
+    case Err::Unavailable: return "unavailable";
     case Err::Network: return "network";
     case Err::BadAnswer: return "bad_answer";
     default: return "unknown";
@@ -109,12 +114,33 @@ inline const char* err_text(Err e)
     case Err::Incompatible: return "That room is on a different version or mode of the game.";
     case Err::Expired: return "That room has closed.";
     case Err::RateLimited: return "Too many tries in a short time. Wait a moment and try again.";
-    case Err::Busy: return "The lobby server is full right now. Try again in a few minutes.";
+    case Err::Busy: return "The lobby server is full right now. Try again later.";
+    case Err::SaveDiffers: return "Your game data differs from the other player's (unlocks, button settings or battle rules), "
+                                  "so the online match can't start.";
+    case Err::Unavailable: return "The online lobby is closed for today. You can still play with a join code from the launcher.";
     case Err::Network: return "Can't reach the lobby server. Check your internet connection.";
     case Err::BadToken: return "You are no longer in that room.";
     case Err::WrongState: return "The room changed before your choice arrived. Try again.";
     default: return "The lobby server gave an answer this version does not understand.";
     }
+}
+
+// A lobby / meeting server address the game and the launcher accept: https:// with a host, or this PC's own test Worker
+// (http://127.0.0.1, then nothing, ':port' or '/'). "http://127.0.0.1.evil.example" is refused (LOBBY_REVIEW F9).
+inline bool signal_url_ok(const std::string& u)
+{
+    static const std::string https = "https://", local = "http://127.0.0.1";
+    if (u.size() > 200) return false;
+    for (char c : u) if (static_cast<unsigned char>(c) <= 0x20 || static_cast<unsigned char>(c) >= 0x7F) return false;
+    if (u.compare(0, https.size(), https) == 0) {
+        const char c = u.size() > https.size() ? u[https.size()] : '\0';
+        return c != '\0' && c != '/' && c != ':' && c != '@';
+    }
+    if (u.compare(0, local.size(), local) == 0) {
+        const char c = u.size() > local.size() ? u[local.size()] : '\0';
+        return c == '\0' || c == ':' || c == '/';
+    }
+    return false;
 }
 
 struct Request {
@@ -195,11 +221,22 @@ inline Request req_heartbeat(const std::string& room_id, const std::string& toke
 {
     return {"POST", "/v1/rooms/" + detail::safe_id(room_id) + "/heartbeat", Json::dump(detail::token_body(token))};
 }
-inline Request req_ready(const std::string& room_id, const std::string& token, bool ready)
+// save: the netplay save digest (LOBBY_REVIEW F3; "" = not sent). The Worker refuses a ready whose digest differs from the
+// other slot's with save_differs (requested API change).
+inline Request req_ready(const std::string& room_id, const std::string& token, bool ready, const std::string& save = {})
 {
     Json::Value b = detail::token_body(token);
     b.set("ready", Json::Value::boolean(ready));
+    if (!save.empty()) b.set("save", Json::Value::string(save));
     return {"POST", "/v1/rooms/" + detail::safe_id(room_id) + "/ready", Json::dump(b)};
+}
+// Back into a room with the same player after a lost link or a desync (LOBBY_REVIEW F11; requested API change): the first
+// caller gets a new code room as slot 0, the second joins it. Answer as a join; 404 / 410 when the stub is gone.
+inline Request req_rematch(const std::string& sid, const Who& w)
+{
+    Json::Value b = detail::who_body(w);
+    b.set("sid", Json::Value::string(sid));
+    return {"POST", "/v1/rematch", Json::dump(b)};
 }
 inline Request req_quick(const Who& w) { return {"POST", "/v1/quick", Json::dump(detail::who_body(w))}; }
 inline Request req_quick_poll(const std::string& ticket, const std::string& token)
@@ -274,8 +311,11 @@ inline Reply parse(int status, const std::string& body)
     Json::Value j;
     const bool json = Json::parse(body, j) && j.is_object();
     if (status < 200 || status > 299) {
-        r.err = json ? err_from(j.get_str("error")) : Err::BadAnswer;
-        if (json) r.retry_after_s = static_cast<int>(j.get_num("retry_after_s"));
+        // Our Worker always answers errors in JSON. Anything else in front of it (the platform's own error page when the
+        // daily free quota is used up, error 1027; a 5xx page) means the service is out for a long time.
+        if (!json) { r.err = (status == 429 || status >= 500) ? Err::Unavailable : Err::BadAnswer; return r; }
+        r.err = err_from(j.get_str("error"));
+        r.retry_after_s = static_cast<int>(j.get_num("retry_after_s"));
         if (r.err == Err::Unknown && status == 429) r.err = Err::RateLimited;
         return r;
     }
@@ -294,6 +334,61 @@ inline Reply parse(int status, const std::string& body)
         }
     }
     return r;
+}
+
+// The player-facing text for an answer: err_text, with the wait the server asked for when it gave one.
+inline std::string reply_text(const Reply& r)
+{
+    if ((r.err == Err::Busy || r.err == Err::RateLimited) && r.retry_after_s > 0) {
+        const int m = (r.retry_after_s + 59) / 60;
+        return r.err == Err::Busy ? (r.retry_after_s < 60 ? std::string("The lobby server is full right now. Try again in a minute.")
+                                                          : "The lobby server is full right now. Try again in " + std::to_string(m) + " minutes.")
+                                  : std::string(err_text(r.err));
+    }
+    return err_text(r.err);
+}
+
+// A name from the server, made safe to paint (LOBBY_REVIEW F8): the server is never trusted. Printable ASCII and the Latin-1
+// letters (the game's system font has them) are kept; anything else (bidi and other format characters, combining marks,
+// private use, emoji, invalid UTF-8) becomes '?'. Runs of spaces collapse, the ends are trimmed, at most max_chars characters;
+// empty -> fallback.
+inline std::string display_name(const std::string& in, int max_chars, const char* fallback)
+{
+    std::string out;
+    int n = 0;
+    bool space = false;
+    for (size_t i = 0; i < in.size() && n < max_chars;) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        uint32_t cp = 0;
+        int len = 1;
+        if (c < 0x80) cp = c;
+        else if ((c & 0xE0) == 0xC0) cp = c & 0x1F, len = 2;
+        else if ((c & 0xF0) == 0xE0) cp = c & 0x0F, len = 3;
+        else if ((c & 0xF8) == 0xF0) cp = c & 0x07, len = 4;
+        else cp = 0xFFFD;
+        bool ok = cp != 0xFFFD && i + len <= in.size();
+        for (int k = 1; ok && k < len; k++) {
+            const unsigned char cc = static_cast<unsigned char>(in[i + k]);
+            ok = (cc & 0xC0) == 0x80;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (ok && len > 1 && cp < (len == 2 ? 0x80u : len == 3 ? 0x800u : 0x10000u)) ok = false;   // overlong
+        i += ok ? len : 1;
+        if (ok && (cp == ' ' || cp == 0xA0)) {
+            if (!out.empty() && !space) { out += ' '; n++; }
+            space = true;
+            continue;
+        }
+        space = false;
+        const bool ascii = ok && cp > 0x20 && cp < 0x7F;
+        const bool latin1 = ok && cp >= 0xC0 && cp <= 0xFF && cp != 0xD7 && cp != 0xF7;
+        if (ascii) out += static_cast<char>(cp);
+        else if (latin1) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+        else out += '?';
+        n++;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out.empty() ? std::string(fallback) : out;
 }
 
 // The room code as typed: upper case, O->0, I/L->1, U dropped is NOT done (U is simply not in the alphabet).

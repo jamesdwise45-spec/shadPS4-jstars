@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 jamesdwise45-spec
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Host test of src/jstars/online/mini_json.h, lobby_wire.h and lobby_handoff.h: JSON round trips and refusals, the Worker
-// API v1 request shapes and answer parsing (rooms, sessions, errors, no answer), the code alphabet, and the hand-off file
-// and the relaunch environment. No game, no network.
-#include "../lobby_handoff.h"
+// Host test of src/jstars/online/mini_json.h and lobby_wire.h: JSON round trips and refusals, the Worker API v1.1 request
+// shapes and answer parsing (rooms, sessions, errors, no answer, the platform's own error pages), the code alphabet and
+// render-safe names. No game, no network. The hand-off file is in lobby_handoff_test.cpp.
 #include "../lobby_wire.h"
 #include "../mini_json.h"
 #include <cstdio>
@@ -15,12 +14,6 @@ static int fails = 0, checks = 0;
 
 using namespace JStars::Online;
 using namespace JStars::Online::Lobby;
-
-static std::string env_of(const std::vector<std::pair<std::string, std::string>>& e, const std::string& k)
-{
-    for (const auto& kv : e) if (kv.first == k) return kv.second;
-    return "<absent>";
-}
 
 int main()
 {
@@ -83,7 +76,7 @@ int main()
         CHECK(parse(409, R"({"error":"incompatible"})").err == Err::Incompatible);
         Reply rl = parse(429, R"({"error":"rate_limited","retry_after_s":7})");
         CHECK(rl.err == Err::RateLimited && rl.retry_after_s == 7);
-        CHECK(parse(429, "<html>").err == Err::BadAnswer);
+        CHECK(parse(429, "<html>").err == Err::Unavailable);
         CHECK(parse(500, R"({"error":"new_thing"})").err == Err::Unknown);
         CHECK(parse(0, "").err == Err::Network);
         CHECK(parse(200, "not json").err == Err::BadAnswer);
@@ -100,54 +93,44 @@ int main()
     CHECK(normalize_code("k7q-2mx") == "K7Q2MX" && normalize_code("oil") == "011");
     CHECK(code_valid("K7Q2MX") && !code_valid("K7Q2M") && !code_valid("K7Q2MU") && !code_valid("K7Q2M!"));
 
-    // ---- hand-off ----
+    // ---- review additions (LOBBY_REVIEW F2, F3, F7, F8, F11) ----
     {
-        Room r;
-        r.id = "3f9a1c0b7d2e";
-        r.mode = Mode::Enhanced;
-        r.you = 1;
-        r.slots[0] = Slot{true, "Gon", true};
-        r.slots[1] = Slot{true, "Kil", true};
-        r.session = Session{true, "0f1e2d3c4b5a6978", "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4", false, {}};
-        Handoff h;
-        CHECK(handoff_from_room(r, "b1", "https://meet.example.workers.dev", &h));
-        CHECK(!h.host && h.peer_name == "Gon" && h.mode == Mode::Enhanced && h.room == r.id);
-        const std::string text = handoff_json(h);
-        CHECK(text.find("192.") == std::string::npos);   // never an address
-        Handoff back;
-        CHECK(parse_handoff(text, &back).empty());
-        CHECK(back.kind == HandoffKind::Link && !back.host && back.nonce == h.nonce && back.sid == h.sid && back.peer_name == "Gon");
-        CHECK(handoff_refusal(back, Mode::Enhanced, "b1").empty());
-        CHECK(handoff_refusal(back, Mode::Base, "b1").find("Enhanced mode") != std::string::npos);
-        CHECK(!handoff_refusal(back, Mode::Enhanced, "b2").empty());
-        const auto env = handoff_env(back);
-        CHECK(env_of(env, "JSTARS_NETPLAY") == "join:lobby" && env_of(env, kEnvNonce) == h.nonce && env_of(env, kEnvSid) == h.sid);
-        CHECK(env_of(env, kEnvAutostart) == "charsel" && env_of(env, kEnvLobbySession) == "1" && env_of(env, kEnvLobbyOpen).empty());
-        CHECK(env_of(env, "JSTARS_MODE") == "enhanced" && env_of(env, kEnvSignal) == "https://meet.example.workers.dev");
-        h.host = true;
-        CHECK(env_of(handoff_env(h), "JSTARS_NETPLAY") == "host:31415");
-
-        Handoff ret;
-        ret.kind = HandoffKind::Return;
-        ret.mode = Mode::Base;
-        ret.reason = "Connection lost.";
-        Handoff rb;
-        CHECK(parse_handoff(handoff_json(ret), &rb).empty() && rb.kind == HandoffKind::Return && rb.reason == "Connection lost.");
-        const auto renv = handoff_env(rb);
-        CHECK(env_of(renv, "JSTARS_NETPLAY").empty() && env_of(renv, kEnvNonce).empty() && env_of(renv, kEnvLobbyOpen) == "1");
-        CHECK(env_of(renv, kEnvLobbyReason) == "Connection lost." && env_of(renv, kEnvAutostart).empty());
-
-        // refusals
-        Handoff x;
-        CHECK(!parse_handoff("", &x).empty());
-        CHECK(!parse_handoff(R"({"v":2,"kind":"link"})", &x).empty());
-        CHECK(!parse_handoff(R"({"v":1,"kind":"link","mode":"base","role":"host","nonce":"zz","sid":"a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4","signal_url":"https://a"})", &x).empty());
-        CHECK(!parse_handoff(R"({"v":1,"kind":"link","mode":"base","role":"host","nonce":"0f1e2d3c4b5a6978","sid":"a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4","signal_url":"http://evil"})", &x).empty());
-        CHECK(!parse_handoff(R"({"v":1,"kind":"link","mode":"base","role":"boss","nonce":"0f1e2d3c4b5a6978","sid":"a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4","signal_url":"https://a"})", &x).empty());
-        CHECK(parse_handoff(R"({"v":1,"kind":"link","mode":"base","role":"host","nonce":"0f1e2d3c4b5a6978","sid":"a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4","signal_url":"http://127.0.0.1:8787"})", &x).empty());
-        Room no_session = r;
-        no_session.session.present = false;
-        CHECK(!handoff_from_room(no_session, "b1", "https://a", &h));
+        // F9: server addresses
+        CHECK(signal_url_ok("https://meet.example.workers.dev") && signal_url_ok("http://127.0.0.1:8787") && signal_url_ok("http://127.0.0.1"));
+        CHECK(!signal_url_ok("http://127.0.0.1.evil.example") && !signal_url_ok("http://example.com") && !signal_url_ok("https://"));
+        CHECK(!signal_url_ok("https://a b") && !signal_url_ok("https://@evil") && !signal_url_ok("ftp://x") && !signal_url_ok(""));
+        // F2: a non-JSON 429 / 5xx is the platform's own page (daily quota): "closed for today", not "busy".
+        CHECK(parse(429, "<html>error code: 1027</html>").err == Err::Unavailable);
+        CHECK(parse(503, "Service Unavailable").err == Err::Unavailable);
+        CHECK(parse(400, "nope").err == Err::BadAnswer);
+        CHECK(reply_text(parse(429, "x")).find("closed for today") != std::string::npos);
+        // F7: our own 429 keeps its wait.
+        const Reply busy = parse(429, R"({"error":"busy","message":"x","retry_after_s":150})");
+        CHECK(busy.err == Err::Busy && busy.retry_after_s == 150 && reply_text(busy).find("3 minutes") != std::string::npos);
+        CHECK(parse(429, R"({"error":"what","message":"x"})").err == Err::RateLimited);
+        // F3: the ready carries the save digest; save_differs has its own words.
+        const Request rd = req_ready("abc", "t", true, "d1");
+        Json::Value b;
+        CHECK(Json::parse(rd.body, b) && b.get_str("save") == "d1" && b.get_bool("ready"));
+        CHECK(req_ready("abc", "t", true).body.find("save") == std::string::npos);
+        CHECK(parse(409, R"({"error":"save_differs","message":"x"})").err == Err::SaveDiffers);
+        CHECK(std::string(err_text(Err::SaveDiffers)).find("game data") != std::string::npos);
+        // F11: rematch request.
+        Who w{"0123456789abcdef0123456789abcdef", "Gon", Mode::Enhanced, "b1"};
+        const Request rm = req_rematch("a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4", w);
+        CHECK(rm.method == "POST" && rm.path == "/v1/rematch" && Json::parse(rm.body, b) &&
+              b.get_str("sid") == "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4" && b.get_str("pid") == w.pid);
+        // F8: names are made safe to paint.
+        CHECK(display_name("Gon", 16, "Player") == "Gon");
+        CHECK(display_name("  Gon   Freecss ", 16, "Player") == "Gon Freecss");
+        CHECK(display_name("", 16, "Player") == "Player" && display_name("   ", 16, "Player") == "Player");
+        CHECK(display_name("Jos\xC3\xA9", 16, "P") == "Jos\xC3\xA9");                 // Latin-1 letter kept
+        CHECK(display_name("a\xE2\x80\xAE" "b", 16, "P") == "a?b");                  // RLO (bidi override) -> ?
+        CHECK(display_name("\xF0\x9F\x98\x80", 16, "P") == "?");                     // emoji -> ?
+        CHECK(display_name("a\xC0\xAF", 16, "P").find('/') == std::string::npos);    // overlong '/' is not '/'
+        CHECK(display_name("\xFF\xFE", 16, "P") == "??");                            // invalid UTF-8
+        CHECK(display_name("abcdefghijklmnopqrstuvwxyz", 16, "P") == "abcdefghijklmnop");
+        CHECK(display_name("a\tb\nc", 16, "P") == "a?b?c");                          // control characters
     }
 
     std::printf("lobby_wire_test: %d checks, %d failed\n", checks, fails);

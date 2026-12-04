@@ -284,6 +284,11 @@ int main(int, char**)
         b.set_lobby(true, false, false);  // no server: only Recent Players
         v = b.view();
         CHECK(focused(v) == ItemId::RecentPlayers && !item(v, ItemId::CreateRoom)->enabled && item(v, ItemId::CreateRoom)->desc == Text::DescLobbyNoServer);
+        bc.lobby_launcher = false;        // not started by the launcher: nobody can carry out the relaunch
+        Model nl(bc);
+        v = nl.view();
+        CHECK(!item(v, ItemId::JoinByCode)->enabled && item(v, ItemId::JoinByCode)->desc == Text::DescLobbyNoLauncher);
+        CHECK(item(v, ItemId::RecentPlayers)->enabled);
         // Profile page: only Switch profile and Create profile are focusable; wrap
         m.input(Input::R1);
         v = m.view();

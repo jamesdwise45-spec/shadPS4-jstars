@@ -64,6 +64,7 @@ void HubLayer::Draw() {
         recent_.clear();
         if (open) {
             HubPainter::Reset();
+            HubController::OpenLobbyRematch(); // only after a return relaunch that asked for it
         } else {
             LobbyController::Shutdown(); // the hub closed: leave the room / give the search back
         }

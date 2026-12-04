@@ -19,6 +19,7 @@
 
 #include "common/logging/log.h"
 #include "common/scm_rev.h"
+#include "core/libraries/save_data/save_backup.h"
 #include "jstars/mode/mode.h"
 #include "jstars/net/glue/match_glue.h"
 #include "jstars/online/hub_model.h"
@@ -142,6 +143,11 @@ struct State {
     std::string notice;   // the one-time "the online match ended" dialog after a return relaunch
     bool notice_checked = false;
     bool handed_off = false;
+    bool rematch_tried = false;
+    bool closed_noted = false;           // this flow's "unavailable" already started the back-off
+    std::optional<L::Handoff> pending;   // waiting for a save write to finish before quitting (LOBBY_REVIEW F9)
+    int64_t pending_since = 0;
+    int64_t closed_until = 0;            // the service said "unavailable": no requests until then (F2)
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 };
 
@@ -164,7 +170,7 @@ int64_t NowMs() {
 std::string SignalUrl() {
     const char* v = Env(L::kEnvSignal);
     std::string s = v != nullptr ? v : "";
-    if (s.rfind("https://", 0) != 0 && s.rfind("http://127.0.0.1", 0) != 0) {
+    if (!L::signal_url_ok(s)) {
         return {};
     }
     while (!s.empty() && s.back() == '/') {
@@ -225,40 +231,98 @@ std::string BuildDigest() {
     return out + hex;
 }
 
-fs::path SessionDir() {
-    if (const char* d = Env("JSTARS_SESSION_DIR")) {
-        return fs::path(std::u8string(reinterpret_cast<const char8_t*>(d)));
+// The launcher's per-launch session folder. No fallback (LOBBY_REVIEW F9): without the launcher nobody reads the hand-off,
+// so the lobby stays off (Flow::available, launcher=false) and nothing is written anywhere shared.
+std::optional<fs::path> SessionDir() {
+    const char* d = Env(L::kEnvSessionDir);
+    if (d == nullptr) {
+        return std::nullopt;
     }
-    return HubController::Root();
+    return fs::path(std::u8string(reinterpret_cast<const char8_t*>(d)));
+}
+
+std::string LaunchId() {
+    const char* v = Env(L::kEnvLaunchId);
+    return v != nullptr && L::is_hex(v, 16) ? std::string(v) : std::string();
+}
+
+bool LauncherStarted() {
+    return SessionDir().has_value() && !LaunchId().empty();
+}
+
+// The hand-off's made_ms: the PC's steady clock (the launcher reads it on the same PC; LOBBY_REVIEW F9).
+int64_t SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 void AppendLog(const std::string& line) {
+    // The flow's log lines carry no names (room ids, slots, error keys only).
     LOG_INFO(Lib_Pad, "jstars lobby: {}", line);
-    // Own small log until the shared events.jsonl lands (input-replay / bundle-data lanes).
-    std::ofstream out(SessionDir() / "lobby_events.jsonl", std::ios::app);
+    const auto dir = SessionDir();
+    if (!dir) {
+        return;
+    }
+    std::ofstream out(*dir / "lobby_events.jsonl", std::ios::app);
     if (out) {
         out << line << '\n';
     }
 }
 
-void DoHandoff(const L::Handoff& h) {
+// The netplay save digest sent with Ready (LOBBY_REVIEW F3): unlocks, button settings and battle rules that must match.
+// Empty until the link-autostart lane's menu-state dump names the fields; the Worker then skips the check.
+std::string SaveDigest() {
+    return {};
+}
+
+// Writes the hand-off and quits, but never while a save write runs (LOBBY_REVIEW F9): the backup worker must be idle, and
+// the write lock is held while the file is written and the quit is queued. Called every frame while pending; after 10 s
+// it goes ahead anyway (the launcher's own deadline is 8 s after the file appears).
+void TryHandoff() {
     auto& s = Get();
-    if (s.handed_off) {
+    if (!s.pending || s.handed_off) {
         return;
     }
-    const fs::path file = SessionDir() / L::kHandoffFile;
+    namespace B = Libraries::SaveData::Backup;
+    const bool saving = B::GetWorkerStatus() == B::WorkerStatus::Running || B::HasPendingEvents();
+    if (saving && NowMs() - s.pending_since < 10000) {
+        return;
+    }
+    const auto dir = SessionDir();
+    if (!dir) {
+        s.pending.reset();
+        return;
+    }
+    L::Handoff h = *s.pending;
+    h.launch_id = LaunchId();
+    h.made_ms = SteadyMs();
+    const fs::path file = *dir / L::kHandoffFile;
+    const auto lock = B::LockForWrite();
     std::error_code ec;
     fs::create_directories(file.parent_path(), ec);
     if (!Profile::WriteFileAtomic(file, L::handoff_json(h))) {
         LOG_ERROR(Lib_Pad, "jstars lobby: could not write the hand-off file");
+        s.pending.reset();
         return; // stays on Connecting; the room's 120 s start window then closes it on the server
     }
+    s.pending.reset();
     s.handed_off = true;
     LOG_INFO(Lib_Pad, "jstars lobby: hand-off written ({}), quitting for the linked relaunch",
              h.host ? "host" : "join");
     SDL_Event quit{};
     quit.type = SDL_EVENT_QUIT;
     SDL_PushEvent(&quit);
+}
+
+void DoHandoff(const L::Handoff& h) {
+    auto& s = Get();
+    if (s.handed_off || s.pending) {
+        return;
+    }
+    s.pending = h;
+    s.pending_since = NowMs();
+    TryHandoff();
 }
 
 std::optional<L::In> ToLobby(Bridge::Input in) {
@@ -416,6 +480,10 @@ bool ServerSet() {
     return !SignalUrl().empty();
 }
 
+bool Launcher() {
+    return LauncherStarted();
+}
+
 bool QuickInBase() {
     return false; // owner decision D2 (INGAME_LOBBY_DESIGN section 7)
 }
@@ -446,14 +514,32 @@ void Open(int entry, const Player& player) {
     c.signal_url = SignalUrl();
     c.quick_in_base = QuickInBase();
     c.recent_on = false; // Recent Players stays opt-in; the store is not wired to online matches yet
+    c.launcher = LauncherStarted();
+    c.save_digest = SaveDigest();
+    c.service_closed = NowMs() < s.closed_until;
     if (!c.signal_url.empty() && !s.http) {
         s.http = std::make_unique<Http>(c.signal_url);
     }
     c.pushed_updates = s.http && s.http->Pushes();
     s.flow = std::make_unique<L::Flow>(std::move(c));
+    s.closed_noted = false;
     s.flow->tick(NowMs());
     s.flow->open(static_cast<L::Entry>(entry));
     Poll();
+}
+
+void OpenRematch(const Player& player) {
+    auto& s = Get();
+    const char* sid = Env(L::kEnvLobbyRematch);
+    if (sid == nullptr || s.rematch_tried) {
+        return;
+    }
+    s.rematch_tried = true;
+    Open(static_cast<int>(L::Entry::Recent), player);   // builds the flow; Recent sends nothing
+    if (s.flow != nullptr) {
+        s.flow->open_rematch(sid);
+        Poll();
+    }
 }
 
 void Feed(Bridge::Input input) {
@@ -478,6 +564,7 @@ void Poll() {
     if (s.flow == nullptr) {
         return;
     }
+    TryHandoff();
     s.flow->tick(NowMs());
     if (s.http) {
         for (const auto& a : s.http->Take()) {
@@ -512,6 +599,10 @@ void Poll() {
                 break;
             }
         }
+    }
+    if (s.flow->unavailable() && !s.closed_noted) {
+        s.closed_noted = true;
+        s.closed_until = NowMs() + 5 * 60 * 1000; // F2: five minutes without asking again
     }
 }
 

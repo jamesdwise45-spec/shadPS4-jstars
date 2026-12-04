@@ -88,6 +88,10 @@ int main()
     CHECK(available(Entry::QuickMatch, Mode::Base, true, true).ok);
     CHECK(available(Entry::CreateRoom, Mode::Base, true).ok && available(Entry::JoinCode, Mode::Base, true).ok);
     CHECK(!available(Entry::CreateRoom, Mode::Enhanced, false).ok && available(Entry::Recent, Mode::Base, false).ok);
+    // without the launcher nobody can carry out the relaunch: online items are off (LOBBY_REVIEW F9)
+    CHECK(!available(Entry::CreateRoom, Mode::Enhanced, true, false, false).ok &&
+          !available(Entry::JoinCode, Mode::Base, true, false, false).ok);
+    CHECK(std::string(available(Entry::JoinCode, Mode::Base, true, false, false).why).find("launcher") != std::string::npos);
 
     // ---- 1. Enhanced: A creates an open room, B finds it in the list, joins, both ready -> hand-off ----
     {
@@ -98,7 +102,7 @@ int main()
         press(a, In::Cross);   // Anyone can join
         CHECK(a.flow.screen() == Screen::Room && a.flow.in_room() && a.flow.room().you == 0);
         CHECK(a.flow.view().title == "Gon's room" && a.flow.view().status.find("Code ") == 0);
-        CHECK(a.flow.view().rows.size() == 4 && a.flow.view().rows[1].value == "Waiting for a player...");
+        CHECK(a.flow.view().rows.size() == 4 && a.flow.view().rows[1].label == "Waiting for a player...");
 
         b.flow.open(Entry::RoomList);
         pump(b);
@@ -107,7 +111,8 @@ int main()
         CHECK(bv.rows[0].value.find("FRA") != std::string::npos && bv.rows[0].value.find("1/2") != std::string::npos && bv.rows[0].focused);
         press(b, In::Cross);
         CHECK(b.flow.screen() == Screen::Room && b.flow.room().you == 1 && b.flow.room().players() == 2);
-        CHECK(b.flow.view().rows[0].value.find("Gon") == 0 && b.flow.view().rows[1].value.find("(you)") != std::string::npos);
+        CHECK(b.flow.view().rows[0].label == "Gon" && b.flow.view().rows[1].label == "Killua");
+        CHECK(b.flow.view().rows[1].value == "You, Not ready" && b.flow.view().rows[0].value == "Not ready");   // F8
 
         // A learns of B through its heartbeat
         CHECK(a.flow.room().players() == 1);
@@ -126,10 +131,9 @@ int main()
             const Handoff& ha = a.handoffs[0];
             const Handoff& hb = b.handoffs[0];
             CHECK(ha.host && !hb.host && ha.nonce == hb.nonce && ha.sid == hb.sid && ha.room == hb.room);
-            CHECK(ha.peer_name == "Killua" && hb.peer_name == "Gon" && ha.mode == Mode::Enhanced && ha.build == "b1");
-            CHECK(ha.signal_url == "https://meet.example.workers.dev");
+            CHECK(ha.mode == Mode::Enhanced && ha.build == "b1" && ha.kind == HandoffKind::Link);
         }
-        CHECK(b.flow.view().connecting.find("Gon") != std::string::npos);
+        CHECK(b.flow.view().connecting.find("Gon") == std::string::npos);   // F8: no name glued to status text
         // Connecting: inputs do nothing, heartbeats stop, no second hand-off
         const int calls = g_srv.calls;
         press(a, In::Circle);
@@ -277,7 +281,7 @@ int main()
         press(d, In::Cross);
         advance({&b, &d}, 10000);
         CHECK(b.handoffs.size() == 1 && d.handoffs.size() == 1);
-        if (b.handoffs.size() == 1) CHECK(b.handoffs[0].host && b.handoffs[0].peer_name == "Kaiba");
+        if (b.handoffs.size() == 1) CHECK(b.handoffs[0].host);
     }
 
     // ---- 5. failures: server down on open, lost heartbeats, the room closing ----
@@ -380,7 +384,112 @@ int main()
         CHECK(a.handoffs.size() == 1 && a.handoffs[0].host);
     }
 
-    // ---- 7. no text says rollback ----
+    // ---- 8. review items: 429 heartbeats, ready races, save digests, the closed service, rematch, no launcher ----
+    {
+        FlowConfig ca = cfg("9999000099990000999900009999aaaa", "Ryu"), cb = cfg("aaaa0000aaaa0000aaaa0000aaaabbbb", "Ken");
+        ca.save_digest = "s1";
+        cb.save_digest = "s2";
+        Client a(ca), b(cb);
+        a.flow.open(Entry::CreateRoom);
+        pump(a);
+        press(a, In::Down);
+        press(a, In::Cross);
+        const std::string code = a.flow.room().code;
+        b.flow.open(Entry::JoinCode);
+        pump(b);
+        type_code(b, code);
+        press(b, In::Cross);
+        CHECK(b.flow.room().you == 1);
+        advance({&a, &b}, 7000);
+        CHECK(a.flow.room().players() == 2);
+
+        // F7: a 429 heartbeat is not a miss; the next one waits retry_after
+        int calls = g_srv.calls;
+        for (int i = 0; i < 4; i++) g_srv.inject.push_back({429, R"({"error":"rate_limited","message":"x","retry_after_s":20})"});
+        advance({&a}, 6500);
+        CHECK(g_srv.calls == calls + 1 && a.flow.in_room() && !a.flow.view().dialog);
+        advance({&a}, 15000);
+        CHECK(g_srv.calls == calls + 1);   // still waiting the 20 s
+        advance({&a}, 6000);
+        CHECK(g_srv.calls == calls + 2 && a.flow.in_room() && !a.flow.view().dialog);
+        g_srv.inject.clear();
+
+        // F3: the second ready with a different save digest is refused in plain words
+        press(a, In::Cross);   // A ready (s1)
+        press(b, In::Cross);   // B ready (s2) -> save_differs
+        CHECK(b.handoffs.empty() && b.flow.view().dialog && b.flow.view().dialog_title == "Game data differs");
+        CHECK(!b.flow.room().slots[1].ready);
+        press(b, In::Cross);   // OK
+        CHECK(!b.flow.view().dialog && b.flow.in_room());
+
+        // F16: a ready that loses a race with the start (wrong_state) reads the room at once, no dialog
+        calls = g_srv.calls;
+        g_srv.inject.push_back({409, R"({"error":"wrong_state","message":"x"})"});
+        press(b, In::Cross);
+        CHECK(g_srv.calls == calls + 2 && !b.flow.view().dialog && b.flow.in_room());
+
+        // F2: the platform's own 429 page: the lobby is closed for today
+        Client c(cfg("bbbb0000bbbb0000bbbb0000bbbbcccc", "Chun"));
+        g_srv.inject.push_back({429, "<html>error code: 1027</html>"});
+        c.flow.open(Entry::RoomList);
+        pump(c);
+        CHECK(c.flow.unavailable() && c.flow.view().dialog && c.flow.view().dialog_text[0].find("closed for today") != std::string::npos);
+        press(c, In::Cross);
+        g_srv.inject.clear();
+        FlowConfig cc = cfg("bbbb0000bbbb0000bbbb0000bbbbdddd", "Chun");
+        cc.service_closed = true;   // the glue's back-off: no request, the same words
+        Client c2(cc);
+        calls = g_srv.calls;
+        c2.flow.open(Entry::JoinCode);
+        pump(c2);
+        CHECK(g_srv.calls == calls && c2.flow.view().dialog && c2.flow.view().dialog_text[0].find("closed for today") != std::string::npos);
+        press(c2, In::Cross);
+        CHECK(c2.flow.screen() == Screen::Closed && c2.closes == 1);
+
+        // F11: rematch: both come back to the same stub room; a stranger cannot
+        FlowConfig cx = cfg("cccc0000cccc0000cccc0000ccccaaaa", "Sol"), cy = cfg("dddd0000dddd0000dddd0000ddddbbbb", "Ky");
+        Client x(cx), y(cy);
+        x.flow.open(Entry::CreateRoom);
+        pump(x);
+        press(x, In::Down);
+        press(x, In::Cross);
+        y.flow.open(Entry::JoinCode);
+        pump(y);
+        type_code(y, x.flow.room().code);
+        press(y, In::Cross);
+        press(x, In::Cross);
+        press(y, In::Cross);
+        advance({&x, &y}, 7000);
+        CHECK(x.handoffs.size() == 1 && y.handoffs.size() == 1);
+        if (x.handoffs.size() == 1) {
+            const std::string sid = x.handoffs[0].sid;
+            Client x2(cx), y2(cy), z(cfg("eeee0000eeee0000eeee0000eeeeffff", "May"));
+            z.flow.open_rematch(sid);
+            pump(z);
+            CHECK(z.flow.view().dialog && !z.flow.in_room());
+            y2.flow.open_rematch(sid);
+            pump(y2);
+            CHECK(y2.flow.in_room() && y2.flow.room().you == 0);
+            x2.flow.open_rematch(sid);
+            pump(x2);
+            CHECK(x2.flow.in_room() && x2.flow.room().you == 1 && x2.flow.room().id == y2.flow.room().id);
+            Client w(cx);
+            w.flow.open_rematch("not-a-sid");
+            pump(w);
+            CHECK(w.closes == 1 && !w.flow.in_room());
+        }
+
+        // F9: without the launcher the lobby does not open
+        FlowConfig nl = cfg("ffff0000ffff0000ffff0000ffffaaaa", "Zangief");
+        nl.launcher = false;
+        Client n(nl);
+        calls = g_srv.calls;
+        n.flow.open(Entry::CreateRoom);
+        pump(n);
+        CHECK(g_srv.calls == calls && !n.flow.in_room());
+    }
+
+    // ---- 9. no text says rollback ----
     for (Entry e : {Entry::QuickMatch, Entry::CreateRoom, Entry::RoomList, Entry::JoinCode, Entry::Recent}) {
         CHECK(std::string(entry_desc(e)).find("ollback") == std::string::npos);
     }

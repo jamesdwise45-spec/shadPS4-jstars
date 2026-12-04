@@ -19,7 +19,7 @@ namespace MockWorker {
 
 using JStars::Online::Json::Value;
 
-struct Member { std::string token, name, pid; bool ready = false; std::string cands; };
+struct Member { std::string token, name, pid; bool ready = false; std::string save; };
 struct Room {
     std::string id, code, name, mode, build, privacy, region;
     Member* slot[2] = {nullptr, nullptr};
@@ -39,12 +39,16 @@ public:
     int counter = 0;
     int calls = 0;
     bool down = false;          // every call: no answer (status 0)
+    std::vector<std::pair<int, std::string>> inject;   // the next calls get these answers (oldest first)
+    struct Stub { std::string pid[2]; std::string room; };
+    std::map<std::string, Stub> stubs;   // rematch stubs by sid (requested API, LOBBY_REVIEW F11)
     std::string region = "FRA";
 
     std::pair<int, std::string> handle(const std::string& method, const std::string& path, const std::string& body)
     {
         calls++;
         if (down) return {0, ""};
+        if (!inject.empty()) { auto a = inject.front(); inject.erase(inject.begin()); return a; }
         Value j;
         if (!body.empty() && !JStars::Online::Json::parse(body, j)) return err(400, "bad_request");
         if (method == "GET" && path == "/v1/hello") return {200, "{\"v\":1,\"rooms\":true,\"turn\":false}"};
@@ -56,6 +60,23 @@ public:
             return err(404, "not_found");
         }
         if (method == "POST" && path == "/v1/quick") return quick(j);
+        if (method == "POST" && path == "/v1/rematch") {
+            auto st = stubs.find(j.get_str("sid"));
+            if (st == stubs.end()) return err(404, "not_found");
+            const std::string pid = j.get_str("pid");
+            if (pid != st->second.pid[0] && pid != st->second.pid[1]) return err(404, "not_found");
+            if (st->second.room.empty()) {
+                Value c = j;
+                c.set("room_name", Value::string("Rematch"));
+                c.set("privacy", Value::string("code"));
+                auto a = create(c);
+                Value ans;
+                JStars::Online::Json::parse(a.second, ans);
+                st->second.room = ans.find("room")->get_str("id");
+                return a;
+            }
+            return join(rooms[st->second.room], j);
+        }
         if (path.rfind("/v1/quick/", 0) == 0) {
             const std::string rest = path.substr(10);
             const size_t sl = rest.find('/');
@@ -81,6 +102,13 @@ public:
             if (verb == "ready") {
                 if (r.state == "starting") return err(409, "wrong_state");
                 r.slot[you]->ready = j.get_bool("ready");
+                r.slot[you]->save = j.get_str("save");
+                const int o = you ^ 1;
+                if (r.slot[you]->ready && r.slot[o] && !r.slot[o]->save.empty() && !r.slot[you]->save.empty() &&
+                    r.slot[o]->save != r.slot[you]->save) {
+                    r.slot[you]->ready = false;
+                    return err(409, "save_differs");
+                }
                 if (r.slot[0] && r.slot[1] && r.slot[0]->ready && r.slot[1]->ready) {
                     r.state = "starting";
                     char b[40];
@@ -88,6 +116,7 @@ public:
                     r.nonce = b;
                     std::snprintf(b, sizeof b, "%032llx", 0xa1b2c3d4ull + counter);
                     r.sid = b;
+                    stubs[r.sid] = Stub{{r.slot[0]->pid, r.slot[1]->pid}, {}};
                 }
                 return {200, "{\"room\":" + room_json(r, you) + "}"};
             }

@@ -23,6 +23,8 @@ struct Player {
 bool Active();
 /// Opens the lobby flow at a home item (Lobby::Entry order, the hub's ActionKind::OpenLobby).
 void Open(int entry, const Player& player);
+/// After a "return" relaunch with JSTARS_LOBBY_REMATCH=<sid>: asks the server for a room with the same player (once).
+void OpenRematch(const Player& player);
 /// One hub input while Active().
 void Feed(Bridge::Input input);
 /// Once per drawn frame: time, HTTP answers, the flow's requests and the hand-off.
@@ -35,6 +37,8 @@ void Shutdown();
 bool Enhanced();
 bool ServerSet();
 bool QuickInBase();
+/// The launcher started this game (JSTARS_SESSION_DIR and JSTARS_LAUNCH_ID set): only then can a lobby hand off.
+bool Launcher();
 /// After a "return" relaunch: JSTARS_LOBBY_OPEN=1 opens the hub at the lobby home, and JSTARS_LOBBY_REASON (if any) is
 /// shown once in a dialog. True when the hub should open by itself.
 bool AutoOpen();

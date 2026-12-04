@@ -542,6 +542,8 @@ private:
     void StartGame(Session::NetplayProfile::Role role = Session::NetplayProfile::Role::Off,
                    const JStars::Online::Lobby::Handoff* lobby = nullptr);
     bool TakeLobbyHandoff(); // after a game exit: lobby_handoff.json -> relaunch (INGAME_LOBBY_DESIGN 1b)
+    void WatchHandoff();     // a game that wrote its hand-off but does not end is ended by PID (LOBBY_REVIEW F9)
+    void ClearStaleHandoffs();
     Session::NetplayProfile NetplayProfileFor(Session::NetplayProfile::Role role) const;
     void WatchGame();
     void PollLink();
@@ -592,6 +594,8 @@ private:
     // an online session: the launcher stays up (code, Connecting) until the match runs
     bool watching_ = false;
     bool stop_requested_ = false;
+    std::string launch_id_;     // JSTARS_LAUNCH_ID of the running game: its hand-off must name it (LOBBY_REVIEW F9)
+    double handoff_seen_ = 0.0; // when the running game's hand-off file appeared (0 = not yet)
     fs::path code_file_;
     std::vector<LogTail> log_tails_;
     Session::NetplayLog link_;
@@ -1245,6 +1249,9 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     session_since_ = fs::file_time_type::clock::now();
     code_file_ = session_dir_ / "join_code.txt";
     fs::remove(code_file_, ec);
+    fs::remove(session_dir_ / JStars::Online::Lobby::kHandoffFile, ec);
+    launch_id_ = RandomId();
+    handoff_seen_ = 0.0;
     Session::NetplayProfile profile = NetplayProfileFor(role);
     if (lobby_link) {
         // the lobby's room: no address and no join code; the connection ladder meets the other PC through the
@@ -1258,6 +1265,7 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
 
     SDL_Environment* env = SDL_CreateEnvironment(true);
     SDL_SetEnvironmentVariable(env, "JSTARS_SESSION_DIR", Utf8(session_dir_).c_str(), true);
+    SDL_SetEnvironmentVariable(env, JStars::Online::Lobby::kEnvLaunchId, launch_id_.c_str(), true);
     if (s.record_perf) {
         SDL_SetEnvironmentVariable(env, "JSTARS_PERF_FILE", Utf8(session_dir_ / "perf.csv").c_str(),
                                    true);
@@ -1308,8 +1316,9 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     } else {
         for (const char* k : {JStars::Online::Lobby::kEnvNonce, JStars::Online::Lobby::kEnvSid,
                               JStars::Online::Lobby::kEnvAutostart, JStars::Online::Lobby::kEnvLobbySession,
-                              JStars::Online::Lobby::kEnvLobbyRoom, JStars::Online::Lobby::kEnvLobbyPeer,
-                              JStars::Online::Lobby::kEnvLobbyOpen, JStars::Online::Lobby::kEnvLobbyReason}) {
+                              JStars::Online::Lobby::kEnvLobbyRoom, JStars::Online::Lobby::kEnvLobbyOpen,
+                              JStars::Online::Lobby::kEnvLobbyReason, JStars::Online::Lobby::kEnvLobbyRematch,
+                              "JSTARS_LOBBY_PEER"}) {
             netplay_env.emplace_back(k, std::string());
         }
     }
@@ -1408,6 +1417,7 @@ void App::WatchGame() {
         OnGameExit(code);
         return;
     }
+    WatchHandoff();
     PollLink();
 }
 
@@ -1418,12 +1428,52 @@ void App::WaitForGame() {
     }
     int code = 0;
     if (!SDL_WaitProcess(game_, false, &code)) {
+        WatchHandoff();
         SDL_Delay(100);
         return;
     }
     SDL_DestroyProcess(game_);
     game_ = nullptr;
     OnGameExit(code);
+}
+
+void App::WatchHandoff() {
+    namespace LB = JStars::Online::Lobby;
+    if (game_ == nullptr || stop_requested_) {
+        return;
+    }
+    if (handoff_seen_ == 0.0) {
+        std::error_code ec;
+        if (fs::exists(session_dir_ / LB::kHandoffFile, ec)) {
+            handoff_seen_ = Now();
+            LOG_INFO(Frontend, "jstars launcher: lobby hand-off written; waiting for the game to end");
+        }
+        return;
+    }
+    if (Now() - handoff_seen_ >= static_cast<double>(LB::kQuitGraceMs) / 1000.0) {
+        // shutdown hangs must not strand the player (the other side waits): end it by PID. The save write was
+        // already finished before the game wrote the file.
+        LOG_WARNING(Frontend, "jstars launcher: the game did not end {} s after its lobby hand-off; ending it",
+                    LB::kQuitGraceMs / 1000);
+        SDL_KillProcess(game_, true);
+        handoff_seen_ = Now() + 3600.0; // once
+    }
+}
+
+// Hand-off files left by a launcher that died between write and read: never read, removed at start (LOBBY_REVIEW F9).
+void App::ClearStaleHandoffs() {
+    std::error_code ec;
+    const fs::path sessions = user_ / "jstars" / "sessions";
+    for (auto it = fs::directory_iterator(sessions, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code e2;
+        fs::remove(it->path() / JStars::Online::Lobby::kHandoffFile, e2);
+    }
+}
+
+int64_t SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 bool App::TakeLobbyHandoff() {
@@ -1436,13 +1486,13 @@ bool App::TakeLobbyHandoff() {
     std::error_code ec;
     fs::remove(file, ec); // used once
     LB::Handoff h;
-    if (const std::string why = LB::parse_handoff(*text, &h); !why.empty()) {
+    if (const std::string why = LB::parse_handoff(*text, launch_id_, SteadyMs(), &h); !why.empty()) {
         LOG_ERROR(Frontend, "jstars launcher: lobby hand-off refused: {}", why);
         return false;
     }
     const LB::Mode mine = model_->GetSettings().mode == Mode::Mode::Enhanced ? LB::Mode::Enhanced : LB::Mode::Base;
     // The game is this same exe, so its build always matches; only the mode can differ.
-    if (const std::string why = LB::handoff_refusal(h, mine, {}); !why.empty()) {
+    if (const std::string why = LB::handoff_refusal(h, mine); !why.empty()) {
         LOG_ERROR(Frontend, "jstars launcher: lobby hand-off refused (mode)");
         model_->Notice(why);
         return false;
@@ -1467,7 +1517,8 @@ void App::OnGameExit(int code) {
     Session::Prune(user_ / "jstars" / "sessions", model_->GetSettings().keep_sessions);
     LOG_INFO(Frontend, "jstars launcher: game ended, exit {} ({} log files kept)",
              Session::ExitHex(session_.exit_code), logs);
-    if (code == 0 && !stop_requested_ && TakeLobbyHandoff()) {
+    // a fresh hand-off of this launch counts whatever the exit code (a crash in shutdown, or ended by PID above)
+    if (!stop_requested_ && TakeLobbyHandoff()) {
         return; // the next game of the lobby session is starting
     }
     SDL_InitSubSystem(SDL_INIT_GAMEPAD);
@@ -1596,6 +1647,7 @@ int App::Run(const char* argv0) {
     ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
     ImGui_ImplSDLRenderer3_Init(renderer_);
     Art::SetImageLoader(LoadSdlImage);
+    ClearStaleHandoffs();
 
     while (!quit_) {
         if (game_ != nullptr && !watching_) {

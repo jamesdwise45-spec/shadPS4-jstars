@@ -57,10 +57,12 @@ struct Availability {
     bool ok = true;
     const char* why = "";   // plain words when !ok (the home page's description for a greyed item)
 };
-// Whether a lobby home item can be used. server_set: a lobby server (signal_url) is configured.
-inline Availability available(Entry e, Mode m, bool server_set, bool quick_in_base = false)
+// Whether a lobby home item can be used. server_set: a lobby server (signal_url) is configured. launcher: the game was
+// started by the launcher (JSTARS_SESSION_DIR set), which carries out the relaunch (LOBBY_REVIEW F4/F9).
+inline Availability available(Entry e, Mode m, bool server_set, bool quick_in_base = false, bool launcher = true)
 {
     if (e == Entry::Recent) return {};
+    if (!launcher) return {false, "Start the game from the launcher to play online."};
     if (!server_set) return {false, "No lobby server is set. Choose one in the launcher's Online settings."};
     if (m == Mode::Base && (e == Entry::RoomList || (e == Entry::QuickMatch && !quick_in_base)))
         return {false, "Enhanced mode only. In Base mode, play with Create Room and Join by Code."};
@@ -78,16 +80,22 @@ struct FlowConfig {
     // The transport pushes room updates (a WebSocket to the room's Durable Object, planned by the traversal lane):
     // the heartbeat then only keeps the membership alive (kHeartbeatPushedMs) and push_room() brings the changes.
     bool pushed_updates = false;
+    bool launcher = true;        // started by the launcher (see available())
+    std::string save_digest;     // the netplay save digest sent with Ready (LOBBY_REVIEW F3; "" = not sent yet)
+    // The service answered "unavailable" (the platform's own 429 / 5xx page: the daily free quota) a short while ago: the
+    // online items say so at once instead of asking again (LOBBY_REVIEW F2; the glue keeps a 5 minute back-off).
+    bool service_closed = false;
 };
 
 // Timings (ms). Heartbeat (LOBBY_ROOMS_API v1.1): 10 s alone, 3-5 s with two members (the server refuses < 5 s / < 3 s).
 inline constexpr int64_t kHeartbeatAloneMs = 10000;
-inline constexpr int64_t kHeartbeatFullMs = 4000;
+inline constexpr int64_t kHeartbeatFullMs = 6000;   // LOBBY_REVIEW F7: not on the server's floor (jitter -> 429)
 inline constexpr int64_t kHeartbeatPushedMs = 20000;   // pushed updates: keep-alive only (the server drops at 30 s)
 inline constexpr int64_t kQuickPollMs = 3000;
 inline constexpr int64_t kListRefreshMs = 15000;
 inline constexpr int kHeartbeatMisses = 3;   // network failures in a row before "lost contact" (the server drops at 30 s)
 inline constexpr int kRoomNameMax = 24;      // characters
+inline constexpr int kNameMax = 16;          // characters of a player name on screen
 
 enum class OutKind : uint8_t { Http, Handoff, Close, Log };
 struct Out {
@@ -157,6 +165,8 @@ public:
     // ---- driving ---------------------------------------------------------------------------------------------------------
     // Opens the flow at a home item. Ignored (with a Close) when the item is not available.
     void open(Entry e);
+    // After a "return" relaunch whose session may be played again (LOBBY_REVIEW F11): back into a room with the same player.
+    void open_rematch(const std::string& sid);
     void input(In in);
     void tick(int64_t now_ms);
     // The answer to Http out `id`: HTTP status (0 = no answer) and body.
@@ -174,9 +184,11 @@ public:
     const Room& room() const { return room_; }
     bool in_room() const { return !token_.empty() && !room_.id.empty(); }
     int pending() const { return static_cast<int>(pending_.size()); }
+    // True once the service answered "out for a long time" (Err::Unavailable): the glue keeps the lobby closed for a while.
+    bool unavailable() const { return unavailable_; }
 
 private:
-    enum class Purpose : uint8_t { List, Create, Join, JoinCode, Heartbeat, Ready, Leave, Quick, QuickPoll, QuickCancel };
+    enum class Purpose : uint8_t { List, Create, Join, JoinCode, Heartbeat, Ready, Leave, Quick, QuickPoll, QuickCancel, Rematch };
     enum class Dlg : uint8_t { None, Error, ConfirmLeave, Privacy };
     enum class AfterOk : uint8_t { Stay, Close };
 
@@ -216,11 +228,18 @@ private:
     }
     void error(Err e, AfterOk after, const char* title = "Lobby")
     {
+        Reply r;
+        r.err = e;
+        error(r, after, title);
+    }
+    void error(const Reply& r, AfterOk after, const char* title = "Lobby")
+    {
         dlg_ = Dlg::Error, dlg_btn_ = 0, after_ok_ = after;
         dlg_title_ = title;
-        dlg_text_ = err_text(e);
+        dlg_text_ = reply_text(r);
         busy_.clear();
-        log("lobby_error", {{"err", err_key(e)}});
+        if (r.err == Err::Unavailable) unavailable_ = true;
+        log("lobby_error", {{"err", err_key(r.err)}});
     }
     void error_text(const std::string& text, AfterOk after, const char* title = "Lobby")
     {
@@ -257,7 +276,7 @@ private:
     {
         if (screen_ != Screen::Room || room_.state != RoomState::Starting || !room_.session.present) return;
         Handoff h;
-        if (!handoff_from_room(room_, cfg_.who.build, cfg_.signal_url, &h)) return;
+        if (!handoff_from_room(room_, cfg_.who.build, &h)) return;
         screen_ = Screen::Connecting;
         Out o;
         o.kind = OutKind::Handoff, o.handoff = h;
@@ -332,6 +351,7 @@ private:
     // quick
     std::string ticket_;
     int64_t next_poll_ = 0;
+    bool unavailable_ = false;
 };
 
 // ======================================================================================================================
@@ -342,9 +362,16 @@ inline void Flow::open(Entry e)
     dlg_ = Dlg::None;
     busy_.clear();
     focus_ = 0;
-    const Availability a = available(e, cfg_.who.mode, !cfg_.signal_url.empty(), cfg_.quick_in_base);
+    const Availability a = available(e, cfg_.who.mode, !cfg_.signal_url.empty(), cfg_.quick_in_base, cfg_.launcher);
     log("lobby_open", {{"entry", entry_label(e)}, {"mode", mode_key(cfg_.who.mode)}});
     if (!a.ok) { close(); return; }
+    if (cfg_.service_closed && e != Entry::Recent) {
+        screen_ = Screen::RoomList;   // an empty page under the dialog; OK closes the lobby
+        list_.clear();
+        list_loaded_ = true;
+        error(Err::Unavailable, AfterOk::Close, "J-Stars Online");
+        return;
+    }
     switch (e) {
     case Entry::RoomList: start_list(); break;
     case Entry::JoinCode:
@@ -365,6 +392,24 @@ inline void Flow::open(Entry e)
         break;
     case Entry::Recent: screen_ = Screen::Recent; break;
     }
+}
+
+inline void Flow::open_rematch(const std::string& sid)
+{
+    out_.clear();
+    dlg_ = Dlg::None;
+    focus_ = 0;
+    log("rematch_open");
+    if (!available(Entry::CreateRoom, cfg_.who.mode, !cfg_.signal_url.empty(), cfg_.quick_in_base, cfg_.launcher).ok ||
+        !is_hex(sid, 32)) {
+        close();
+        return;
+    }
+    screen_ = Screen::Room;
+    room_ = Room{};
+    token_.clear();
+    busy_ = "Getting back into a room with the same player...";
+    send(Purpose::Rematch, req_rematch(sid, cfg_.who));
 }
 
 inline void Flow::shutdown()
@@ -409,10 +454,11 @@ inline void Flow::reply(int id, int status, const std::string& body)
     const Purpose p = it->second;
     pending_.erase(it);
     const Reply r = parse(status, body);
+    if (r.err == Err::Unavailable) unavailable_ = true;
     switch (p) {
     case Purpose::List:
         if (screen_ != Screen::RoomList) return;
-        if (!r.ok()) { if (!list_loaded_) error(r.err, AfterOk::Stay); return; }
+        if (!r.ok()) { if (!list_loaded_) error(r, AfterOk::Stay); return; }
         list_ = r.rooms;
         list_loaded_ = true;
         focus_ = std::min(focus_, std::max(0, static_cast<int>(list_.size()) - 1));
@@ -420,9 +466,17 @@ inline void Flow::reply(int id, int status, const std::string& body)
     case Purpose::Create:
     case Purpose::Join:
     case Purpose::JoinCode:
+    case Purpose::Rematch:
         busy_.clear();
         if (!r.ok() || !r.has_room || r.token.empty()) {
-            const Err e = r.ok() ? Err::BadAnswer : r.err;
+            Reply e = r;
+            if (r.ok()) e.err = Err::BadAnswer;
+            if (p == Purpose::Rematch) {
+                if (e.err == Err::NotFound || e.err == Err::Expired)
+                    error_text("The other player is not coming back to this match. You are in the lobby.", AfterOk::Close, "Play again");
+                else error(e, AfterOk::Close, "Play again");
+                return;
+            }
             if (p == Purpose::Create) { error(e, AfterOk::Close, "Can't make a room"); return; }
             error(e, AfterOk::Stay, "Can't join");
             if (p == Purpose::Join && screen_ == Screen::RoomList) send(Purpose::List, req_list(cfg_.who.mode, cfg_.who.build));
@@ -437,7 +491,11 @@ inline void Flow::reply(int id, int status, const std::string& body)
     case Purpose::Heartbeat:
         if (screen_ != Screen::Room || !in_room()) return;
         if (r.ok() && r.has_room) { hb_misses_ = 0; update_room(r.room); return; }
-        if (r.err == Err::Network || r.err == Err::RateLimited || r.err == Err::BadAnswer) {
+        if (r.err == Err::RateLimited || (r.err == Err::Busy && r.retry_after_s > 0)) {   // not a miss: wait as asked (F7)
+            next_hb_ = now_ + std::max<int64_t>(hb_interval(room_), static_cast<int64_t>(r.retry_after_s) * 1000);
+            return;
+        }
+        if (r.err == Err::Network || r.err == Err::BadAnswer || r.err == Err::Unavailable || r.err == Err::Busy) {
             if (++hb_misses_ >= kHeartbeatMisses) {
                 token_.clear();
                 error_text("Lost contact with the lobby server. You have left the room.", AfterOk::Close, "Connection lost");
@@ -457,7 +515,15 @@ inline void Flow::reply(int id, int status, const std::string& body)
             error_text("This room has closed.", AfterOk::Close, "Room closed");
             return;
         }
-        error(r.err, AfterOk::Stay);
+        {
+            const int me = room_.you < 0 ? 0 : room_.you;
+            room_.slots[me].ready = false;   // the optimistic tick goes back
+        }
+        if (r.err == Err::WrongState) {     // the room started meanwhile (LOBBY_REVIEW F16): read it now
+            if (!waiting(Purpose::Heartbeat)) send(Purpose::Heartbeat, req_heartbeat(room_.id, token_));
+            return;
+        }
+        error(r, AfterOk::Stay, r.err == Err::SaveDiffers ? "Game data differs" : "Lobby");
         return;
     case Purpose::Quick:
     case Purpose::QuickPoll:
@@ -469,7 +535,9 @@ inline void Flow::reply(int id, int status, const std::string& body)
         }
         if (!r.ok()) {
             ticket_.clear();
-            error(r.err == Err::NotFound ? Err::Expired : r.err, AfterOk::Close, "Quick Match");
+            Reply e = r;
+            if (e.err == Err::NotFound) e.err = Err::Expired;
+            error(e, AfterOk::Close, "Quick Match");
             return;
         }
         if (r.has_room) {
@@ -526,7 +594,7 @@ inline void Flow::room_input(In in)
             const int me = room_.you < 0 ? 0 : room_.you;
             const bool ready = !room_.slots[me].ready;
             room_.slots[me].ready = ready;   // shown at once; the answer corrects it
-            send(Purpose::Ready, req_ready(room_.id, token_, ready));
+            send(Purpose::Ready, req_ready(room_.id, token_, ready, cfg_.save_digest));
             log("room_ready", {{"room", room_.id}, {"ready", ready ? "1" : "0"}});
         }
         return;
@@ -633,7 +701,7 @@ inline FlowView Flow::view() const
         for (int i = 0; i < static_cast<int>(list_.size()); i++) {
             const Room& r = list_[i];
             Row row;
-            row.label = r.name.empty() ? std::string("Room") : r.name;
+            row.label = display_name(r.name, kRoomNameMax, "Room");
             std::string val = r.region.empty() ? std::string() : r.region + "   ";
             val += mode_name(r.mode);
             val += r.state == RoomState::Open ? "   " + std::to_string(r.players()) + "/2" : "   Full";
@@ -656,18 +724,22 @@ inline FlowView Flow::view() const
         break;
     case Screen::Room: {
         v.key = "lobby_room";
-        v.title = room_.name.empty() ? std::string("Room") : room_.name;
+        v.title = display_name(room_.name, kRoomNameMax, "Room");
         if (!room_.code.empty()) v.status = "Code " + room_.code + "   " + mode_name(room_.mode);
         const bool two = room_.players() == 2;
         if (in_room())
             v.body = two ? "Both players press Ready to start. The game restarts into the online match."
                          : "Waiting for a player. Give your friend the code " + room_.code + ".";
+        // The name in the label column, the state in the value column: a name can never pass for a state (LOBBY_REVIEW F8).
         for (int s = 0; s < 2; s++) {
             Row row;
-            row.label = s == 0 ? "Player 1" : "Player 2";
             const Slot& sl = room_.slots[s];
-            if (!sl.present) row.value = "Waiting for a player...";
-            else row.value = sl.name + (s == room_.you ? " (you)" : "") + (sl.ready ? "   Ready" : "   Not ready");
+            if (!sl.present) {
+                row.label = "Waiting for a player...";
+            } else {
+                row.label = display_name(sl.name, kNameMax, "Player");
+                row.value = std::string(s == room_.you ? "You, " : "") + (sl.ready ? "Ready" : "Not ready");
+            }
             row.enabled = false;
             v.rows.push_back(std::move(row));
         }
@@ -689,15 +761,13 @@ inline FlowView Flow::view() const
         v.title = "Recent Players";
         if (!cfg_.recent_on) v.body = "Recent Players is off. Turn it on in Online Settings to keep the names of players you meet.";
         else if (cfg_.recent.empty()) v.body = "No players yet. Players you meet online show here.";
-        for (const auto& r : cfg_.recent) v.rows.push_back(Row{r.name, r.when + "   " + r.mode, false, false});
+        for (const auto& r : cfg_.recent) v.rows.push_back(Row{display_name(r.name, kNameMax, "Player"), r.when + "   " + r.mode, false, false});
         v.help = "Circle: back.";
         break;
     case Screen::Connecting: {
         v.key = "lobby_connecting";
         v.title = "Connecting";
-        const int other = room_.you == 0 ? 1 : 0;
-        const std::string who = room_.slots[other].present ? room_.slots[other].name : std::string("the other player");
-        v.connecting = "Starting the online match with " + who + "...";
+        v.connecting = "Starting the online match...";
         break;
     }
     default: break;

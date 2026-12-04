@@ -162,6 +162,10 @@ int main(int argc, char** argv) {
         CHECK(lob.signal_url == "https://meet.example.workers.dev" && lob.install_id.size() == 32, "lobby keys read");
         const Settings lob_bad = ParseSettings(R"({"signal_url":"http://example.com","install_id":"XYZ"})");
         CHECK(lob_bad.signal_url.empty() && lob_bad.install_id.empty(), "plain http / bad id refused");
+        CHECK(ParseSettings(R"({"signal_url":"http://127.0.0.1.evil.example"})").signal_url.empty(),
+              "a look-alike of the local test Worker is refused");
+        CHECK(ParseSettings(R"({"signal_url":"http://127.0.0.1:8787"})").signal_url == "http://127.0.0.1:8787",
+              "the local test Worker is kept");
         const Settings lob_back = ParseSettings(DumpSettings(lob, ps));
         CHECK(lob_back.signal_url == lob.signal_url && lob_back.install_id == lob.install_id, "lobby keys round trip");
     }

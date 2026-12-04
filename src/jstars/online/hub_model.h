@@ -76,6 +76,7 @@ namespace JStars::Online::Hub {
     X(DescJoinByCode, "Join a friend's room with its code.")                                                                           \
     X(ItemRecentPlayers, "Recent Players")                                                                                             \
     X(DescRecentPlayers, "The players you met lately.")                                                                                \
+    X(DescLobbyNoLauncher, "Start the game from the launcher to play online.")                                                         \
     X(DescLobbyNoServer, "No lobby server is set. Choose one in the launcher's Online settings.")                                      \
     X(DescLobbyEnhanced, "Enhanced mode only. In Base mode, play with Create Room and Join by Code.")                                  \
     X(ValEnhancedOnly, "Enhanced only")                                                                                                \
@@ -291,6 +292,7 @@ struct Config {
     bool lobby_enhanced = true;
     bool lobby_server = true;
     bool lobby_quick_in_base = false;
+    bool lobby_launcher = true;   // the launcher started the game (it carries out the linked relaunch, LOBBY_REVIEW F9)
 };
 
 // ---- the view the renderer reads -------------------------------------------------------------------------------------------------
@@ -454,7 +456,7 @@ public:
         : hooks_(std::move(c.hooks)), soon_focusable_(c.soon_focusable), online_(c.online), saved_(c.saved), work_(c.saved),
           profiles_(std::move(c.profiles)), bindings_(c.bindings), pads_(c.pads_connected), build_(std::move(c.build)),
           status_(std::move(c.server_status)), lobby_enhanced_(c.lobby_enhanced), lobby_server_(c.lobby_server),
-          lobby_quick_base_(c.lobby_quick_in_base)
+          lobby_quick_base_(c.lobby_quick_in_base), lobby_launcher_(c.lobby_launcher)
     {
         page_ = online_ ? Page::Play : Page::OnlineOff;
         page_focus_.fill(ItemId::None);
@@ -553,7 +555,7 @@ private:
     std::array<std::string, kPads> bindings_{};
     uint8_t pads_ = 1;
     std::string build_, status_;
-    bool lobby_enhanced_ = true, lobby_server_ = true, lobby_quick_base_ = false;
+    bool lobby_enhanced_ = true, lobby_server_ = true, lobby_quick_base_ = false, lobby_launcher_ = true;
 
     Page page_ = Page::OnlineOff;
     Page settings_ret_ = Page::OnlineOff, create_ret_ = Page::Profile, whos_ret_ = Page::Profile;
@@ -590,7 +592,8 @@ inline std::vector<Model::Item> Model::items() const
         break;
     case Page::Play: {   // the lobby home
         auto lobby = [&](ItemId id, Text label, Text desc, bool needs_server, bool enhanced_only) {
-            if (needs_server && !lobby_server_) add(id, label, Text::DescLobbyNoServer, false);
+            if (needs_server && !lobby_launcher_) add(id, label, Text::DescLobbyNoLauncher, false);
+            else if (needs_server && !lobby_server_) add(id, label, Text::DescLobbyNoServer, false);
             else if (enhanced_only && !lobby_enhanced_) add(id, label, Text::DescLobbyEnhanced, false, false, Text::ValEnhancedOnly);
             else add(id, label, desc);
         };
