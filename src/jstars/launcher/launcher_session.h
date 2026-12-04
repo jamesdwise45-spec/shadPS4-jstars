@@ -91,6 +91,12 @@ struct NetplayProfile {
 /// with (launcher_app.cpp, NetplayProfileFor).
 NetplayProfile TestNetplayDefaults();
 
+/// The resim window for a match: a JSTARS_NETPLAY_WINDOW value the launcher itself was started with
+/// (`env`, may be null) wins over `profile_window`, clamped to 0..24 like the game; unset, empty or
+/// not a number keeps `profile_window`. 0 = lockstep only (resim off). The window is part of the
+/// handshake's match settings, so both PCs must start their launchers with the same value.
+int WindowOverride(const char* env, int profile_window);
+
 /// The child environment for the game: (name, value) pairs; an empty value means "unset it", so a
 /// profile with Role::Off clears every netplay variable (online stays off unless Host or Join was
 /// chosen).

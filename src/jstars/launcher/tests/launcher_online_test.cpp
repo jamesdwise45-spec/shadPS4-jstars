@@ -122,6 +122,25 @@ int main(int argc, char** argv) {
               "both sides get the same match settings");
     }
 
+    // ---- a JSTARS_NETPLAY_WINDOW the launcher was started with wins over the profile -------------
+    {
+        CHECK(S::WindowOverride(nullptr, 8) == 8 && S::WindowOverride("", 8) == 8 &&
+                  S::WindowOverride("x", 8) == 8,
+              "unset, empty or not a number keeps the profile window");
+        CHECK(S::WindowOverride("0", 8) == 0, "0 = lockstep only");
+        CHECK(S::WindowOverride("4", 8) == 4 && S::WindowOverride("99", 8) == 24 &&
+                  S::WindowOverride("-3", 8) == 0,
+              "a number wins, clamped to 0..24");
+        S::NetplayProfile p = S::TestNetplayDefaults();
+        p.window = S::WindowOverride("0", p.window);
+        p.role = S::NetplayProfile::Role::Host;
+        auto h = EnvMap(p);
+        p.role = S::NetplayProfile::Role::Join;
+        auto j = EnvMap(p);
+        CHECK(h["JSTARS_NETPLAY_WINDOW"] == "0" && j["JSTARS_NETPLAY_WINDOW"] == "0",
+              "window 0 reaches both copies");
+    }
+
     // ---- the host's address -----------------------------------------------------------------------
     {
         CHECK(S::IsIpv4("1.2.3.4") && S::IsIpv4("255.255.255.255") && !S::IsIpv4("256.1.1.1") &&

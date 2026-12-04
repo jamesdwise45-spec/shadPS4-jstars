@@ -1092,11 +1092,12 @@ void App::StartDoctor() {
 
 Session::NetplayProfile App::NetplayProfileFor(Session::NetplayProfile::Role role) const {
     // The tester profile (netplay_profile.h): the same match settings on both PCs and the built-in fight-state
-    // list. A JSTARS_FIGHTSTATE the launcher itself was started with still wins (developer runs).
+    // list. A JSTARS_FIGHTSTATE or JSTARS_NETPLAY_WINDOW the launcher itself was started with still wins
+    // (developer runs; the window is in the handshake digest, so both PCs need the same value).
     const JStars::Net::Profile::Settings t = JStars::Net::Profile::Tester();
     Session::NetplayProfile p = Session::TestNetplayDefaults();
     p.role = role;
-    p.window = t.window;
+    p.window = Session::WindowOverride(std::getenv("JSTARS_NETPLAY_WINDOW"), t.window);
     p.det_time = t.det_time;
     p.load_sync = t.load_sync;
     p.epoch_s = t.epoch_s;
