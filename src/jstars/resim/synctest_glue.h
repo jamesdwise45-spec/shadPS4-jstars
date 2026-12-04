@@ -36,6 +36,8 @@ class SymbolsResolver;
 // stackcheck=0|1|2: compare each parked thread's stack above its wait at the rewind with the
 // window start (0 off, 1 log differences, the default, 2 refuse the rewind on a difference,
 // 3 save the guest part of each parked stack at the window start and put it back at the rewind).
+// dettime=1: the main thread's process time and TSC come from the frame clock (det_time.h), and the
+// clock is put back with the memory at the rewind, so the replay reads the same times.
 // More options: chunk=<bytes> (engine chunk size), detail=0 (no per-4 KiB first-pass digests;
 // with them on, a mismatch also logs the region offset, guest address and both values of the
 // first differing 8-byte word of up to four differing blocks).

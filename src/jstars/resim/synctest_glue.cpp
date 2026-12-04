@@ -27,6 +27,7 @@
 
 #include "common/logging/log.h"
 #include "common/singleton.h"
+#include "jstars/net/det_time.h"
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/threads/thread_state.h"
 #include "core/libraries/libs.h"
@@ -71,6 +72,10 @@ struct Options {
     bool gpu_other = false;  // gpuw=1: also put back pages the GPU thread wrote first
     u64 gpu_max_mb = 1024;   // gpumax=<MiB>: pre-image store; a window that needs more is refused
     u64 gpu_idle_ms = 200;   // gpuidle=<ms>: wait for the GPU queues to drain before the rewind
+    // ignore=<region>+<offset>;...: 4 KiB blocks the replay check may differ in (still rewound),
+    // for values other threads keep on real time (diagnostic clocks, vblank counters).
+    std::vector<std::pair<std::string, u64>> ignore;
+    bool dettime = false; // frame-derived main-thread clock, rewound with the window (det_time.h)
     std::string regions_path;
 };
 
@@ -164,6 +169,8 @@ struct State {
     };
     std::vector<SavedStack> stack_copy; // stackcheck=3: guest part of each parked stack at the window start
     u64 stacks_restored = 0, stack_restore_refused = 0;
+    u64 ignored_frames = 0; // replay frames that differed only in ignore= blocks
+    Net::DetTime::MainState det_at_start{}; // dettime=1: the clock at the window start
     std::string stack_note;                      // threads whose stack differs at the rewind
     u64 park_refused = 0, site_refused = 0, kobj_refused = 0, raced = 0, stack_diffs = 0;
     u64 refusal_logs = 0;
@@ -210,6 +217,18 @@ Options ParseOptions() {
             o.depth = std::clamp<u64>(n, 1, 12);
         } else if (k == "start") {
             o.start = n;
+        } else if (k == "ignore") {
+            std::stringstream is(item.substr(eq + 1));
+            std::string one;
+            while (std::getline(is, one, ';')) {
+                const auto plus = one.rfind('+');
+                if (plus != std::string::npos && plus > 0) {
+                    o.ignore.emplace_back(one.substr(0, plus),
+                                          std::strtoull(one.c_str() + plus + 1, nullptr, 0) & ~0xfffull);
+                }
+            }
+        } else if (k == "dettime") {
+            o.dettime = n != 0;
         } else if (k == "windows") {
             o.max_windows = n;
         } else if (k == "chunk") {
@@ -979,6 +998,38 @@ void DetailAtRewind(State& s) {
 
 // Compares the live (replayed) frame k with the first pass block by block. Returns the first
 // location ("<region>+<off> (guest <addr>)") and logs up to four differing words.
+bool Ignored(const State& s, const std::string& region, u64 offset) {
+    for (const auto& [name, off] : s.opt.ignore) {
+        if (name == region && off == (offset & ~0xfffull)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// With ignore= set: true when every 4 KiB block that differs from the first pass at frame k is an
+// ignored one (needs the detail digests).
+bool OnlyIgnoredDiffer(State& s, u32 k) {
+    if (s.opt.ignore.empty() || !s.opt.detail || k >= s.detail.pass1.size()) {
+        return false;
+    }
+    Detail& d = s.detail;
+    Snapshot::DigestMemory(s.regions, Detail::kBlock, d.pool.get(), &d.digest);
+    const auto& want = d.pass1[k];
+    const auto& regs = s.regions.Regions();
+    bool any = false;
+    for (u64 b = 0; b < d.digest.block_hash.size() && b < want.size(); ++b) {
+        if (d.digest.block_hash[b] != want[b]) {
+            const auto& blk = d.digest.blocks[b];
+            if (!Ignored(s, regs[blk.region].name, blk.offset)) {
+                return false;
+            }
+            any = true;
+        }
+    }
+    return any;
+}
+
 std::string DetailReport(State& s, u32 k) {
     if (!s.opt.detail || k >= s.detail.pass1.size()) {
         return {};
@@ -990,7 +1041,8 @@ std::string DetailReport(State& s, u32 k) {
     std::vector<u64> diff;
     std::vector<u64> per_region(regs.size(), 0);
     for (u64 b = 0; b < d.digest.block_hash.size() && b < want.size(); ++b) {
-        if (d.digest.block_hash[b] != want[b]) {
+        if (d.digest.block_hash[b] != want[b] &&
+            !Ignored(s, regs[d.digest.blocks[b].region].name, d.digest.blocks[b].offset)) {
             diff.push_back(b);
             ++per_region[d.digest.blocks[b].region];
         }
@@ -1176,6 +1228,14 @@ void EndWindow(State& s) {
                  "jstars synctest: {} windows, {} passed, {} failed, {} refused, {} not rewound "
                  "(other threads write the regions)",
                  s.windows, s.passed, s.failed, s.refused, s.unsafe);
+        if (s.opt.dettime) {
+            LOG_INFO(Lib_Pad, "jstars synctest: dettime: {} main-thread time reads answered from the frame clock",
+                     Net::DetTime::DeterministicReads());
+        }
+        if (!s.opt.ignore.empty()) {
+            LOG_INFO(Lib_Pad, "jstars synctest: ignore: {} blocks listed; {} replay frames differed only in them",
+                     s.opt.ignore.size(), s.ignored_frames);
+        }
         if (s.opt.quiesce) {
             LOG_INFO(Lib_Pad,
                      "jstars synctest: parking: {} refusals for a thread not parked in time, {} "
@@ -1201,6 +1261,9 @@ void EndWindow(State& s) {
 // Runs at a frame boundary, after the real pad read.
 void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
     ++s.frame;
+    if (s.opt.dettime) {
+        Net::DetTime::OnBoundary(s.frame);
+    }
     if (s.frame == 1 || s.frame % 1800 == 0) {
         LOG_INFO(Lib_Pad, "jstars synctest: boundary frame {} (phase {})", s.frame,
                  static_cast<int>(s.phase));
@@ -1265,6 +1328,9 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
                                    s.session.Workers().WorkerCount(), s.opt.park_ms));
         s.first_save_logged = true;
         s.window_start = s.frame;
+        if (s.opt.dettime) {
+            s.det_at_start = Net::DetTime::SaveMain();
+        }
         s.window_foreign.clear();
         s.probes = 0;
         s.pass1.assign(1, FrameRecord{res.checksum,
@@ -1364,6 +1430,9 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
                                 Snapshot::StatusName(ls),
                                 rs == Status::Ok ? "" : " - RESUME REFUSED, stopping the test"));
             s.frame = s.window_start;
+            if (s.opt.dettime) {
+                Net::DetTime::RestoreMain(s.det_at_start);
+            }
             if (rs != Status::Ok) {
                 s.phase = Phase::Off;
                 return;
@@ -1394,6 +1463,9 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
         }
         // The guest continues from the window start's pad read: give it that read's data.
         s.frame = s.window_start;
+        if (s.opt.dettime) {
+            Net::DetTime::RestoreMain(s.det_at_start);
+        }
         s.replay_read = 0;
         auto& first = s.pass1.front();
         if (!first.reads.empty()) {
@@ -1406,6 +1478,14 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
     case Phase::Replay: {
         s.replay_read = 0;
         const u64 k = s.frame - s.window_start;
+        // The boundary read itself: give the guest the first pass's data before hashing (the real
+        // read just wrote this moment's pad sample, timestamp included, into the guest's buffer;
+        // the first pass hashed the sample it recorded).
+        if (k < s.pass1.size() && !s.pass1[k].reads.empty() && !ReplayRead(s, f)) {
+            Fail(s, "frame " + std::to_string(s.frame) + " read the pad through another import");
+            EndWindow(s);
+            return;
+        }
         Snapshot::SaveResult res;
         const Status st = s.session.Save(s.frame, &res, &f->ctx);
         ParkedScope parked(s); // the mismatch detail reads the memory the save hashed
@@ -1416,7 +1496,9 @@ void OnBoundary(State& s, Snapshot::BoundaryFrame* f) {
             return;
         }
         const auto& want = s.pass1[k];
-        if (res.checksum != want.checksum) {
+        if (res.checksum != want.checksum && OnlyIgnoredDiffer(s, static_cast<u32>(k))) {
+            ++s.ignored_frames;
+        } else if (res.checksum != want.checksum) {
             std::string which;
             for (u32 i = 0; i < res.region_count && i < want.regions.size(); ++i) {
                 if (res.region_hashes[i] != want.regions[i]) {
@@ -1485,6 +1567,9 @@ bool Enabled() {
     static const bool on = [] {
         auto& s = Get();
         s.opt = ParseOptions();
+        if (s.opt.on && s.opt.dettime) {
+            Net::DetTime::Configure(true, Net::DetTime::kDefaultPeriodUs, Net::DetTime::kDefaultBaseUs);
+        }
         return s.opt.on;
     }();
     return on;
