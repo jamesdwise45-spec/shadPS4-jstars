@@ -470,7 +470,12 @@ public:
     // receive match traffic yet: the helper is asked for at once (AllowFirewall, no question of ours; Windows' UAC prompt
     // is the only one); refused: once more at the next lobby entry that looks for a match, then quiet. `blocked` = a block
     // rule names the game: Try anyway (focused) / Back at a lobby entry.
-    Action set_firewall(bool due, bool blocked);
+    // asked_before: prompts already shown for this exe path in earlier processes (the caller keeps it on disk, BRANCH_REVIEW
+    // 1): at most kFirewallAsks in all, ever, per path. auto_ok = false (a return relaunch, the hub opened by itself): no
+    // prompt on open; a match-looking lobby entry may still ask while fewer than kFirewallAsks were shown.
+    Action set_firewall(bool due, bool blocked, int asked_before = 0, bool auto_ok = true);
+    static constexpr int kFirewallAsks = 2;
+    int firewall_asks() const { return fw_tries_; }   // prompts shown for this path, this one included (to keep on disk)
     void firewall_result(bool ok);
     bool firewall_due() const { return fw_due_; }
     void save_result(bool ok, const std::string& reason = {});
@@ -1067,7 +1072,7 @@ inline Action Model::open_lobby(int entry)
     const bool match = entry != static_cast<int>(ItemId::RecentPlayers) - static_cast<int>(ItemId::QuickMatch);
     if (match && fw_blocked_) { fw_lobby_ = entry; open_dialog(Dialog::FirewallBlocked, 0); return a; }
     a.lobby = entry;
-    if (match && fw_due_ && !fw_running_ && fw_tries_ == 1) {
+    if (match && fw_due_ && !fw_running_ && fw_tries_ < kFirewallAsks) {
         fw_tries_++, fw_running_ = true;
         a.kind = ActionKind::AllowFirewall;
         return a;
@@ -1076,11 +1081,12 @@ inline Action Model::open_lobby(int entry)
     return a;
 }
 
-inline Action Model::set_firewall(bool due, bool blocked)
+inline Action Model::set_firewall(bool due, bool blocked, int asked_before, bool auto_ok)
 {
     Action a;
     fw_due_ = due && !blocked, fw_blocked_ = blocked;
-    if (fw_due_ && !fw_running_ && fw_tries_ == 0) {   // the first time the hub opens: straight to the helper
+    fw_tries_ = std::max(fw_tries_, std::min(asked_before, kFirewallAsks));
+    if (fw_due_ && !fw_running_ && fw_tries_ == 0 && auto_ok) {   // the first time the hub opens: straight to the helper
         fw_tries_++, fw_running_ = true;
         a.kind = ActionKind::AllowFirewall, a.lobby = -1;
     }

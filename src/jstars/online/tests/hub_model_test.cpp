@@ -195,6 +195,34 @@ int main(int, char**)
         k.input(Input::Cross);
         CHECK(k.view().keyboard.open);
         CHECK(k.set_firewall(true, false).kind == ActionKind::AllowFirewall && k.view().keyboard.open);
+        // kept across processes (BRANCH_REVIEW 1): one shown before -> no prompt on open, one retry at a match-looking entry
+        Model p1 = online_model();
+        CHECK(p1.set_firewall(true, false, 1).kind == ActionKind::None && p1.view().message == Text::None);
+        focus_to(p1, ItemId::QuickMatch);
+        a = p1.input(Input::Cross);
+        CHECK(a.kind == ActionKind::AllowFirewall && a.lobby == 0 && p1.firewall_asks() == 2);
+        p1.firewall_result(false);
+        CHECK(p1.input(Input::Cross).kind == ActionKind::OpenLobby);   // then quiet
+        // two shown before: never again for this path
+        Model p2 = online_model();
+        CHECK(p2.set_firewall(true, false, 2).kind == ActionKind::None);
+        for (int i = 0; i < 3; i++) CHECK(p2.input(Input::Cross).kind == ActionKind::OpenLobby);
+        // a return relaunch (the hub opened by itself after a match): never a prompt on open; the entry may still ask
+        Model rr = online_model();
+        CHECK(rr.set_firewall(true, false, 0, false).kind == ActionKind::None && rr.view().message == Text::None);
+        CHECK(rr.set_firewall(true, false, 0, false).kind == ActionKind::None);
+        focus_to(rr, ItemId::RecentPlayers);
+        CHECK(rr.input(Input::Cross).kind == ActionKind::OpenLobby);
+        focus_to(rr, ItemId::CreateRoom);
+        a = rr.input(Input::Cross);
+        CHECK(a.kind == ActionKind::AllowFirewall && rr.firewall_asks() == 1);
+        rr.firewall_result(false);
+        CHECK(rr.input(Input::Cross).kind == ActionKind::AllowFirewall && rr.firewall_asks() == 2);   // the one retry
+        rr.firewall_result(false);
+        CHECK(rr.input(Input::Cross).kind == ActionKind::OpenLobby);
+        // the count the caller keeps: 1 after the open-time prompt
+        Model c1 = online_model();
+        CHECK(c1.set_firewall(true, false, 0, true).kind == ActionKind::AllowFirewall && c1.firewall_asks() == 1);
         // a block rule: one message at a match-looking lobby entry, Try anyway focused (goes on), Back stays; the rule is never touched
         Model b = online_model();
         CHECK(b.set_firewall(true, true).kind == ActionKind::None);

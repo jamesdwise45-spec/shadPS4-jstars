@@ -757,7 +757,7 @@ void App::LoadState(const char* argv0) {
     model_ = std::make_unique<Model>(s, c);
     online_available_ = c.online_available;
     if (c.online_available && c.ladder) {
-        firewall_check_ = std::async(std::launch::async, [] { return !Firewall::RuleExists(); });
+        firewall_check_ = std::async(std::launch::async, [] { return !Firewall::RuleExists(Firewall::SelfExe()); });
     }
     if (folder_gone) {
         model_->Notice("The game folder chosen before can't be found. Choose it again.");

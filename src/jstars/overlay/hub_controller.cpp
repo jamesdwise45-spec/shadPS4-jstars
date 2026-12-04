@@ -30,12 +30,16 @@ namespace fs = std::filesystem;
 
 constexpr const char* kSavedFile = "online.json";
 constexpr int kSavedVersion = 1;
+// The firewall prompts already shown for this exe path (BRANCH_REVIEW 1): {"path": NormalPath, "asks": n}. Another path
+// (a new build in a new folder) starts again at 0.
+constexpr const char* kFirewallAskedFile = "firewall_asked.json";
 
 // Windows Firewall (launcher/firewall.h): the status read when the hub first opens, and the elevated helper after Allow.
 // Both run on detached threads holding only shared copies; Poll() picks the answers up on the render thread.
 struct FwCheck {
     std::mutex m;
     bool done = false, due = false, blocked = false;
+    int asked = 0; // prompts shown for this path before (kFirewallAskedFile)
 };
 struct FwAdd {
     std::mutex m;
@@ -161,6 +165,15 @@ void Handle(const Hub::Action& a) {
         }
         auto add = std::make_shared<FwAdd>();
         s.fw_add = add;
+        {
+            // kept before the prompt shows, so a game that ends meanwhile still counts it
+            const nlohmann::json j = {{"path", Launcher::Firewall::Utf8(Launcher::Firewall::NormalPath(
+                                                   Launcher::Firewall::SelfExe()))},
+                                      {"asks", s.model->firewall_asks()}};
+            std::error_code ec;
+            fs::create_directories(Root(), ec);
+            Profile::WriteFileAtomic(Root() / kFirewallAskedFile, j.dump() + "\n");
+        }
         if (a.lobby >= 0) {
             LobbyController::Open(a.lobby, LobbyPlayer());
         }
@@ -300,13 +313,26 @@ void Init() {
     std::thread([check] {
         namespace FW = Launcher::Firewall;
         const FW::Status st = FW::QueryWithin(FW::SelfExe(), 20000);
+        int asked = 0;
+        try {
+            std::ifstream in(Root() / kFirewallAskedFile);
+            if (in) {
+                const auto j = nlohmann::json::parse(in);
+                if (j.value("path", std::string{}) == FW::Utf8(FW::NormalPath(FW::SelfExe()))) {
+                    asked = std::clamp(j.value("asks", 0), 0, 99);
+                }
+            }
+        } catch (const std::exception&) {
+            asked = 0;
+        }
         // a rule must name this exe's own path (Query matches it): a new build in a new folder is due again (A11);
         // only when the query could not run, the rule's name stands in
-        const bool rule = st.known ? st.rule : FW::RuleExists();
+        const bool rule = st.known ? st.rule : FW::RuleExists(FW::SelfExe());
         std::scoped_lock lock{check->m};
         check->blocked = st.known && st.enabled && st.blocked;
         // due: no rule names this exe yet and Windows would stop the traffic
         check->due = !rule && !check->blocked && !(st.known && !st.enabled);
+        check->asked = asked;
         check->done = true;
     }).detach();
 }
@@ -326,15 +352,19 @@ void Poll() {
     auto& s = Get();
     if (s.fw_check) {
         bool done = false, due = false, blocked = false;
+        int asked = 0;
         {
             std::scoped_lock lock{s.fw_check->m};
-            done = s.fw_check->done, due = s.fw_check->due, blocked = s.fw_check->blocked;
+            done = s.fw_check->done, due = s.fw_check->due, blocked = s.fw_check->blocked, asked = s.fw_check->asked;
         }
         if (done) {
             s.fw_check.reset();
-            LOG_INFO(Lib_Pad, "jstars hub: firewall: rule {}{}", due ? "due" : "not due",
-                     blocked ? " (a block rule names the game)" : "");
-            Handle(s.model->set_firewall(due, blocked));
+            // a return relaunch (the hub opened by itself after a match): never a prompt on open (BRANCH_REVIEW 1)
+            const char* ret = std::getenv("JSTARS_LOBBY_OPEN");
+            const bool auto_ok = ret == nullptr || ret[0] != '1';
+            LOG_INFO(Lib_Pad, "jstars hub: firewall: rule {}{}, asked {} time(s) before{}", due ? "due" : "not due",
+                     blocked ? " (a block rule names the game)" : "", asked, auto_ok ? "" : ", return relaunch");
+            Handle(s.model->set_firewall(due, blocked, asked, auto_ok));
         }
     }
     if (s.fw_add) {
