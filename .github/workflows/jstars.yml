@@ -107,14 +107,18 @@ jobs:
           $fork = $env:GITHUB_WORKSPACE
           $tools = Join-Path $fork 'tools-repo\tools'
           $std = @('-Fork', $fork, '-VcVars', $env:VCVARS, '-Temp', $t)
+          # AddressSanitizer runs locally only: on the hosted runners every sanitized program stops at load with
+          # 0xC0000139 (an ASan runtime DLL entry point not found) although clang's runtime folder is first on PATH
+          # (runs 47370725338 ... 47432230210). The suites with an ASan phase skip it here.
+          $san = @('-NoSanitize')
           $suites = @(
-            @{ s = 'netplay\Test-Netcore.ps1';        a = $std },
-            @{ s = 'netplay\Test-Net.ps1';            a = $std },
+            @{ s = 'netplay\Test-Netcore.ps1';        a = $std + $san },
+            @{ s = 'netplay\Test-Net.ps1';            a = $std + $san },
             @{ s = 'netplay\Test-Netplay.ps1';        a = $std },
             @{ s = 'netplay\Test-Snapshot.ps1';       a = $std },
-            @{ s = 'netplay\Test-Resim.ps1';          a = $std },
-            @{ s = 'netplay\Test-PresentGate.ps1';    a = $std },
-            @{ s = 'launcher\Test-Launcher.ps1';      a = $std + @('-BuildDir', (Join-Path $fork 'Build\dev')) },
+            @{ s = 'netplay\Test-Resim.ps1';          a = $std + $san },
+            @{ s = 'netplay\Test-PresentGate.ps1';    a = $std + $san },
+            @{ s = 'launcher\Test-Launcher.ps1';      a = $std + $san + @('-BuildDir', (Join-Path $fork 'Build\dev')) },
             @{ s = 'online\Test-Online.ps1';          a = $std },
             @{ s = 'profile\Test-Profile.ps1';        a = $std },
             @{ s = 'ghost\Test-Ghost.ps1';            a = $std },
