@@ -123,12 +123,21 @@ inline constexpr int64_t kHeartbeatFullMs = 6000;   // LOBBY_REVIEW F7: not on t
 inline constexpr int64_t kHeartbeatPushedMs = 20000;   // pushed updates: keep-alive only (the server drops at 30 s)
 inline constexpr int64_t kQuickPollMs = 3000;
 inline constexpr int64_t kListRefreshMs = 15000;
-inline constexpr int64_t kRematchPeekMs = 3000;       // the Rematch offer asks whether the other player asked already
+inline constexpr int64_t kRematchPeekMs = 3000;       // the match-ended dialog's first peek interval (did the other ask?)
+inline constexpr int64_t kRematchOfferPeekMaxMs = 300000;   // ... it stops asking after this (the dialog stays)
 // The previous joiner never makes the rematch room (the Worker gives slot 0, the host's place, to whoever asks first):
 // it peeks until the previous host's room exists, then asks and so joins it. Roles stay as they were whatever the
 // timing (lobby pair 20261204-163914: a 1.5 s head start on the joiner's own clock lost to a host that booted later).
-inline constexpr int64_t kRematchWaitPeekMs = 2000;   // the joiner's peek interval while it waits for the host's room
-inline constexpr int64_t kRematchWaitMs = 300000;     // ... at most this long (the Worker's rematch stub lifetime)
+inline constexpr int64_t kRematchWaitPeekMs = 2000;   // the joiner's first peek interval while it waits for the host's room
+inline constexpr int64_t kRematchWaitMs = 120000;     // ... at most this long: a chosen give-up time (the host boots in seconds)
+inline constexpr int64_t kRematchJoinDelayMs = 1500;  // a Worker without the peek route (404): the joiner asks this long
+                                                      // after it opened (the host's head start before the peek existed)
+// Peek backoff (the Worker's daily request budget): the first interval for 20 s, then every 5 s, then every 10 s after
+// a minute. A waiting joiner's "want" lives 10 s on the Worker, so its peeks keep it alive.
+inline constexpr int64_t rematch_peek_interval(int64_t elapsed_ms, int64_t first_ms)
+{
+    return elapsed_ms < 20000 ? first_ms : elapsed_ms < 60000 ? 5000 : 10000;
+}
 inline constexpr int kHeartbeatMisses = 3;   // network failures in a row before "lost contact" (the server drops at 30 s)
 inline constexpr int kRoomNameMax = 24;      // characters
 inline constexpr int kNameMax = 16;          // characters of a player name on screen
@@ -212,9 +221,10 @@ public:
     // Opens the flow at a home item. Ignored (with a Close) when the item is not available.
     void open(Entry e);
     // After a "return" relaunch whose session may be played again (LOBBY_REVIEW F11): back into a room with the same player.
-    // host: this side hosted the session: it asks at once and so makes the room; the joiner peeks until that room exists,
-    // then asks and joins it as slot 1 (roles never depend on who boots first)
-    // and joins it (two requests at once could each make a room). Not host and the other already asked: at once.
+    // host: this side hosted the session: it asks at once and so makes the room. The joiner asks at once only when the
+    // host already asked (the offer said so); else it peeks until the host's room exists, then asks and so joins it as
+    // slot 1: roles never depend on who boots first. It gives up after kRematchWaitMs, or after kHeartbeatMisses failed
+    // peeks in a row ("Lost contact").
     void open_rematch(const std::string& sid, bool host = true);
     // The match ended normally (UX review A2): "The online match ended" with Rematch (focused) / Back to the lobby. While it
     // is up it asks the Worker whether the other player asked already; then "<name> wants a rematch" with Accept.
@@ -436,6 +446,25 @@ private:
     int64_t rm_next_peek_ = 0;
     bool rm_wait_ = false;           // the previous joiner waits for the previous host's rematch room (peeks)
     int64_t rm_wait_since_ = 0, rm_wait_peek_ = 0;
+    bool rm_old_worker_ = false;     // the peek route is missing: the joiner asks kRematchJoinDelayMs after it opened
+    int rm_misses_ = 0;              // failed wait peeks in a row
+    int64_t rm_offer_since_ = 0;     // the match-ended dialog opened (-1: at the next tick)
+    void rematch_ask_after_wait(const std::string& why)
+    {
+        rm_wait_ = false;
+        rm_old_worker_ = false;
+        busy_ = "Getting back into a room with the same player...";
+        log("rematch_ask", {{"role", "join"}, {"why", why}});
+        send(Purpose::Rematch, req_rematch(rm_sid_, cfg_.who));
+    }
+    void rematch_wait_end(const std::string& text, const char* title, const char* why)
+    {
+        rm_wait_ = false;
+        rm_old_worker_ = false;
+        busy_.clear();
+        log("rematch_wait_end", {{"why", why}});
+        error_text(text, AfterOk::Close, title);
+    }
     std::string copied_room_;        // the room whose code is on the clipboard
     bool join_mode_known_ = false;   // the listed room being joined: its mode (for an "incompatible" answer)
     Mode join_mode_ = Mode::Base;
@@ -545,6 +574,7 @@ inline void Flow::open_rematch_offer(const std::string& sid, bool host)
     screen_ = Screen::Rematch;
     rm_sid_ = sid, rm_host_ = host, rm_offered_ = false, rm_peek_ok_ = true, rm_other_.clear();
     rm_next_peek_ = 0;
+    rm_offer_since_ = -1;
     tick(now_);
 }
 
@@ -573,8 +603,9 @@ inline void Flow::open_rematch(const std::string& sid, bool host)
     // the joiner: only once the host's room exists (peek), so it can only ever join it as slot 1
     rm_wait_ = true;
     rm_wait_since_ = -1, rm_wait_peek_ = 0;   // the wait's clock starts at the next tick (a flow may open before its first)
+    rm_old_worker_ = false, rm_misses_ = 0;
     busy_ = "Waiting for the other player to choose Rematch...";
-    log("rematch_wait", {{"role", "join"}});
+    log("rematch_wait", {{"role", "join"}, {"sid", sid.substr(0, 8)}});
     tick(now_);
 }
 
@@ -601,19 +632,25 @@ inline void Flow::tick(int64_t now_ms)
     now_ = now_ms;
     if (rm_wait_ && screen_ == Screen::Room && !in_room()) {
         if (rm_wait_since_ < 0 && now_ > 0) rm_wait_since_ = now_;   // 0: the flow's clock has not started
-        if (rm_wait_since_ >= 0 && now_ - rm_wait_since_ >= kRematchWaitMs) {
-            rm_wait_ = false;
-            busy_.clear();
-            log("rematch_wait_timeout");
-            error_text("The other player is not coming back to this match. You are in the lobby.", AfterOk::Close, "Play again");
+        const int64_t el = rm_wait_since_ < 0 ? 0 : now_ - rm_wait_since_;
+        if (el >= kRematchWaitMs) {
+            // the host declined, closed its game or never answered: the client cannot tell which
+            rematch_wait_end("The other player did not choose Rematch. You are back in the lobby.", "Rematch", "timeout");
+        } else if (rm_old_worker_) {
+            if (rm_wait_since_ >= 0 && el >= kRematchJoinDelayMs) rematch_ask_after_wait("old_worker");
         } else if (now_ >= rm_wait_peek_ && !waiting(Purpose::RematchPeek)) {
-            rm_wait_peek_ = now_ + kRematchWaitPeekMs;
+            rm_wait_peek_ = now_ + rematch_peek_interval(el, kRematchWaitPeekMs);
             send(Purpose::RematchPeek, req_rematch_peek(rm_sid_, cfg_.who, true));   // "I want a rematch": the host sees it
         }
     }
-    if (screen_ == Screen::Rematch && rm_peek_ok_ && !rm_offered_ && now_ >= rm_next_peek_ && !waiting(Purpose::RematchPeek)) {
-        rm_next_peek_ = now_ + kRematchPeekMs;
-        send(Purpose::RematchPeek, req_rematch_peek(rm_sid_, cfg_.who));
+    if (screen_ == Screen::Rematch) {
+        if (rm_offer_since_ < 0 && now_ > 0) rm_offer_since_ = now_;
+        const int64_t el = rm_offer_since_ < 0 ? 0 : now_ - rm_offer_since_;
+        if (rm_peek_ok_ && !rm_offered_ && el < kRematchOfferPeekMaxMs && now_ >= rm_next_peek_ &&
+            !waiting(Purpose::RematchPeek)) {
+            rm_next_peek_ = now_ + rematch_peek_interval(el, kRematchPeekMs);
+            send(Purpose::RematchPeek, req_rematch_peek(rm_sid_, cfg_.who));
+        }
     }
     if (screen_ == Screen::Room && in_room() && ready_retry_at_ != 0 && now_ >= ready_retry_at_ &&
         !waiting(Purpose::Ready) && dlg_ == Dlg::None) {
@@ -702,6 +739,8 @@ inline void Flow::reply(int id, const Reply& r)
             send(Purpose::Leave, req_leave(r.room.id, r.token));
             return;
         }
+        if (p == Purpose::Rematch && r.room.you != (rm_host_ ? 0 : 1))   // the sides swapped: visible in the logs
+            log("rematch_role_flipped", {{"role", rm_host_ ? "host" : "join"}, {"slot", std::to_string(r.room.you)}});
         if (r.room.mode != cfg_.who.mode) {   // a Worker that let it through: leave before any relaunch
             send(Purpose::Leave, req_leave(r.room.id, r.token));
             log("lobby_error", {{"err", "mode"}, {"mode", mode_key(cfg_.who.mode)}});
@@ -803,21 +842,46 @@ inline void Flow::reply(int id, const Reply& r)
         next_poll_ = now_ + kQuickPollMs;
         return;
     case Purpose::RematchPeek:
-        if (rm_wait_ && screen_ == Screen::Room && !in_room()) {
-            // not yet: peek again. Only the host's room counts ("room_ready"; an older Worker's "offered" means just that)
-            if (r.ok() && !(r.has_rematch_room ? r.rematch_room : r.rematch_offered)) return;
-            if (r.err == Err::Network || r.err == Err::RateLimited || r.err == Err::Busy || r.err == Err::BadAnswer ||
-                r.err == Err::Unavailable)
-                return;   // try again (a passing fault never makes this side the room's maker)
-            // the host's room exists: ask, which joins it. Any other answer (a Worker without the peek route, the
-            // session gone): ask anyway, the rematch call itself answers (joins, or says the session is over)
-            rm_wait_ = false;
-            busy_ = "Getting back into a room with the same player...";
-            log("rematch_ask", {{"role", "join"}, {"why", r.ok() ? "host_room" : std::string("peek_") + err_key(r.err)}});
-            send(Purpose::Rematch, req_rematch(rm_sid_, cfg_.who));
+        if (rm_wait_ && screen_ == Screen::Room && !in_room() && !rm_old_worker_) {
+            // Only the host's room makes the joiner ask ("room_ready"; an older Worker's "offered" means just that).
+            // No other answer ever does: a passing fault must never make this side the room's maker (slot 0).
+            if (r.ok()) {
+                rm_misses_ = 0;
+                if (r.has_rematch_room ? r.rematch_room : r.rematch_offered) rematch_ask_after_wait("host_room");
+                return;
+            }
+            if (r.closed_today) {
+                rm_wait_ = false;
+                log("rematch_wait_end", {{"why", "closed_today"}});
+                error(Err::Unavailable, AfterOk::Close, "J-Stars Online");
+                return;
+            }
+            if (r.err == Err::RateLimited || (r.err == Err::Busy && r.retry_after_s > 0)) {   // not a miss: wait as asked
+                const int64_t el = rm_wait_since_ < 0 ? 0 : now_ - rm_wait_since_;
+                rm_wait_peek_ = now_ + std::max<int64_t>(rematch_peek_interval(el, kRematchWaitPeekMs),
+                                                         static_cast<int64_t>(r.retry_after_s) * 1000);
+                return;
+            }
+            if (r.err == Err::NotFound) {   // a Worker without the peek route (or no stub: the ask then says so)
+                rm_old_worker_ = true;
+                log("rematch_peek_missing");
+                return;
+            }
+            if (r.err == Err::Expired || r.err == Err::BadToken) {   // the session cannot be played again: asking repeats it
+                rematch_wait_end("The other player is not coming back to this match. You are in the lobby.", "Play again",
+                                 err_key(r.err));
+                return;
+            }
+            // network down, an answer we cannot read, the service out, an unknown error: try again, a few times
+            if (++rm_misses_ >= kHeartbeatMisses)
+                rematch_wait_end("Lost contact with the lobby server. You are in the lobby.", "Connection lost", err_key(r.err));
             return;
         }
         if (screen_ != Screen::Rematch) return;
+        if (r.err == Err::RateLimited || (r.err == Err::Busy && r.retry_after_s > 0)) {
+            rm_next_peek_ = std::max(rm_next_peek_, now_ + static_cast<int64_t>(r.retry_after_s) * 1000);
+            return;
+        }
         if (r.err == Err::NotFound || r.err == Err::BadRequest || r.err == Err::Unknown || r.err == Err::Expired) {
             rm_peek_ok_ = false;   // a Worker without the route, or the session is gone: just offer Rematch
             return;
@@ -1068,6 +1132,11 @@ inline FlowView Flow::view() const
         break;
     case Screen::Room: {
         v.key = "lobby_room";
+        if (!in_room() && (rm_wait_ || waiting(Purpose::Rematch))) {   // a rematch on its way: no room to show yet
+            v.title = "Rematch";
+            v.help = rm_wait_ ? "Circle: stop waiting." : "";
+            break;
+        }
         v.title = display_name(room_.name, kRoomNameMax, "Room");
         const std::string code = code_valid(room_.code) ? room_.code : std::string();   // server text, checked (N3)
         if (!code.empty())
