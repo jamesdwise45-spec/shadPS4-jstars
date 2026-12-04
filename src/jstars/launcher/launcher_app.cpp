@@ -616,6 +616,30 @@ struct BundleResult {
     std::string path, error;
 };
 
+/// Opens Explorer on the file's folder with the file selected (the folder itself elsewhere).
+bool ShowInFolder(const fs::path& file) {
+    if (file.empty()) {
+        return false;
+    }
+#ifdef _WIN32
+    fs::path f = file;
+    f.make_preferred(); // Explorer's /select wants backslashes
+    std::wstring cmd = L"explorer.exe /select,\"" + f.wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#else
+    const std::string url = "file://" + Utf8(file.parent_path());
+    return SDL_OpenURL(url.c_str());
+#endif
+}
+
 class App {
 public:
     int Run(const char* argv0, bool lobby);
@@ -1115,6 +1139,11 @@ void App::Handle(Action a) {
     case Action::LobbyStart:
         Save(); // online may just have been turned on
         StartLobbyFromMenu();
+        break;
+    case Action::ShowBundle:
+        if (!ShowInFolder(FromUtf8(model_->BundlePath()))) {
+            model_->Notice("The folder could not be opened. The bundle is at " + model_->BundlePath());
+        }
         break;
     case Action::AllowFirewall:
         if (!firewall_add_.valid()) {
@@ -2028,7 +2057,16 @@ void App::OnGameExit(int code) {
         model_->NetplayEnded(why, stopped);
     }
     if (!stopped) {
-        model_->GameEnded(session_.Crashed(), Session::ExitHex(session_.exit_code));
+        std::string cause;
+        if (session_.Crashed() && session_.ended - session_.started <= Session::kEarlyCrash) {
+            // a crash at start-up: the graphics driver is the usual cause (the log, then the PC check)
+            const std::string log = ReadText(session_dir_ / "shad_log.txt").value_or(std::string());
+            const bool vk_ok = Session::VulkanStartFailure(log) || CheckVulkan().ok;
+            cause = Session::CrashCause(session_, log, vk_ok);
+            LOG_INFO(Frontend, "jstars launcher: early crash, vulkan in log {}, cause given {}",
+                     Session::VulkanStartFailure(log), !cause.empty());
+        }
+        model_->GameEnded(session_.Crashed(), Session::ExitHex(session_.exit_code), cause);
     }
 }
 

@@ -330,8 +330,8 @@ GameCheck CheckGame(const fs::path& dir, std::span<const std::string_view> known
     }
     r.npbind = has(fs::path("sce_sys") / "npbind.dat");
     if (!r.npbind) {
-        r.warnings.push_back("No sce_sys\\npbind.dat: trophies use a fallback. Unpack again with a "
-                             "tool that keeps it if you can.");
+        r.warnings.push_back("Trophies use a fallback (sce_sys\\npbind.dat is missing); the game plays "
+                             "normally.");
     }
     if (Exists(eboot)) {
         r.eboot_sha256 = FileSha256(eboot);

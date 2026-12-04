@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
 
         // fresh install, bad file, odd values
         const Settings fresh = ParseSettings("");
-        CHECK(!fresh.online && fresh.record_perf && fresh.keep_sessions == 10 && fresh.mode == Mode::Base &&
+        CHECK(!fresh.online && fresh.record_perf && fresh.keep_sessions == 30 && fresh.mode == Mode::Base &&
                   !fresh.game,
               "fresh defaults: online off, Base");
         note.clear();
@@ -161,6 +161,10 @@ int main(int argc, char** argv) {
         CHECK(!bad.online && bad.mode == Mode::Base && !note.empty(), "bad file: defaults + note");
         const Settings odd = ParseSettings(R"({"online":"true","keep_sessions":0,"mode":"Enhanced","game":null})");
         CHECK(odd.online && odd.keep_sessions == 1 && odd.mode == Mode::Enhanced && !odd.game, "odd values");
+        // keep_sessions: 10 was the old default (a lobby match makes 2 folders); other values stay
+        CHECK(ParseSettings(R"({"keep_sessions":10})").keep_sessions == 30, "old default 10 -> 30");
+        CHECK(ParseSettings(R"({"keep_sessions":12})").keep_sessions == 12, "a chosen value stays");
+        CHECK(ParseSettings(R"({"keep_sessions":50})").keep_sessions == 50, "a test value stays");
         const auto jn = nlohmann::json::parse(DumpSettings(Settings{}, "{oops"));
         CHECK(jn.at("game").is_null() && jn.at("mode") == "base" && jn.at("online") == false,
               "dump over a bad file starts fresh");
@@ -572,6 +576,40 @@ int main(int argc, char** argv) {
         CHECK(Session::BundlePathFromOutput(out) == "C:\\Users\\x\\Desktop\\jstars-bundle-tb1-a-b-solo.zip",
               "bundle path");
         CHECK(Session::BundlePathFromOutput("Could not make the bundle: disk full\n").empty(), "no bundle");
+
+        // a crash at start-up: name the graphics driver when the log or the PC check points at Vulkan
+        CHECK(Session::VulkanStartFailure("[Debug] <Critical> assert.cpp:29 assert_fail_impl: Assertion Failed!\n"
+                                          "Failed to create instance: ErrorIncompatibleDriver\n"),
+              "vulkan: no instance");
+        CHECK(Session::VulkanStartFailure("Vulkan 1.3 is required, but only 1.2 is supported by device!"),
+              "vulkan: too old");
+        CHECK(Session::VulkanStartFailure("Required Vulkan extension unavailable: VK_EXT_robustness2"), "vulkan: ext");
+        CHECK(Session::VulkanStartFailure("[Render.Vulkan] <Critical> (shadPS4:Main) vk_instance.cpp:608 "
+                                          "CreateDevice: Failed to create device: ErrorFeatureNotPresent"),
+              "vulkan: device");
+        CHECK(!Session::VulkanStartFailure("[Render.Vulkan] <Warning> (shadPS4:Main) vk_instance.cpp:253 lambda: "
+                                           "Extension VK_AMD_shader_explicit_vertex_parameter unavailable.\n"
+                                           "[Kernel.Fs] <Error> open failed\n"),
+              "vulkan: warnings only");
+        Session::Info ci;
+        ci.started = Session::Clock::now();
+        ci.ended = ci.started + std::chrono::seconds(4);
+        ci.exit_code = -1073740791;
+        const std::string vk_log = "Failed to create instance: ErrorIncompatibleDriver";
+        const std::string cause = Session::CrashCause(ci, vk_log, true);
+        CHECK(cause == "Your graphics driver may be too old or doesn't support Vulkan. Update it and try again.",
+              "early vulkan crash: %s", cause.c_str());
+        CHECK(!Session::CrashCause(ci, "", false).empty(), "early crash, PC check fails");
+        CHECK(Session::CrashCause(ci, "", true).empty(), "early crash, nothing points at Vulkan");
+        Session::Info late = ci;
+        late.ended = ci.started + std::chrono::minutes(5);
+        CHECK(Session::CrashCause(late, vk_log, false).empty(), "a late crash: no guess");
+        Session::Info clean = ci;
+        clean.exit_code = 0;
+        CHECK(Session::CrashCause(clean, vk_log, false).empty(), "a clean exit: no cause");
+        Session::Info unknown = ci;
+        unknown.exit_code.reset();
+        CHECK(Session::CrashCause(unknown, vk_log, false).empty(), "unknown exit: no cause");
     }
 
     // ---- the page model -----------------------------------------------------------------------
@@ -594,12 +632,24 @@ int main(int argc, char** argv) {
         CHECK(m.Feed(Input::Confirm) == Action::PickFolder, "choose another");
         CHECK(m.GetSettings().game_dir.empty(), "still no folder");
         GameCheck good = GoodCheck();
-        good.warnings = {"No sce_sys\\npbind.dat: trophies use a fallback."};
+        good.warnings = {"Trophies use a fallback (sce_sys\\npbind.dat is missing); the game plays normally."};
         CHECK(m.FolderChecked("D:\\Games\\CUSA01593", good) == Action::SaveSettings, "good folder saves");
         v = m.BuildView();
-        CHECK(v.page == Page::Main && v.dialog == DialogKind::Note, "main with a note");
+        CHECK(v.page == Page::Main && v.dialog == DialogKind::None, "main, no dialog for the trophy warning");
+        CHECK(v.help.find("Game folder OK: CUSA01593 version 01.02.") != std::string::npos &&
+                  v.help.find("Trophies use a fallback") != std::string::npos && v.help.find('\n') == std::string::npos,
+              "one-line notice: %s", v.help.c_str());
         CHECK(m.GetSettings().game_dir == "D:\\Games\\CUSA01593" && m.GetSettings().game, "folder kept");
-        CHECK(m.Feed(Input::Back) == Action::None && m.GetDialog() == DialogKind::None, "note closed");
+        CHECK(m.GetDialog() == DialogKind::None, "nothing to close");
+        {
+            Model mu(Settings{}, ModelConfig{});
+            GameCheck up = GoodCheck();
+            up.update_dir = "D:\\Games\\CUSA01593-UPDATE";
+            up.base_app_ver = "01.00";
+            mu.FolderChecked("D:\\Games\\CUSA01593", up);
+            CHECK(mu.BuildView().help.find("with the update folder next to it") != std::string::npos,
+                  "notice names the update folder");
+        }
 
         // main page
         v = m.BuildView();
@@ -673,7 +723,16 @@ int main(int argc, char** argv) {
         CHECK(m.GetDialog() == DialogKind::None, "clean exit: no dialog");
         m.GameEnded(true, "0xC0000005");
         v = m.BuildView();
-        CHECK(v.dialog == DialogKind::Crashed && HasText(v.dialog_text, "0xC0000005"), "crash dialog");
+        CHECK(v.dialog == DialogKind::Crashed && HasText(v.dialog_text, "0xC0000005") && v.dialog_text.size() == 2,
+              "crash dialog");
+        {
+            Model mc(Settings{}, ModelConfig{});
+            mc.GameEnded(true, "0xC0000409", "Your graphics driver may be too old or doesn't support Vulkan. Update it and try again.");
+            const View cv = mc.BuildView();
+            CHECK(cv.dialog == DialogKind::Crashed && cv.dialog_text.size() == 3 && HasText(cv.dialog_text, "graphics driver") &&
+                      HasText(cv.dialog_text, "support bundle"),
+                  "crash dialog names the likely cause");
+        }
         CHECK(m.Click(0) == Action::None && m.GetDialog() == DialogKind::Crashed, "rows dead under a dialog");
         m.PointButton(0);
         CHECK(m.BuildView().buttons[0].focused, "hover button");
@@ -683,7 +742,12 @@ int main(int argc, char** argv) {
         m.BundleMade("C:\\b.zip", "");
         v = m.BuildView();
         CHECK(v.dialog == DialogKind::BundleDone && HasText(v.dialog_text, "C:\\b.zip") && !m.Busy(), "bundle done");
-        m.Feed(Input::Confirm);
+        CHECK(v.buttons.size() == 2 && v.buttons[0].label == "Show in folder" && v.buttons[1].label == "OK",
+              "bundle done: Show in folder, OK");
+        CHECK(m.BundlePath() == "C:\\b.zip", "bundle path kept");
+        CHECK(m.Feed(Input::Confirm) == Action::ShowBundle && m.GetDialog() == DialogKind::None, "show in folder");
+        m.BundleMade("C:\\b.zip", "");
+        CHECK(m.ClickButton(1) == Action::None && m.GetDialog() == DialogKind::None, "OK just closes");
         m.BundleMade("", "The bundle tool stopped with code 1.");
         CHECK(m.GetDialog() == DialogKind::BundleFailed, "bundle failed");
         m.Feed(Input::Back);
