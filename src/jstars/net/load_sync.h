@@ -343,5 +343,9 @@ Config ConfigFromEnv(const GetEnvFn& getenv_fn);
 // The tracker the kernel hooks feed (null when the hooks are off) and the configuration read at start-up.
 Tracker* GlobalTracker();
 const Config& GlobalConfig();
+/// Reads the configuration again from the environment (it is first read before main(), from the process's start-up
+/// environment). For the replay player, which sets the recorded switches in main() (game_link.h ApplyReplayEnv).
+/// False (nothing changed) once a thread is tracked.
+bool ReloadFromEnv();
 
 } // namespace JStars::Net::LoadSync

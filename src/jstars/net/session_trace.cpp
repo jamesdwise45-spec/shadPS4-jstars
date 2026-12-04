@@ -30,6 +30,7 @@ bool Session::Open(const Config& c, int64_t now_us, std::string* err) {
     cfg_ = c;
     cfg_.check_every = std::max(cfg_.check_every, 1);
     cfg_.header.check_every = uint32_t(cfg_.check_every);
+    cfg_.header.frame_flags |= Replay::kFrameFlagPredicting; // Ran() keeps the phase of every first run
     hitch_ = Events::HitchMeter(cfg_.hitch_ms);
     t0_us_ = now_us;
     last_net_us_ = now_us;
@@ -88,7 +89,8 @@ std::string Session::ReplayPath() const {
     return writer_.Finished() ? writer_.FinalPath() : writer_.PartPath();
 }
 
-void Session::Ran(Frame f, const Netcore::InputFrame& in, bool rerun, const Replay::LocalRaw* local, int reader) {
+void Session::Ran(Frame f, const Netcore::InputFrame& in, bool rerun, const Replay::LocalRaw* local, int reader,
+                  bool predicting) {
     std::lock_guard lk(m_);
     if (!open_ || ended_ || f < 0) {
         return;
@@ -100,6 +102,7 @@ void Session::Ran(Frame f, const Netcore::InputFrame& in, bool rerun, const Repl
         s.frame = f;
         s.first = in;
         s.reader = int8_t(reader < 0 ? -1 : reader > 1 ? 2 : reader);
+        s.predicting = predicting;
         if (local != nullptr) {
             s.has_local = true;
             s.local = *local;
@@ -173,6 +176,7 @@ void Session::Confirmed(Frame f, const Netcore::InputFrame& in) {
     const Slot& s = At(f);
     if (s.frame == f) {
         r.reader = s.reader;
+        r.predicting = s.predicting;
         r.has_local = s.has_local;
         r.local = s.local;
         const int remote = 1 - int(cfg_.header.local_player);

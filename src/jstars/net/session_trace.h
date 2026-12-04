@@ -75,8 +75,10 @@ public:
     int LocalPlayer() const { return cfg_.header.local_player; }
 
     /// Every run of frame `f` as handed to the game (first runs and re-runs). `local` = this PC's pad as read at that
-    /// boundary (first runs only), `reader` = the pad read at the boundary.
-    void Ran(Netcore::Frame f, const Netcore::InputFrame& in, bool rerun, const Replay::LocalRaw* local, int reader);
+    /// boundary (first runs only), `reader` = the pad read at the boundary, `predicting` = the first run was in the
+    /// resim phase (no load gate; the replay skips the gate on the same frames).
+    void Ran(Netcore::Frame f, const Netcore::InputFrame& in, bool rerun, const Replay::LocalRaw* local, int reader,
+             bool predicting = false);
     /// A frame whose inputs are final (in order). Writes the replay frame with the local extras and the miss mark.
     void Confirmed(Netcore::Frame f, const Netcore::InputFrame& in);
     /// Every checksum the game computed for `f` (first runs and re-runs, before it is final): its part hashes are
@@ -130,6 +132,7 @@ private:
         bool has_local = false;
         Replay::LocalRaw local{};
         int8_t reader = -1;
+        bool predicting = false;
     };
     struct PartSlot {
         Netcore::Frame frame = Netcore::kNoFrame;

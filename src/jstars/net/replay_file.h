@@ -23,6 +23,8 @@
 //                      bit 3:   local prediction miss (this PC ran the frame first with another remote input)
 //                      bits 4-5: the pad read at the boundary (0 unknown, 1 = pad 1, 2 = pad 2, 3 = other)
 //                      bit 6:   no local raw pad on this frame
+//                      bit 7:   the frame's first run was predicted (resim phase on: no load gate), when the header's
+//                               FrameFlags has kFrameFlagPredicting (older files: derived from the phase events)
 //                 The first frame of every block carries every field, so a block decodes on its own.
 //     2 checksum: varu frame | u8 kind | u64 value | u8 n | n x u64 part hashes      (state right after `frame`)
 //     3 rewind:   varu from | varu to | varu depth | u8 cause | u8 player (0xFF unknown) | u8 fields (FieldBit)
@@ -86,7 +88,14 @@ enum class HeaderKey : uint8_t {
     Boundary = 21,    // str frame boundary rule ("per-read")
     FlushFrames = 22, // u32
     Det = 23,         // str effective determinism switches ("det_time=1 load_sync=1 ...", for people)
+    // Start conditions (the player sets or checks them; absent in files of the first builds):
+    PadUsers = 24,    // u8 users logged in (pads the game can open) at the first boundary; 2 for a 2P match
+    SaveDigest = 25,  // u64 DigestSaves() of the game's save data at the first boundary (present = recorded)
+    SaveFiles = 26,   // u32 files in that save data
+    FrameFlags = 27,  // u32 kFrameFlag* (what the frame mask's optional bits mean in this file)
 };
+
+inline constexpr uint32_t kFrameFlagPredicting = 1; // frame mask bit 7 is recorded
 
 enum class RecordType : uint8_t { Frames = 1, Checksum = 2, Rewind = 3, Seed = 4, Event = 5, End = 6 };
 
@@ -134,6 +143,12 @@ struct Header {
     uint32_t game_version = 102, window = 0, check_every = 60, flush_frames = 60;
     uint8_t players = kPlayers, local_player = 0, netplay = 1;
     EnvList env;
+    // Start conditions (0 / false = not recorded).
+    uint8_t pad_users = 0;
+    bool has_save = false;
+    uint64_t save_digest = 0;
+    uint32_t save_files = 0;
+    uint32_t frame_flags = 0;
 };
 
 struct FrameRec {
@@ -143,6 +158,7 @@ struct FrameRec {
     bool has_local = false;
     LocalRaw local{};
     bool miss = false;
+    bool predicting = false;    // first run in the resim phase (live: no load gate on this frame)
 };
 struct ChecksumRec {
     Netcore::Frame frame = 0;
@@ -277,6 +293,20 @@ public:
     bool Compare(Netcore::Frame f, uint64_t value, std::span<const uint64_t> parts);
     /// Recorded seeds of frame `f` (delay-based start-state sync).
     std::vector<const SeedRec*> SeedsAt(Netcore::Frame f) const;
+    /// Whether frame `f` first ran predicted in the recording (the live run skipped the load gate there). From the
+    /// frame flag (kFrameFlagPredicting) or, in older files, from the phase events ("prediction on" .. "lockstep").
+    bool PredictingAt(Netcore::Frame f) const;
+    /// The pad read at the boundary of recorded frame `f`: 0 / 1, 2 other, -1 unknown or not recorded.
+    int ReaderOf(Netcore::Frame f) const;
+    /// The pad the replay read at the boundary of `f` against the recorded one. False on a difference (the first one
+    /// is kept): the game reads its pads in another order, so it is already on another path (e.g. one user logged in
+    /// where the recording had two). Unknown readers are not compared.
+    bool CompareReader(Netcore::Frame f, int reader);
+    int ReadersCompared() const { return readers_compared_; }
+    int ReaderMismatches() const { return reader_mismatches_; }
+    Netcore::Frame FirstReaderMismatch() const { return first_reader_frame_; }
+    int FirstReaderExpected() const { return first_reader_expected_; }
+    int FirstReaderActual() const { return first_reader_actual_; }
 
     enum class Stop : uint8_t { No, End, Gap };
     Stop Stopped() const { return stop_; }
@@ -300,6 +330,9 @@ private:
     int compared_ = 0, mismatches_ = 0, first_part_ = -1;
     Netcore::Frame first_mismatch_ = Netcore::kNoFrame;
     uint64_t first_expected_ = 0, first_actual_ = 0;
+    std::vector<std::pair<Netcore::Frame, bool>> phases_; // older files: (event frame, predicting after it)
+    int readers_compared_ = 0, reader_mismatches_ = 0, first_reader_expected_ = -1, first_reader_actual_ = -1;
+    Netcore::Frame first_reader_frame_ = Netcore::kNoFrame;
 };
 
 // ---- switches: what goes into the header, what the player sets back ----
@@ -313,7 +346,22 @@ EnvList CaptureEnv(const EnvList& all, bool netplay);
 /// What the player does to the environment before anything reads it: (name, value) to set, value "" = unset.
 /// Every recorded key of `current` that the recording does not name is unset; the recording's values are set (except
 /// "<path>" values); JSTARS_NETPLAY=replay last.
-EnvList PlanReplayEnv(const Header& h, const EnvList& current);
+/// `pad_users` > 0: JSTARS_PAD_USERS=<n> too (PadUsersFor), so the replay logs in as many users as the recording had.
+EnvList PlanReplayEnv(const Header& h, const EnvList& current, int pad_users = 0);
+/// The users (pads) the recording had: the header's PadUsers, else (older files) the highest pad read at a boundary
+/// + 1 (a 2P match reads pad 2 every other boundary). 0 when unknown.
+int PadUsersFor(const Parsed& p);
+
+/// The game's save data under `home_dir` (<home>/<user id>/savedata/<title>/..., every user folder): FNV-1a over the
+/// sorted relative paths, sizes and contents. Equal digests = the same save data. `files` = 0 and digest 0 when there
+/// is none. Reads at most `max_bytes` of content (the rest counts by size only).
+struct SaveDigestInfo {
+    uint64_t digest = 0;
+    uint32_t files = 0;
+    uint64_t bytes = 0;
+};
+SaveDigestInfo DigestSaves(const std::string& home_dir, const std::string& title = kTitleId,
+                           uint64_t max_bytes = 64ull << 20);
 std::string EnvText(const EnvList& e);
 EnvList ParseEnvText(const std::string& text);
 
@@ -329,6 +377,8 @@ struct ResultFacts {
     std::string note;
     std::string first_parts; // fight items behind the first differing part
     uint64_t frames_run = 0;
+    // Start conditions against the recording: "same", "different (...)" or "not recorded".
+    std::string save_check, users_check, det_check;
 };
 std::string ResultJson(const Parsed& p, const Feed& f, const ResultFacts& r);
 

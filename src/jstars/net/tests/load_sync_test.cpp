@@ -696,5 +696,38 @@ int main(int argc, char** argv) {
         CHECK(GlobalTracker() == nullptr && !HooksOn(), "hooks off in this process (no JSTARS_NETPLAY)");
     }
 
+    // ---- the replay player sets JSTARS_NETPLAY=replay + the recorded switches in main(), after the start-up read:
+    //      ReloadFromEnv takes them (session a30d5d17's replay ran without the load barrier the live run had)
+    {
+        const auto put = [](const char* k, const char* v) {
+#ifdef _WIN32
+            _putenv_s(k, v);
+#else
+            if (*v == '\0') {
+                unsetenv(k);
+            } else {
+                setenv(k, v, 1);
+            }
+#endif
+        };
+        put("JSTARS_NETPLAY", "replay");
+        put("JSTARS_NETPLAY_LOAD_SYNC", "1");
+        put("JSTARS_NETPLAY_LOAD_SETTLE_US", "777");
+        CHECK(ReloadFromEnv(), "reload before any thread is tracked");
+        CHECK(GlobalTracker() != nullptr && HooksOn() && GlobalConfig().mode == 1 &&
+                  GlobalConfig().barrier.settle_us == 777,
+              "replay: load sync on with the recorded switches");
+        put("JSTARS_NETPLAY_LOAD_SYNC", "0");
+        CHECK(ReloadFromEnv() && GlobalTracker() == nullptr && !HooksOn() && GlobalConfig().mode == 0,
+              "recorded LOAD_SYNC=0: off again");
+        put("JSTARS_NETPLAY_LOAD_SYNC", "1");
+        CHECK(ReloadFromEnv() && HooksOn(), "on");
+        HookThreadStart("sp_job_cpu_thread_low"); // a tracked loader thread: the tracker is in use from now on
+        put("JSTARS_NETPLAY", "");
+        CHECK(!ReloadFromEnv() && HooksOn() && GlobalTracker() != nullptr, "no reload once a thread is tracked");
+        put("JSTARS_NETPLAY_LOAD_SYNC", "");
+        put("JSTARS_NETPLAY_LOAD_SETTLE_US", "");
+    }
+
     return Check::Finish("load_sync_test");
 }

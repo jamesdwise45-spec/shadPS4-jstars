@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <string_view>
 
@@ -167,13 +168,20 @@ bool ParseHeaderFields(const uint8_t* p, const uint8_t* end, Header& h) {
         case HeaderKey::Boundary: h.boundary = s; break;
         case HeaderKey::FlushFrames: h.flush_frames = u32(); break;
         case HeaderKey::Det: h.det = s; break;
+        case HeaderKey::PadUsers: h.pad_users = u8(); break;
+        case HeaderKey::SaveDigest:
+            h.save_digest = u64();
+            h.has_save = n >= 8;
+            break;
+        case HeaderKey::SaveFiles: h.save_files = u32(); break;
+        case HeaderKey::FrameFlags: h.frame_flags = u32(); break;
         default: break; // a newer writer's field
         }
     }
     return c.ok;
 }
 
-constexpr uint8_t kMaskLocal = 4, kMaskMiss = 8, kMaskNoLocal = 64;
+constexpr uint8_t kMaskLocal = 4, kMaskMiss = 8, kMaskNoLocal = 64, kMaskPredicting = 128;
 
 } // namespace
 
@@ -303,6 +311,16 @@ std::vector<uint8_t> EncodeHeader(const Header& h) {
     FieldStr(f, HeaderKey::Boundary, h.boundary);
     FieldU32(f, HeaderKey::FlushFrames, h.flush_frames);
     FieldStr(f, HeaderKey::Det, h.det);
+    if (h.pad_users != 0) {
+        FieldU8(f, HeaderKey::PadUsers, h.pad_users);
+    }
+    if (h.has_save) {
+        FieldU64(f, HeaderKey::SaveDigest, h.save_digest);
+        FieldU32(f, HeaderKey::SaveFiles, h.save_files);
+    }
+    if (h.frame_flags != 0) {
+        FieldU32(f, HeaderKey::FrameFlags, h.frame_flags);
+    }
     std::vector<uint8_t> o;
     PutBytes(o, kMagic, 4);
     PutU16(o, kVersion);
@@ -458,6 +476,9 @@ void Writer::AddFrame(const FrameRec& f) {
     }
     if (f.miss) {
         mask |= kMaskMiss;
+    }
+    if (f.predicting) {
+        mask |= kMaskPredicting;
     }
     const uint8_t reader = f.reader == 0 ? 1 : f.reader == 1 ? 2 : f.reader < 0 ? 0 : 3;
     mask |= uint8_t(reader << 4);
@@ -656,6 +677,7 @@ bool ParseBlock(const uint8_t* p, const uint8_t* end, Parsed& out) {
                 r.has_local = (mask & kMaskNoLocal) == 0;
                 r.local = r.has_local ? prev_local : LocalRaw{};
                 r.miss = (mask & kMaskMiss) != 0;
+                r.predicting = (mask & kMaskPredicting) != 0;
                 const int rd = (mask >> 4) & 3;
                 r.reader = int8_t(rd == 0 ? -1 : rd == 3 ? 2 : rd - 1);
                 have_prev = true;
@@ -884,6 +906,62 @@ Feed::Feed(const Parsed& p, CheckKind kind) : p_(p), kind_(kind) {
             checks_.emplace_back(c.frame, &c);
         }
     }
+    if ((p.header.frame_flags & kFrameFlagPredicting) == 0) {
+        // Older files: the resim phase changes as phase events (resim_link.cpp PhaseStep, written at the boundary
+        // after the frame of the event ran): "prediction on (window N)", "prediction off: <why>" (still predicted
+        // while the predicted frames drain), "every frame confirmed; lockstep".
+        for (const EventRec& e : p.events) {
+            if (e.kind != uint8_t(EventKind::Phase)) {
+                continue;
+            }
+            if (e.text.rfind("prediction on", 0) == 0) {
+                phases_.emplace_back(e.frame, true);
+            } else if (e.text.find("lockstep") != std::string::npos) {
+                phases_.emplace_back(e.frame, false);
+            }
+        }
+        std::stable_sort(phases_.begin(), phases_.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+}
+
+bool Feed::PredictingAt(Frame f) const {
+    if ((p_.header.frame_flags & kFrameFlagPredicting) != 0) {
+        const FrameRec* r = p_.Find(f);
+        return r != nullptr && r->predicting;
+    }
+    bool on = false;
+    for (const auto& [at, state] : phases_) {
+        if (at >= f) {
+            break;
+        }
+        on = state;
+    }
+    return on;
+}
+
+int Feed::ReaderOf(Frame f) const {
+    const FrameRec* r = p_.Find(f);
+    return r != nullptr ? r->reader : -1;
+}
+
+bool Feed::CompareReader(Frame f, int reader) {
+    const int want = ReaderOf(f);
+    if (want < 0 || want > 1 || reader < 0) {
+        return true;
+    }
+    const int got = reader > 1 ? 2 : reader;
+    ++readers_compared_;
+    if (want == got) {
+        return true;
+    }
+    ++reader_mismatches_;
+    if (first_reader_frame_ == kNoFrame) {
+        first_reader_frame_ = f;
+        first_reader_expected_ = want;
+        first_reader_actual_ = got;
+    }
+    return false;
 }
 
 bool Feed::Next(Frame& f, Netcore::InputFrame& in) {
@@ -987,7 +1065,10 @@ Frame Feed::LastFrame() const {
 // ------------------------------------------------------------------------------------------------ switches
 
 bool RecordedKey(const std::string& name) {
-    if (name == "JSTARS_MODE" || name == "JSTARS_FIGHTSTATE") {
+    // JSTARS_LATE_INPUT (when the pad is sampled: samples per read) and JSTARS_LOWLAT_EARLY (when frames are
+    // presented: flip timing the game can see) are player switches, but they change what the game observes.
+    if (name == "JSTARS_MODE" || name == "JSTARS_FIGHTSTATE" || name == "JSTARS_LATE_INPUT" ||
+        name == "JSTARS_LOWLAT_EARLY") {
         return true;
     }
     static constexpr std::string_view kPrefix = "JSTARS_NETPLAY_";
@@ -1042,10 +1123,12 @@ EnvList CaptureEnv(const EnvList& all, bool netplay) {
     return out;
 }
 
-EnvList PlanReplayEnv(const Header& h, const EnvList& current) {
+EnvList PlanReplayEnv(const Header& h, const EnvList& current, int pad_users) {
     EnvList plan;
     for (const auto& [k, v] : current) {
-        if (!RecordedKey(k)) {
+        // The player switches (pad sampling, present timing) are set when recorded and otherwise left as they are
+        // (files of the first builds did not record them).
+        if (!RecordedKey(k) || k == "JSTARS_LATE_INPUT" || k == "JSTARS_LOWLAT_EARLY") {
             continue;
         }
         const bool named = std::any_of(h.env.begin(), h.env.end(), [&](const auto& kv) { return kv.first == k; });
@@ -1058,8 +1141,96 @@ EnvList PlanReplayEnv(const Header& h, const EnvList& current) {
             plan.emplace_back(k, v);
         }
     }
+    if (pad_users > 0) {
+        plan.emplace_back("JSTARS_PAD_USERS", std::to_string(std::min(pad_users, 4)));
+    }
     plan.emplace_back("JSTARS_NETPLAY", "replay");
     return plan;
+}
+
+int PadUsersFor(const Parsed& p) {
+    if (p.header.pad_users != 0) {
+        return p.header.pad_users;
+    }
+    int top = -1;
+    for (const FrameRec& r : p.frames) {
+        if (r.reader == 0 || r.reader == 1) {
+            top = std::max<int>(top, r.reader);
+            if (top == 1) {
+                break;
+            }
+        }
+    }
+    return top + 1;
+}
+
+namespace {
+constexpr uint64_t kFnvBasis = 0xcbf29ce484222325ull, kFnvPrime = 0x100000001b3ull;
+void Fnv(uint64_t& h, const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h = (h ^ b[i]) * kFnvPrime;
+    }
+}
+} // namespace
+
+SaveDigestInfo DigestSaves(const std::string& home_dir, const std::string& title, uint64_t max_bytes) {
+    SaveDigestInfo out;
+    std::error_code ec;
+    const fs::path home = U8Path(home_dir);
+    if (home_dir.empty() || !fs::is_directory(home, ec)) {
+        return out;
+    }
+    // (relative path "<user>/<file under the title folder>" in generic form, absolute path)
+    std::vector<std::pair<std::string, fs::path>> files;
+    for (const auto& user : fs::directory_iterator(home, ec)) {
+        std::error_code e2;
+        if (!user.is_directory(e2)) {
+            continue;
+        }
+        const fs::path root = user.path() / "savedata" / U8Path(title);
+        if (!fs::is_directory(root, e2)) {
+            continue;
+        }
+        for (auto it = fs::recursive_directory_iterator(root, e2); !e2 && it != fs::recursive_directory_iterator();
+             it.increment(e2)) {
+            std::error_code e3;
+            if (!it->is_regular_file(e3)) {
+                continue;
+            }
+            const std::u8string rel =
+                (user.path().filename() / it->path().lexically_relative(root)).generic_u8string();
+            files.emplace_back(std::string(rel.begin(), rel.end()), it->path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    uint64_t h = kFnvBasis, read = 0;
+    std::vector<char> buf(1 << 16);
+    for (const auto& [rel, path] : files) {
+        std::error_code e2;
+        const uint64_t size = fs::file_size(path, e2);
+        Fnv(h, rel.data(), rel.size());
+        const uint8_t zero = 0;
+        Fnv(h, &zero, 1);
+        Fnv(h, &size, sizeof size);
+        ++out.files;
+        out.bytes += e2 ? 0 : size;
+        if (e2 || read >= max_bytes) {
+            continue;
+        }
+        std::ifstream in(path, std::ios::binary);
+        while (in && read < max_bytes) {
+            in.read(buf.data(), std::streamsize(std::min<uint64_t>(buf.size(), max_bytes - read)));
+            const std::streamsize got = in.gcount();
+            if (got <= 0) {
+                break;
+            }
+            Fnv(h, buf.data(), size_t(got));
+            read += uint64_t(got);
+        }
+    }
+    out.digest = out.files == 0 ? 0 : h;
+    return out;
 }
 
 std::string EnvText(const EnvList& e) {
@@ -1160,6 +1331,15 @@ std::string ResultJson(const Parsed& p, const Feed& f, const ResultFacts& r) {
     num("frame_gaps", static_cast<long long>(p.frame_gaps.size()));
     num("truncated", p.truncated ? 1 : 0);
     str("recorded_end", p.end ? p.end->reason : std::string("(none: the recording was cut off)"));
+    num("readers_compared", f.ReadersCompared());
+    num("reader_mismatches", f.ReaderMismatches());
+    num("first_reader_mismatch_frame", f.FirstReaderMismatch());
+    num("first_reader_expected", f.FirstReaderExpected());
+    num("first_reader_actual", f.FirstReaderActual());
+    num("pad_users_recorded", h.pad_users != 0 ? h.pad_users : PadUsersFor(p));
+    str("save_check", r.save_check.empty() ? std::string("not checked") : r.save_check);
+    str("users_check", r.users_check.empty() ? std::string("not checked") : r.users_check);
+    str("det_check", r.det_check.empty() ? std::string("not checked") : r.det_check);
     str("note", r.note, true);
     j += "}\n";
     return j;
