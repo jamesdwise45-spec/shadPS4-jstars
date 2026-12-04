@@ -1008,6 +1008,35 @@ int main()
             CHECK(!q.flow.in_room() && g_srv.stubs[sid].room.empty() && q.flow.view().dialog &&
                   q.flow.view().dialog_text[0].find("did not choose Rematch") != std::string::npos);
         }
+        // the host's "<joiner> wants a rematch" never flickers for the whole wait (the joiner's want is refreshed within
+        // its 10 s lifetime, and one missed answer never hides it); once the joiner gives up, it goes away
+        CHECK(session(cp, cq, sid));
+        {
+            Client p(cp), q(cq);
+            p.flow.open_rematch_offer(sid, true);
+            q.flow.open_rematch_offer(sid, false);
+            pump(p), pump(q);
+            press(q, In::Cross);
+            advance({&p, &q}, 5000);
+            int hidden = 0, steps = 0;
+            while (!q.flow.view().dialog && steps < 1000) {
+                advance({&p, &q}, 500);
+                steps++;
+                if (!q.flow.view().dialog && p.flow.view().dialog_title != "Sabo wants a rematch") hidden++;
+                if (steps == 60) {   // one host peek that misses the offer: the hold keeps it up
+                    g_srv.inject.push_back({200, "{\"offered\":false,\"name\":\"\",\"room_ready\":false}"});
+                    for (int k = 0; k < 20 && !g_srv.inject.empty(); k++) {
+                        advance({&p}, 500);
+                        if (p.flow.view().dialog_title != "Sabo wants a rematch") hidden++;
+                    }
+                    CHECK(g_srv.inject.empty());
+                }
+            }
+            CHECK(steps > 200 && hidden == 0);   // the whole wait (about 115 s of it)
+            advance({&p}, 40000);
+            CHECK(p.flow.view().dialog_title == "The online match ended" && p.flow.view().buttons[0].label == "Rematch");
+            CHECK(!p.flow.in_room() && g_srv.stubs[sid].room.empty());
+        }
         // the network goes away for a moment: the joiner keeps waiting; for longer: "Lost contact", honestly, and no room
         CHECK(session(cp, cq, sid));
         {

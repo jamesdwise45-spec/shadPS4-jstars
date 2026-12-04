@@ -133,11 +133,15 @@ inline constexpr int64_t kRematchWaitMs = 120000;     // ... at most this long: 
 inline constexpr int64_t kRematchJoinDelayMs = 1500;  // a Worker without the peek route (404): the joiner asks this long
                                                       // after it opened (the host's head start before the peek existed)
 // Peek backoff (the Worker's daily request budget): the first interval for 20 s, then every 5 s, then every 10 s after
-// a minute. A waiting joiner's "want" lives 10 s on the Worker, so its peeks keep it alive.
-inline constexpr int64_t rematch_peek_interval(int64_t elapsed_ms, int64_t first_ms)
+// a minute (the waiting joiner: every 8 s, so its "want", which lives 10 s on the Worker, never lapses between peeks).
+inline constexpr int64_t rematch_peek_interval(int64_t elapsed_ms, int64_t first_ms, int64_t top_ms = 10000)
 {
-    return elapsed_ms < 20000 ? first_ms : elapsed_ms < 60000 ? 5000 : 10000;
+    return elapsed_ms < 20000 ? first_ms : elapsed_ms < 60000 ? 5000 : top_ms;
 }
+inline constexpr int64_t kRematchWaitPeekTopMs = 8000;
+// The match-ended dialog keeps "<name> wants a rematch" this long after the last answer that said so: one answer that
+// misses the other's offer never hides it; an offer that is really gone (the other stopped waiting) goes away.
+inline constexpr int64_t kRematchOfferHoldMs = 12000;
 inline constexpr int kHeartbeatMisses = 3;   // network failures in a row before "lost contact" (the server drops at 30 s)
 inline constexpr int kRoomNameMax = 24;      // characters
 inline constexpr int kNameMax = 16;          // characters of a player name on screen
@@ -444,6 +448,7 @@ private:
     bool rm_host_ = false, rm_offered_ = false, rm_peek_ok_ = true;
     std::string rm_other_;           // the other player's name (peek)
     int64_t rm_next_peek_ = 0;
+    int64_t rm_offered_at_ = 0;      // the last peek answer that said the other player wants a rematch
     bool rm_wait_ = false;           // the previous joiner waits for the previous host's rematch room (peeks)
     int64_t rm_wait_since_ = 0, rm_wait_peek_ = 0;
     bool rm_old_worker_ = false;     // the peek route is missing: the joiner asks kRematchJoinDelayMs after it opened
@@ -639,14 +644,14 @@ inline void Flow::tick(int64_t now_ms)
         } else if (rm_old_worker_) {
             if (rm_wait_since_ >= 0 && el >= kRematchJoinDelayMs) rematch_ask_after_wait("old_worker");
         } else if (now_ >= rm_wait_peek_ && !waiting(Purpose::RematchPeek)) {
-            rm_wait_peek_ = now_ + rematch_peek_interval(el, kRematchWaitPeekMs);
+            rm_wait_peek_ = now_ + rematch_peek_interval(el, kRematchWaitPeekMs, kRematchWaitPeekTopMs);
             send(Purpose::RematchPeek, req_rematch_peek(rm_sid_, cfg_.who, true));   // "I want a rematch": the host sees it
         }
     }
     if (screen_ == Screen::Rematch) {
         if (rm_offer_since_ < 0 && now_ > 0) rm_offer_since_ = now_;
         const int64_t el = rm_offer_since_ < 0 ? 0 : now_ - rm_offer_since_;
-        if (rm_peek_ok_ && !rm_offered_ && el < kRematchOfferPeekMaxMs && now_ >= rm_next_peek_ &&
+        if (rm_peek_ok_ && el < kRematchOfferPeekMaxMs && now_ >= rm_next_peek_ &&
             !waiting(Purpose::RematchPeek)) {
             rm_next_peek_ = now_ + rematch_peek_interval(el, kRematchPeekMs);
             send(Purpose::RematchPeek, req_rematch_peek(rm_sid_, cfg_.who));
@@ -858,7 +863,7 @@ inline void Flow::reply(int id, const Reply& r)
             }
             if (r.err == Err::RateLimited || (r.err == Err::Busy && r.retry_after_s > 0)) {   // not a miss: wait as asked
                 const int64_t el = rm_wait_since_ < 0 ? 0 : now_ - rm_wait_since_;
-                rm_wait_peek_ = now_ + std::max<int64_t>(rematch_peek_interval(el, kRematchWaitPeekMs),
+                rm_wait_peek_ = now_ + std::max<int64_t>(rematch_peek_interval(el, kRematchWaitPeekMs, kRematchWaitPeekTopMs),
                                                          static_cast<int64_t>(r.retry_after_s) * 1000);
                 return;
             }
@@ -887,10 +892,16 @@ inline void Flow::reply(int id, const Reply& r)
             return;
         }
         if (r.ok() && r.rematch_offered) {
+            if (!rm_offered_) {
+                focus_ = 0;   // Accept
+                log("rematch_offered");
+            }
             rm_offered_ = true;
             rm_other_ = r.rematch_name;
-            focus_ = 0;   // Accept
-            log("rematch_offered");
+            rm_offered_at_ = now_;
+        } else if (r.ok() && rm_offered_ && now_ - rm_offered_at_ >= kRematchOfferHoldMs) {
+            rm_offered_ = false;   // the other player stopped waiting
+            log("rematch_offer_gone");
         }
         return;
     case Purpose::Leave:
