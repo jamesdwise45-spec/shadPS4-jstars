@@ -63,6 +63,7 @@ struct HostLoopConfig {
     int interrupt_ms = 500;
     int disconnect_ms = 3000;
     int max_prediction = 0;           // 0 = delay-based (Tick); 1..24 = resim mode (TickRequests); both PCs must agree
+    Netcore::PadMask pad_mask = Netcore::PadMask::Exact; // which prediction differences need a re-run (this PC only)
 };
 
 struct HostLoopHooks {

@@ -742,6 +742,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/netcore/hash.h
             src/jstars/netcore/input_queue.cpp
             src/jstars/netcore/input_queue.h
+            src/jstars/netcore/pad_mask.cpp
+            src/jstars/netcore/pad_mask.h
             src/jstars/netcore/netcore.h
             src/jstars/netcore/protocol.cpp
             src/jstars/netcore/protocol.h

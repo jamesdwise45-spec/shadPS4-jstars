@@ -81,6 +81,10 @@ struct Options {
     u64 test_seed = 0;
     bool test_lag_resim_only = false; // JSTARS_NETPLAY_TEST_LAG_WHEN=resim: impairment only while predicting
     int max_delay = 0; // JSTARS_NETPLAY_MAX_DELAY=<frames>: cap the adaptive input delay (0 = default)
+    // JSTARS_NETPLAY_PAD_MASK (netcore/pad_mask.h): which prediction differences cost a re-run. 1 (default) = ignore
+    // unread button bits and stick moves inside the game's deadzone, 2 = also left-stick moves that hold no direction,
+    // 0 = every byte. Only this PC's re-run decision; the inputs themselves stay complete.
+    Netcore::PadMask pad_mask = Netcore::PadMask::Deadzone;
     // Frame-paced guest audio (audio_gate.h): JSTARS_NETPLAY_DET_AUDIO (on under netplay, =0 off).
     bool det_audio = false;
     AudioGate::Config audio{};
@@ -276,6 +280,9 @@ Options ParseOptions() {
     }
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_MAX_DELAY"); v2 != nullptr && *v2 != '\0') {
         o.max_delay = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 1, 8);
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_PAD_MASK"); v2 != nullptr && *v2 != '\0') {
+        o.pad_mask = static_cast<Netcore::PadMask>(std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 0, 2));
     }
     // Frame-paced guest audio (audio_gate.h).
     o.det_audio = AudioGate::ParseOn(v, std::getenv("JSTARS_NETPLAY_DET_AUDIO"));
@@ -804,7 +811,12 @@ bool SetupLink(State& s) {
     BeginMatchFiles(s, info);
     lc.process_nonce = Random64();
     lc.max_prediction = s.opt.window; // 0 = delay-based
+    lc.pad_mask = s.opt.pad_mask;
     if (s.opt.window > 0) {
+        static constexpr const char* kMaskName[] = {"every byte", "deadzone + unread buttons",
+                                                    "deadzone + unread buttons + left stick without direction"};
+        LOG_INFO(Lib_Pad, "jstars netplay: prediction check (JSTARS_NETPLAY_PAD_MASK={}): {}",
+                 static_cast<int>(s.opt.pad_mask), kMaskName[static_cast<int>(s.opt.pad_mask)]);
         lc.min_delay = 1;
     }
     if (s.opt.max_delay > 0) {
@@ -1029,10 +1041,11 @@ void Finish(State& s) {
         const auto& st = s.loop->GetSession()->Stats();
         LOG_INFO(Lib_Pad,
                  "jstars netplay: resim session totals: {} frames, {} re-run frames, {} corrections (max depth {}), "
-                 "{} saves, {} checksums; predicted remote inputs {} ({} wrong); checkpoints agreed {} (newest "
-                 "frame {}), final frame {}",
+                 "{} saves, {} checksums; predicted remote inputs {} ({} wrong, {} differed only in unread pad "
+                 "fields); checkpoints agreed {} (newest frame {}), final frame {}",
                  st.frames, st.resim_frames, st.resims, st.max_resim_depth, st.saves, st.checksums,
-                 st.predicted_inputs, st.mispredicted_inputs, st.checkpoints_agreed, st.agreed_frame,
+                 st.predicted_inputs, st.mispredicted_inputs, st.masked_predictions, st.checkpoints_agreed,
+                 st.agreed_frame,
                  s.loop->GetSession()->FinalizedFrame());
     }
     if (s.opt.test_lag_us > 0 || s.opt.test_loss_pct > 0) {
@@ -1707,6 +1720,7 @@ bool ResimNet(ResimNetInfo* out) {
     out->checkpoints_agreed = st.checkpoints_agreed;
     out->predicted = st.predicted_inputs;
     out->mispredicted = st.mispredicted_inputs;
+    out->masked = st.masked_predictions;
     out->resims = st.resims;
     out->max_depth = st.max_resim_depth;
     out->delay = ses->InputDelay();

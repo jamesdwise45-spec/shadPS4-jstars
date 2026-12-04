@@ -7,6 +7,7 @@
 #include "delay_policy.h"
 #include "hash.h"
 #include "input_queue.h"
+#include "pad_mask.h"
 #include "protocol.h"
 #include "replay.h"
 #include "session.h"

@@ -225,6 +225,7 @@ void HostLoop::StartSession(int64_t now) {
     sc.min_delay = cfg_.min_delay;
     sc.max_delay = cfg_.max_delay;
     sc.max_prediction = cfg_.max_prediction; // 0 = delay-based: never run a frame without both inputs
+    sc.pad_mask = cfg_.pad_mask;
     sc.checksum_interval = 1;
     sc.adaptive_delay = cfg_.adaptive_delay;
     sc.time_sync = cfg_.time_sync;

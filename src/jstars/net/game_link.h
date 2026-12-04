@@ -92,6 +92,7 @@ struct ResimNetInfo {
     Netcore::Frame confirmed = Netcore::kNoFrame, finalized = Netcore::kNoFrame, current = 0;
     Netcore::Frame agreed = Netcore::kNoFrame;
     u64 checkpoints_agreed = 0, predicted = 0, mispredicted = 0, resims = 0;
+    u64 masked = 0; // predicted inputs that differed only in pad fields the game does not read (no re-run)
     int max_depth = 0, delay = 0, limit = 0;
     bool correction_pending = false; // a misprediction waits for its resim (next frame)
     double rtt_ms = 0;
