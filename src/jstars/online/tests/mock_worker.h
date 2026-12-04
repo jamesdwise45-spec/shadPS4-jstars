@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 jamesdwise45-spec
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// mock_worker.h -- an in-process stand-in for the meeting Worker's rooms and quick-match API v1 (research LOBBY_ROOMS_API.md),
+// mock_worker.h -- an in-process stand-in for the meeting Worker's rooms and quick-match API v1.3 (research LOBBY_ROOMS_API.md),
 // for the lobby host tests: create, list, get, join, join by code, leave, heartbeat, ready (both ready -> starting + session),
 // quick / poll / cancel, the error bodies, compatibility checks, slot moves and ready resets. Deterministic (counter-based ids).
-// Not the server: the traversal lane's Worker is the reference; this follows its spec text.
+// Not the server: the Worker (project tools/jstars-lobby/cloudflare, worker.js and its tests) is the reference. v1.3 parts:
+// per-role session keys (each member sees only its own), list slots without ready flags, the name markup set dropped,
+// a ready that repeats the member's values changes nothing, ready changes limited (4 at once, then 1 per 3 s: set now_ms),
+// busy answers carry retry_after_s 5.
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -19,7 +24,13 @@ namespace MockWorker {
 
 using JStars::Online::Json::Value;
 
-struct Member { std::string token, name, pid; bool ready = false; std::string save; };
+struct Member {
+    std::string token, name, pid;
+    bool ready = false;
+    std::string save;
+    double rt = 4;          // ready-change tokens (worker.js readyLimit: burst 4, one per 3 s)
+    int64_t ra = -1;
+};
 struct Room {
     std::string id, code, name, mode, build, privacy, region;
     Member* slot[2] = {nullptr, nullptr};
@@ -27,6 +38,7 @@ struct Room {
     bool used[2] = {false, false};
     std::string state = "open";
     std::string nonce, sid;
+    std::string keys[2];             // v1.3: the role keys (host, join)
     bool closed = false;
     mutable std::string blob;        // the host's save_blob, handed to the joiner once (then gone)
 };
@@ -38,6 +50,7 @@ public:
     std::vector<std::string> order;
     std::map<std::string, Ticket> tickets;
     int counter = 0;
+    int64_t now_ms = 0;           // the tests' clock (ready-change limit)
     int calls = 0;
     bool down = false;          // every call: no answer (status 0)
     std::vector<std::pair<int, std::string>> inject;   // the next calls get these answers (oldest first)
@@ -102,8 +115,19 @@ public:
             if (verb == "heartbeat") return {200, "{\"room\":" + room_json(r, you) + "}"};
             if (verb == "ready") {
                 if (r.state == "starting") return err(409, "wrong_state");
-                r.slot[you]->ready = j.get_bool("ready");
-                r.slot[you]->save = j.get_str("save");
+                Member& me = *r.slot[you];
+                const bool want = j.get_bool("ready");
+                const Value* sv = j.find("save");
+                // v1.3: a ready that repeats this member's values changes nothing (no write, no limit)
+                if (me.ready == want && (!sv || j.get_str("save") == me.save) && !j.find("save_blob") && !j.find("cands"))
+                    return {200, "{\"room\":" + room_json(r, you) + "}"};
+                if (me.ra < 0) me.ra = now_ms;
+                me.rt = std::min(4.0, me.rt + static_cast<double>(now_ms - me.ra) / 3000.0);
+                me.ra = now_ms;
+                if (me.rt < 1) return err(429, "rate_limited", static_cast<int>((1 - me.rt) * 3) + 1);
+                me.rt -= 1;
+                r.slot[you]->ready = want;
+                if (sv) r.slot[you]->save = j.get_str("save");
                 if (j.find("save_blob")) {
                     const std::string b = j.get_str("save_blob");
                     if (you != 0) return err(400, "bad_request");
@@ -123,6 +147,8 @@ public:
                     r.nonce = b;
                     std::snprintf(b, sizeof b, "%032llx", 0xa1b2c3d4ull + counter);
                     r.sid = b;
+                    r.keys[0] = next_hex(32);
+                    r.keys[1] = next_hex(32);
                     stubs[r.sid] = Stub{{r.slot[0]->pid, r.slot[1]->pid}, {}};
                 }
                 return {200, "{\"room\":" + room_json(r, you) + "}"};
@@ -131,9 +157,26 @@ public:
         return err(404, "not_found");
     }
 
-    static std::pair<int, std::string> err(int status, const char* code)
+    static std::pair<int, std::string> err(int status, const char* code, int retry_after_s = -1)
     {
-        return {status, std::string("{\"error\":\"") + code + "\",\"message\":\"x\",\"retry_after_s\":0}"};
+        // v1.3: busy carries retry_after_s 5 (worker.js LIMITS.busyRetryS)
+        if (retry_after_s < 0) retry_after_s = std::string(code) == "busy" ? 5 : 0;
+        return {status, std::string("{\"error\":\"") + code + "\",\"message\":\"x\",\"retry_after_s\":" +
+                            std::to_string(retry_after_s) + "}"};
+    }
+
+    // worker.js cleanName, the parts the tests need: the markup set dropped, spaces collapsed, cut, default.
+    static std::string clean_name(const std::string& in, size_t max, const char* dflt)
+    {
+        std::string o;
+        for (char c : in) {
+            if (std::string("%\\<>{}[]~^|\"`").find(c) != std::string::npos) continue;
+            if (c == ' ' && (o.empty() || o.back() == ' ')) continue;
+            o += c;
+        }
+        while (!o.empty() && o.back() == ' ') o.pop_back();
+        if (o.size() > max) o.resize(max);
+        return o.empty() ? std::string(dflt) : o;
     }
 
     std::string next_hex(int n)
@@ -143,7 +186,7 @@ public:
         return std::string(b).substr(0, n);
     }
 
-    std::string room_json(const Room& r, int you)
+    std::string room_json(const Room& r, int you, bool list = false)
     {
         Value o = Value::object();
         o.set("id", Value::string(r.id));
@@ -159,7 +202,7 @@ public:
             if (!r.slot[s]) { slots.push(Value::null()); continue; }
             Value x = Value::object();
             x.set("name", Value::string(r.slot[s]->name));
-            x.set("ready", Value::boolean(r.slot[s]->ready));
+            if (!list) x.set("ready", Value::boolean(r.slot[s]->ready));   // v1.3: the list has no ready flags
             slots.push(x);
         }
         o.set("slots", slots);
@@ -171,6 +214,7 @@ public:
                 se.set("nonce", Value::string(r.nonce));
                 se.set("sid", Value::string(r.sid));
                 se.set("role", Value::string(you == 0 ? "host" : "join"));
+                se.set("key", Value::string(r.keys[you == 0 ? 0 : 1]));   // only its own role's key
                 se.set("peer_cands", Value::array());
                 if (you == 1 && !r.blob.empty()) {
                     se.set("save_blob", Value::string(r.blob));
@@ -190,7 +234,10 @@ public:
 
     Member* add_member(Room& r, int s, const Value& j, const std::string& token = {})
     {
-        r.m[s] = Member{token.empty() ? next_hex(32) : token, j.get_str("name"), j.get_str("pid"), false, {}};
+        r.m[s] = Member{};
+        r.m[s].token = token.empty() ? next_hex(32) : token;
+        r.m[s].name = clean_name(j.get_str("name"), 16, "Player");
+        r.m[s].pid = j.get_str("pid");
         r.slot[s] = &r.m[s];
         return r.slot[s];
     }
@@ -202,7 +249,7 @@ public:
         static const char* alpha = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
         unsigned v = 0x2A3B5C7u + counter * 7919u;
         for (int i = 0; i < 6; i++) { r.code += alpha[v % 32]; v /= 32; v += 13; }
-        r.name = j.get_str("room_name");
+        r.name = clean_name(j.get_str("room_name"), 24, "Room");
         r.mode = j.get_str("mode");
         r.build = j.get_str("build");
         r.privacy = j.get_str("privacy", "open");
@@ -233,7 +280,7 @@ public:
             if (r.closed || r.privacy != "open" || r.state != "open" || r.mode != mode || r.build != build) continue;
             if (!first) out += ",";
             first = false;
-            out += room_json(r, -1);
+            out += room_json(r, -1, true);
         }
         return {200, out + "]}"};
     }

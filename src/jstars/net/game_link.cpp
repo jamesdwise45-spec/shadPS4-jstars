@@ -128,6 +128,7 @@ struct Options {
     std::string sid;             // JSTARS_NETPLAY_SID: must equal SessionId(nonce)
     std::string signal_url;      // JSTARS_SIGNAL_URL ("" = no meeting server: the ladder's own steps only)
     std::string signal_token;    // JSTARS_NETPLAY_TOKEN: the lobby member token
+    std::string signal_key;      // JSTARS_NETPLAY_KEY: this side's role key (API v1.3), proof for lists, GETs and relay
     std::string stun_server;     // JSTARS_STUN_SERVER (default stun.cloudflare.com:3478)
     bool port_map = true;        // JSTARS_NETPLAY_PORT_MAP=0: no router port mapping while hosting
     std::string status_file;     // JSTARS_NETPLAY_STATUS_FILE (default: net_status.txt next to the join code)
@@ -322,6 +323,12 @@ void ParseLadderOptions(Options& o) {
     }
     o.signal_url = EnvText("JSTARS_SIGNAL_URL");
     o.signal_token = EnvText("JSTARS_NETPLAY_TOKEN");
+    o.signal_key = EnvText("JSTARS_NETPLAY_KEY");
+    if (!o.signal_key.empty() &&
+        (o.signal_key.size() != 32 || o.signal_key.find_first_not_of("0123456789abcdef") != std::string::npos)) {
+        LOG_ERROR(Lib_Pad, "jstars netplay: JSTARS_NETPLAY_KEY must be 32 lower-case hex digits; not used");
+        o.signal_key.clear();
+    }
     o.stun_server = EnvText("JSTARS_STUN_SERVER");
     o.port_map = EnvText("JSTARS_NETPLAY_PORT_MAP") != "0";
     o.status_file = EnvText("JSTARS_NETPLAY_STATUS_FILE");
@@ -1304,6 +1311,7 @@ bool RunLadder(State& s, UdpConfig& cfg, NetAddress* peer) {
     co.port = co.joiner ? 0 : s.opt.port;
     co.signal_url = s.opt.signal_url;
     co.token = s.opt.signal_token;
+    co.key = s.opt.signal_key;
     if (!s.opt.stun_server.empty()) {
         co.stun_server = s.opt.stun_server;
     }

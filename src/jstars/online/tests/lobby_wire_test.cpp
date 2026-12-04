@@ -133,6 +133,20 @@ int main()
         CHECK(display_name("a\tb\nc", 16, "P") == "a?b?c");                          // control characters
     }
 
+    // ---- API v1.3: the member's own role key in the session; a bad key is dropped, never used ----
+    {
+        const std::string room = "{\"room\":{\"id\":\"r1\",\"mode\":\"enhanced\",\"state\":\"starting\",\"you\":1,\"slots\":[{\"name\":\"A\"},{\"name\":\"B\"}],"
+                                 "\"session\":{\"nonce\":\"0102030405060708\",\"sid\":\"8792504b34d1becad4ebf22abc3babc3\",\"role\":\"join\","
+                                 "\"key\":\"00112233445566778899aabbccddeeff\",\"peer_cands\":[]}}}";
+        const Reply r = parse(200, room);
+        CHECK(r.ok() && r.room.session.present && r.room.session.key == "00112233445566778899aabbccddeeff");
+        std::string bad = room;
+        bad.replace(bad.find("00112233445566778899aabbccddeeff"), 32, "00112233445566778899AABBCCDDEEFF");
+        CHECK(parse(200, bad).room.session.key.empty());
+        // the list's slots carry no ready flags any more (v1.3): read as not ready
+        const Reply l = parse(200, "{\"rooms\":[{\"id\":\"r2\",\"mode\":\"enhanced\",\"state\":\"open\",\"slots\":[{\"name\":\"A\"},null]}]}");
+        CHECK(l.ok() && l.rooms.size() == 1 && l.rooms[0].slots[0].present && !l.rooms[0].slots[0].ready);
+    }
     std::printf("lobby_wire_test: %d checks, %d failed\n", checks, fails);
     return fails || checks == 0 ? 1 : 0;
 }

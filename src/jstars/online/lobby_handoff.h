@@ -34,6 +34,7 @@ inline constexpr int64_t kQuitGraceMs = 8000; // the launcher ends the game by P
 // Environment names (INGAME_LOBBY_DESIGN 1b; LOBBY_ROOMS_API "The linked relaunch").
 inline constexpr const char* kEnvNonce = "JSTARS_NETPLAY_NONCE";
 inline constexpr const char* kEnvSid = "JSTARS_NETPLAY_SID";
+inline constexpr const char* kEnvKey = "JSTARS_NETPLAY_KEY";   // API v1.3: this side's role key (lists, GETs, relay)
 inline constexpr const char* kEnvSignal = "JSTARS_SIGNAL_URL";
 inline constexpr const char* kEnvAutostart = "JSTARS_NETPLAY_AUTOSTART";
 inline constexpr const char* kEnvLobbySession = "JSTARS_LOBBY_SESSION";
@@ -52,6 +53,7 @@ struct Handoff {
     int64_t made_ms = 0;     // the PC's steady clock (ms) when written; the reader is on the same PC
     bool host = false;
     std::string nonce, sid, room;
+    std::string key;         // link: this side's role key (32 hex, API v1.3; "" from a v1.2 server)
     Mode mode = Mode::Base;
     std::string build;
     std::string reason;      // return: plain words ("" = the player left)
@@ -88,6 +90,7 @@ inline std::string handoff_json(const Handoff& h)
         j.set("nonce", Json::Value::string(h.nonce));
         j.set("sid", Json::Value::string(h.sid));
         j.set("room", Json::Value::string(h.room));
+        if (is_hex(h.key, 32)) j.set("key", Json::Value::string(h.key));
     } else {
         j.set("reason", Json::Value::string(utf8_cut(h.reason, 200)));
         if (h.rematch && is_hex(h.sid, 32)) {
@@ -126,6 +129,8 @@ inline std::string parse_handoff(const std::string& text, const std::string& exp
         if (!is_hex(h.nonce, 16)) return "bad nonce";
         if (!is_hex(h.sid, 32)) return "bad sid";
         if (h.room.size() > 32) return "bad room";
+        h.key = j.get_str("key");
+        if (!h.key.empty() && !is_hex(h.key, 32)) return "bad key";
     } else {
         h.reason = utf8_cut(j.get_str("reason"), 200);
         h.rematch = j.get_bool("rematch") && is_hex(j.get_str("sid"), 32);
@@ -156,6 +161,7 @@ inline std::vector<std::pair<std::string, std::string>> handoff_env(const Handof
     e.emplace_back("JSTARS_NETPLAY", link ? (h.host ? "host:" + std::to_string(kHostPort) : std::string("join:lobby")) : std::string());
     e.emplace_back(kEnvNonce, link ? h.nonce : std::string());
     e.emplace_back(kEnvSid, link ? h.sid : std::string());
+    e.emplace_back(kEnvKey, link ? h.key : std::string());
     e.emplace_back(kEnvAutostart, link ? "charsel" : std::string());
     e.emplace_back(kEnvLobbySession, link ? "1" : std::string());
     e.emplace_back(kEnvLobbyRoom, link ? h.room : std::string());
@@ -176,6 +182,7 @@ inline bool handoff_from_room(const Room& r, const std::string& build, Handoff* 
     h.host = r.session.host;
     h.nonce = r.session.nonce;
     h.sid = r.session.sid;
+    h.key = is_hex(r.session.key, 32) ? r.session.key : std::string();
     h.room = r.id;
     h.mode = r.mode;
     h.build = build;

@@ -87,6 +87,7 @@ struct FakeWorker {
         int64_t t_ms;
         bool post;
         std::string path, body;
+        std::string proof; // the x-jstars-proof header ("" = none)
     };
     std::mutex mu;
     Clock::time_point t0 = Clock::now();
@@ -100,6 +101,7 @@ struct FakeWorker {
     int age_s = 1;
     int turn_status = 200;
     std::string turn_body;
+    int turn_busy_n = 0;        // the next N /v1/turn answer 503 busy, retry_after_s 5 (API v1.3)
     bool drop_sessions = false; // GET answers 404 (session expired) once, then clears
 
     void Force(int n, int status, std::string body) {
@@ -109,7 +111,7 @@ struct FakeWorker {
         force_body = std::move(body);
     }
 
-    HttpResponse Handle(const std::string& url, const std::string& body) {
+    HttpResponse Handle(const std::string& url, const std::string& body, const std::string& proof = {}) {
         std::lock_guard lk(mu);
         HttpResponse r;
         const std::string base = "https://worker.test";
@@ -118,7 +120,7 @@ struct FakeWorker {
             return r;
         }
         const std::string path = url.substr(base.size());
-        log.push_back({MsSince(t0), !body.empty(), path, body});
+        log.push_back({MsSince(t0), !body.empty(), path, body, proof});
         if (force_n != 0) {
             if (force_n > 0)
                 --force_n;
@@ -127,6 +129,12 @@ struct FakeWorker {
             return r;
         }
         if (path == "/v1/turn") {
+            if (turn_busy_n > 0) {
+                --turn_busy_n;
+                r.status = 503;
+                r.body = R"({"error":"busy","message":"x","retry_after_s":5})";
+                return r;
+            }
             r.status = turn_status;
             r.body = turn_status == 200 ? turn_body
                                         : json{{"error", "turn_unavailable"}, {"message", "no"}, {"retry_after_s", 0}}.dump();
@@ -206,9 +214,10 @@ struct FakeWorker {
 class FakeHttp final : public HttpClient {
 public:
     explicit FakeHttp(std::shared_ptr<FakeWorker> w) : w_(std::move(w)) {}
-    HttpResponse Request(const std::string& url, const std::string& body, int timeout_ms) override {
+    HttpResponse Request(const std::string& url, const std::string& body, int timeout_ms,
+                         const std::string& proof) override {
         (void)timeout_ms;
-        return w_->Handle(url, body);
+        return w_->Handle(url, body, proof);
     }
 
 private:
@@ -219,10 +228,18 @@ static WorkerSignalConfig Cfg(uint64_t nonce, bool joiner, const std::string& ba
                               const std::string& token = "") {
     WorkerSignalConfig c;
     c.token = token;
+    c.lobby = !token.empty(); // member tokens exist only in lobby sessions
     c.base_url = base;
     c.stun_server = "localhost:3478"; // never a real host name in tests
     c.nonce = nonce;
     c.joiner = joiner;
+    return c;
+}
+
+static WorkerSignalConfig LobbyCfg(uint64_t nonce, bool joiner, const std::string& key) {
+    WorkerSignalConfig c = Cfg(nonce, joiner);
+    c.lobby = true;
+    c.key = key;
     return c;
 }
 
@@ -499,12 +516,13 @@ static void TestTurn() {
         w->turn_body = R"({"username":"u1","credential":"c1","ttl_s":14400,"urls":[
             "turn:localhost:3478?transport=udp","turn:localhost:3478?transport=tcp","turns:localhost:5349?transport=tcp",
             "turn:127.0.0.1:53?transport=udp","stun:localhost:3478"]})";
-        auto s = Internal::MakeWorkerSignalScaled(Cfg(7, true), std::make_unique<FakeHttp>(w), 10);
+        auto s = Internal::MakeWorkerSignalScaled(LobbyCfg(7, true, "00112233445566778899aabbccddeeff"),
+                                                  std::make_unique<FakeHttp>(w), 10);
         TurnCreds tc;
         CHECK(s->TakeTurn(&tc) == -1, "no request -> -1");
         s->RequestTurn();
         CHECK(WaitFor([&] { return s->TakeTurn(&tc) != 0; }, 2000) && s->TakeTurn(&tc) == 1, "turn ok");
-        CHECK(tc.username == "u1" && tc.credential == "c1", "turn creds");
+        CHECK(tc.username == "u1" && tc.credential == "c1" && tc.ttl_s == 14400, "turn creds");
         CHECK(!tc.servers.empty() && tc.servers[0] == NetAddress::Loopback4(3478), "best first (localhost v4)");
         bool has53 = false, bad_port = false, order = true, seen6 = false;
         for (const auto& a : tc.servers) {
@@ -520,8 +538,10 @@ static void TestTurn() {
         CHECK(log.size() == 1 && log[0].path == "/v1/turn", "one turn POST");
         if (!log.empty()) {
             const json j = json::parse(log[0].body, nullptr, false);
-            CHECK(j.is_object() && j["sid"] == SessionId(7) && j["role"] == "join" && j["token"] == "", "turn body: %s",
-                  log[0].body.c_str());
+            // API v1.3: the role key, never the nonce; no empty token
+            CHECK(j.is_object() && j["sid"] == SessionId(7) && j["role"] == "join" &&
+                      j["key"] == "00112233445566778899aabbccddeeff" && !j.contains("token") && !j.contains("nonce"),
+                  "turn body: %s", log[0].body.c_str());
         }
         s->RequestTurn(); // once only
         SleepMs(30);
@@ -530,10 +550,72 @@ static void TestTurn() {
     { // 503 turn_unavailable
         auto w = std::make_shared<FakeWorker>();
         w->turn_status = 503;
-        auto s = Internal::MakeWorkerSignalScaled(Cfg(8, false), std::make_unique<FakeHttp>(w), 10);
+        auto s = Internal::MakeWorkerSignalScaled(LobbyCfg(8, false, "00112233445566778899aabbccddeeff"),
+                                                  std::make_unique<FakeHttp>(w), 10);
         s->RequestTurn();
         TurnCreds tc;
         CHECK(WaitFor([&] { return s->TakeTurn(&tc) != 0; }, 2000) && s->TakeTurn(&tc) == -1, "turn 503 -> -1");
+        CHECK(w->Log().size() == 1, "turn_unavailable is not retried");
+        CHECK(s->State() != "unavailable", "turn_unavailable is not a server-wide state: %s", s->State().c_str());
+    }
+    { // API v1.3: a join-code session gets no relay; nothing is asked
+        auto w = std::make_shared<FakeWorker>();
+        w->turn_body = R"({"username":"u","credential":"c","ttl_s":1200,"urls":["turn:127.0.0.1:3478?transport=udp"]})";
+        auto s = Internal::MakeWorkerSignalScaled(Cfg(10, true), std::make_unique<FakeHttp>(w), 10);
+        s->RequestTurn();
+        TurnCreds tc;
+        CHECK(s->TakeTurn(&tc) == -1, "join code: turn -1 at once");
+        s->RenewTurn();
+        CHECK(s->TakeTurn(&tc) == -1, "join code: no renewal either");
+        SleepMs(50);
+        CHECK(w->Log().empty(), "join code: no /v1/turn request");
+    }
+    { // API v1.3: 503 busy (retry_after_s 5) is waited out, then asked again
+        auto w = std::make_shared<FakeWorker>();
+        w->turn_body = R"({"username":"u","credential":"c","ttl_s":1200,"urls":["turn:127.0.0.1:3478?transport=udp"]})";
+        w->turn_busy_n = 1;
+        auto s = Internal::MakeWorkerSignalScaled(LobbyCfg(13, true, "00112233445566778899aabbccddeeff"),
+                                                  std::make_unique<FakeHttp>(w), 10);
+        s->RequestTurn();
+        TurnCreds tc;
+        CHECK(WaitFor([&] { return s->TakeTurn(&tc) != 0; }, 2000) && s->TakeTurn(&tc) == 1 && tc.ttl_s == 1200,
+              "turn after busy");
+        const auto log = w->Log();
+        CHECK(log.size() == 2 && log[1].t_ms - log[0].t_ms >= 45, "busy waited %d (%zu)",
+              log.size() == 2 ? int(log[1].t_ms - log[0].t_ms) : -1, log.size());
+    }
+    { // API v1.3: renewal while linked (the relay path still in use), none after bye
+        auto w = std::make_shared<FakeWorker>();
+        w->turn_body = R"({"username":"u","credential":"c","ttl_s":1200,"urls":["turn:127.0.0.1:3478?transport=udp"]})";
+        auto s = Internal::MakeWorkerSignalScaled(LobbyCfg(14, true, "00112233445566778899aabbccddeeff"),
+                                                  std::make_unique<FakeHttp>(w), 10);
+        s->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+        s->RequestTurn();
+        TurnCreds tc;
+        CHECK(WaitFor([&] { return s->TakeTurn(&tc) != 0; }, 2000) && s->TakeTurn(&tc) == 1, "first creds");
+        s->Linked();
+        CHECK(WaitFor([&] { return s->State() == "linked"; }, 1000), "linked");
+        w->turn_body = R"({"username":"u2","credential":"c2","ttl_s":1200,"urls":["turn:127.0.0.1:3478?transport=udp"]})";
+        s->RenewTurn();
+        CHECK(s->TakeTurn(&tc) == 0 || tc.username == "u2", "renewal pending");
+        CHECK(WaitFor([&] { return s->TakeTurn(&tc) == 1 && tc.username == "u2"; }, 2000), "renewed after linked");
+        size_t turns = 0, others_after = 0;
+        bool after_link = false;
+        for (const auto& r : w->Log()) {
+            if (r.path.find("/linked") != std::string::npos)
+                after_link = true;
+            else if (r.path == "/v1/turn")
+                ++turns;
+            else if (after_link)
+                ++others_after;
+        }
+        CHECK(turns == 2 && others_after == 0, "two turn asks, no polling after linked (%zu, %zu)", turns, others_after);
+        auto s2 = Internal::MakeWorkerSignalScaled(LobbyCfg(15, true, "00112233445566778899aabbccddeeff"),
+                                                   std::make_unique<FakeHttp>(w), 10);
+        s2->Bye();
+        SleepMs(30);
+        s2->RenewTurn();
+        CHECK(s2->TakeTurn(&tc) == -1, "no renewal after bye");
     }
 }
 
@@ -779,7 +861,8 @@ static void TestClosedToday() {
     // closed_today on the TURN call
     auto w2 = std::make_shared<FakeWorker>();
     w2->Force(-1, 503, R"({"error":"closed_today","message":"x","retry_after_s":0})");
-    auto s2 = Internal::MakeWorkerSignalScaled(Cfg(28, true), std::make_unique<FakeHttp>(w2), 10);
+    auto s2 = Internal::MakeWorkerSignalScaled(LobbyCfg(28, true, "00112233445566778899aabbccddeeff"),
+                                               std::make_unique<FakeHttp>(w2), 10);
     s2->RequestTurn();
     CHECK(WaitFor([&] { return s2->TakeTurn(&tc) == -1; }, 1000) && s2->State() == "closed today", "turn closed today");
 }
@@ -836,29 +919,79 @@ static void TestToken() {
               post.find("token") == std::string::npos,
           "no token key for join codes: %s", post.c_str());
 
-    // A lobby session without a token proves itself with the session nonce (API v1.2), in every body.
+    // API v1.3: the linked relaunch has no token; the role key proves it in list POSTs, the relay ask and the GET
+    // header; never the session nonce there. bye still works with the key.
+    const std::string key = "0123456789abcdef0123456789abcdef";
     auto w3 = std::make_shared<FakeWorker>();
     w3->turn_body = w->turn_body;
-    WorkerSignalConfig c3 = Cfg(0x0123456789abcdefull, true);
-    c3.lobby = true;
-    auto s3 = Internal::MakeWorkerSignalScaled(c3, std::make_unique<FakeHttp>(w3), 10);
+    auto s3 = Internal::MakeWorkerSignalScaled(LobbyCfg(0x0123456789abcdefull, true, key), std::make_unique<FakeHttp>(w3),
+                                               10);
     s3->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
     s3->RequestTurn();
     CHECK(WaitFor([&] { return s3->TakeTurn(&tc) != 0; }, 1000), "lobby turn answered");
-    std::string post3, turn3;
     const std::string sid3 = SessionId(0x0123456789abcdefull);
+    CHECK(WaitFor([&] { return HasReq(*w3, "/v1/s/" + sid3 + "/join", false); }, 1000), "lobby GET made");
+    std::string post3, turn3;
     CHECK(HasReq(*w3, "/v1/s/" + sid3 + "/join", true, &post3) && HasReq(*w3, "/v1/turn", true, &turn3),
           "lobby requests made");
     const json jp3 = json::parse(post3, nullptr, false), jt3 = json::parse(turn3, nullptr, false);
-    CHECK(jp3.is_object() && jp3["nonce"] == "0123456789abcdef" && !jp3.contains("token"), "lobby POST nonce: %s",
+    CHECK(jp3.is_object() && jp3["key"] == key && !jp3.contains("token") && !jp3.contains("nonce"), "lobby POST key: %s",
           post3.c_str());
-    CHECK(jt3.is_object() && jt3["nonce"] == "0123456789abcdef" && !jt3.contains("token") && jt3["role"] == "join",
-          "lobby turn nonce: %s", turn3.c_str());
+    CHECK(jt3.is_object() && jt3["key"] == key && !jt3.contains("token") && !jt3.contains("nonce") && jt3["role"] == "join",
+          "lobby turn key: %s", turn3.c_str());
+    bool gets_ok = true, posts_plain = true;
+    size_t gets = 0;
+    for (const auto& r : w3->Log()) {
+        if (r.post) {
+            posts_plain = posts_plain && r.proof.empty();
+        } else {
+            ++gets;
+            gets_ok = gets_ok && r.proof == key;
+        }
+    }
+    CHECK(gets > 0 && gets_ok, "every lobby GET carries x-jstars-proof: the key (%zu)", gets);
+    CHECK(posts_plain, "POSTs carry their proof in the body only");
     s3->Bye();
     std::string bye3;
     CHECK(WaitFor([&] { return HasReq(*w3, "/v1/s/" + sid3 + "/join/bye", true, &bye3); }, 1000) &&
-              bye3.find("\"nonce\":\"0123456789abcdef\"") != std::string::npos,
-          "lobby bye nonce: %s", bye3.c_str());
+              bye3.find("\"key\":\"" + key + "\"") != std::string::npos && bye3.find("nonce") == std::string::npos,
+          "lobby bye key: %s", bye3.c_str());
+
+    // The member token wins over the key (the in-lobby launcher has both), in the GET header too.
+    auto w4 = std::make_shared<FakeWorker>();
+    WorkerSignalConfig c4 = LobbyCfg(41, false, key);
+    c4.token = token;
+    auto s4 = Internal::MakeWorkerSignalScaled(c4, std::make_unique<FakeHttp>(w4), 10);
+    s4->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    CHECK(WaitFor([&] { return HasReq(*w4, "/v1/s/" + SessionId(41) + "/host", false); }, 1000), "token GET made");
+    std::string post4;
+    CHECK(HasReq(*w4, "/v1/s/" + SessionId(41) + "/host", true, &post4) && post4.find(token) != std::string::npos &&
+              post4.find(key) == std::string::npos,
+          "token in the POST: %s", post4.c_str());
+    bool proof4 = true;
+    for (const auto& r : w4->Log())
+        if (!r.post)
+            proof4 = proof4 && r.proof == token;
+    CHECK(proof4, "token in the GET header");
+
+    // A lobby session with neither: lists and relay carry nothing (the Worker refuses them), but bye and linked still
+    // prove it with the session nonce.
+    auto w5 = std::make_shared<FakeWorker>();
+    auto s5 = Internal::MakeWorkerSignalScaled(LobbyCfg(0x0123456789abcdefull, false, ""), std::make_unique<FakeHttp>(w5),
+                                               10);
+    s5->Publish({{PathKind::Lan, NetAddress::V4(10, 0, 0, 1, 1)}});
+    std::string post5;
+    CHECK(WaitFor([&] { return HasReq(*w5, "/v1/s/" + sid3 + "/host", true, &post5); }, 1000) &&
+              post5.find("nonce") == std::string::npos,
+          "no nonce in a list POST: %s", post5.c_str());
+    s5->Bye();
+    std::string bye5;
+    CHECK(WaitFor([&] { return HasReq(*w5, "/v1/s/" + sid3 + "/host/bye", true, &bye5); }, 1000) &&
+              bye5.find("\"nonce\":\"0123456789abcdef\"") != std::string::npos,
+          "bye with the nonce: %s", bye5.c_str());
+    // Join codes: no proof header on GETs.
+    for (const auto& r : w2->Log())
+        CHECK(r.proof.empty(), "join code GET without proof");
 }
 
 // ------------------------------------------------------------------------------------------------ WinHTTP
@@ -870,7 +1003,7 @@ struct TinyServer {
     std::atomic<bool> stop{false};
     std::thread th;
     std::vector<SOCKET> held; // connections never answered (/slow)
-    std::string last_method, last_body, last_ctype;
+    std::string last_method, last_body, last_ctype, last_proof;
     std::vector<std::string> paths;
     std::mutex mu;
 
@@ -936,6 +1069,10 @@ struct TinyServer {
                     const size_t ct = lower.find("content-type:");
                     std::lock_guard lk(mu);
                     last_ctype = ct == std::string::npos ? "" : lower.substr(ct + 13, lower.find("\r\n", ct) - ct - 13);
+                    const size_t pf = lower.find("x-jstars-proof:");
+                    last_proof = pf == std::string::npos ? "" : lower.substr(pf + 15, lower.find("\r\n", pf) - pf - 15);
+                    while (!last_proof.empty() && last_proof.front() == ' ')
+                        last_proof.erase(0, 1);
                 }
             }
             if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + want)
@@ -990,13 +1127,22 @@ static void TestWinHttp() {
         return;
     }
     const std::string base = "http://127.0.0.1:" + std::to_string(srv.port);
-    HttpResponse r = http->Request(base + "/hello", "", 2000);
+    HttpResponse r = http->Request(base + "/hello", "", 2000, {});
     CHECK(r.status == 200 && r.body == R"({"v":1})", "GET: %d '%s' %s", r.status, r.body.c_str(), r.error.c_str());
     {
         std::lock_guard lk(srv.mu);
-        CHECK(srv.last_method == "GET", "method GET");
+        CHECK(srv.last_method == "GET" && srv.last_proof.empty(), "method GET, no proof header");
     }
-    r = http->Request(base + "/echo", R"({"a":1})", 2000);
+    // API v1.3: the lobby GET proof goes in the x-jstars-proof header; anything but hex is refused before any traffic
+    r = http->Request(base + "/hello", "", 2000, "00112233445566778899aabbccddeeff");
+    {
+        std::lock_guard lk(srv.mu);
+        CHECK(r.status == 200 && srv.last_proof == "00112233445566778899aabbccddeeff", "proof header: '%s'",
+              srv.last_proof.c_str());
+    }
+    r = http->Request(base + "/hello", "", 2000, "00\r\nx-evil: 1");
+    CHECK(r.status == 0 && r.error == "bad proof", "proof with a line break refused: %s", r.error.c_str());
+    r = http->Request(base + "/echo", R"({"a":1})", 2000, {});
     CHECK(r.status == 201 && r.body == R"({"a":1})", "POST: %d '%s' %s", r.status, r.body.c_str(), r.error.c_str());
     {
         std::lock_guard lk(srv.mu);
@@ -1005,20 +1151,20 @@ static void TestWinHttp() {
               srv.last_ctype.c_str());
     }
     // "localhost" may try ::1 first (the server is IPv4 only; Windows takes ~2 s to give up on a closed port).
-    r = http->Request("http://localhost:" + std::to_string(srv.port) + "/missing", "", 5000);
+    r = http->Request("http://localhost:" + std::to_string(srv.port) + "/missing", "", 5000, {});
     CHECK(r.status == 404 && r.body.find("not_found") != std::string::npos, "404 with body (localhost): %d %s",
           r.status, r.error.c_str());
-    r = http->Request(base + "/big", "", 2000);
+    r = http->Request(base + "/big", "", 2000, {});
     CHECK(r.status == 0 && r.error == "answer too big", "64 KB cap: %d %s", r.status, r.error.c_str());
     auto t0 = Clock::now();
-    r = http->Request(base + "/slow", "", 300);
+    r = http->Request(base + "/slow", "", 300, {});
     const int64_t took = MsSince(t0);
     CHECK(r.status == 0 && r.error == "timed out" && took >= 250 && took < 800, "timeout: %s after %lld ms", r.error.c_str(),
           (long long)took);
     // Plain http to anything but loopback is refused before any traffic.
-    r = http->Request("http://worker.example/v1/hello", "", 1000);
+    r = http->Request("http://worker.example/v1/hello", "", 1000, {});
     CHECK(r.status == 0 && r.error == "not https", "http refused: %s", r.error.c_str());
-    r = http->Request("ftp://127.0.0.1/x", "", 1000);
+    r = http->Request("ftp://127.0.0.1/x", "", 1000, {});
     CHECK(r.status == 0 && !r.error.empty(), "other scheme refused");
 
     // A Worker signal blocked on a request that never answers stops fast (the request is cancelled).

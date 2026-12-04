@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include "jstars/net/traversal/crypto.h"
+#include "jstars/net/traversal/stun.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -575,8 +576,13 @@ public:
         }
     }
 
-    HttpResponse Request(const std::string& url, const std::string& body, int timeout_ms) override {
+    HttpResponse Request(const std::string& url, const std::string& body, int timeout_ms,
+                         const std::string& proof) override {
         HttpResponse r;
+        if (proof.size() > 64 || proof.find_first_not_of("0123456789abcdef") != std::string::npos) {
+            r.error = "bad proof"; // 32 hex in practice: never a header injection
+            return r;
+        }
         {
             std::lock_guard lk(mu_);
             if (cancelled_) {
@@ -693,8 +699,13 @@ public:
         DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
 
-        const wchar_t* headers = body.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : L"Content-Type: application/json\r\n";
-        const DWORD headers_len = body.empty() ? 0 : DWORD(-1L);
+        std::wstring hdr;
+        if (!body.empty())
+            hdr += L"Content-Type: application/json\r\n";
+        if (!proof.empty())
+            hdr += L"x-jstars-proof: " + std::wstring(proof.begin(), proof.end()) + L"\r\n";
+        const wchar_t* headers = hdr.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr.c_str();
+        const DWORD headers_len = hdr.empty() ? 0 : DWORD(-1L);
         bool ok = WinHttpSendRequest(req, headers, headers_len,
                                      body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
                                      DWORD(body.size()), DWORD(body.size()), 0) &&
@@ -803,7 +814,7 @@ constexpr int kTurnMaxRetryAfterS = 30;
 constexpr int kHeartbeatS = 10;         // re-POST of this PC's list, so the peer's age_s stays fresh
 constexpr int kUnavailableBackoffS = 60;
 
-enum class Answer { Ok, RateLimited, ClosedToday, Unavailable, Busy, Expired, Refused, NoAnswer, ServerError };
+enum class Answer { Ok, RateLimited, ClosedToday, Unavailable, Busy, NoRelay, Expired, Refused, NoAnswer, ServerError };
 
 // What an HTTP answer from the Worker means. retry_after_s is set for RateLimited / Busy.
 Answer Classify(const HttpResponse& r, int* retry_after_s) {
@@ -827,6 +838,8 @@ Answer Classify(const HttpResponse& r, int* retry_after_s) {
         err = e->get<std::string>();
     if (r.status == 503 && err == "closed_today")
         return Answer::ClosedToday;
+    if (r.status == 503 && err == "turn_unavailable")
+        return Answer::NoRelay; // relay credentials only: not a server-wide state
     if (r.status == 429) {
         *retry_after_s = RetryAfterS(r.body);
         return Answer::RateLimited;
@@ -914,8 +927,21 @@ public:
             if (turn_requested_)
                 return;
             turn_requested_ = true;
-            if (!thread_.joinable() || final_kind_ != Final::None || closed_)
+            // API v1.3: relay credentials are for lobby sessions only (a join-code session gets 503 turn_unavailable)
+            if (!thread_.joinable() || final_kind_ != Final::None || closed_ || !cfg_.lobby)
                 turn_result_ = -1;
+        }
+        cv_.notify_all();
+    }
+
+    void RenewTurn() override {
+        {
+            std::lock_guard lk(mu_);
+            turn_requested_ = true;
+            const bool can = thread_.joinable() && cfg_.lobby && !closed_ && final_kind_ != Final::Bye;
+            if (can && turn_result_ == 0)
+                return; // an ask is already on its way
+            turn_result_ = can ? 0 : -1;
         }
         cv_.notify_all();
     }
@@ -992,20 +1018,31 @@ private:
         return j.dump();
     }
 
-    // Lobby sessions prove membership with the member token or, when the game has none, the session nonce (API v1.2).
+    // The proof for list POSTs, /v1/turn and the GET header (API v1.3): the member token, else the role key; never the
+    // session nonce (the Worker refuses it there). "" for join-code sessions.
+    std::string Proof() const {
+        if (!cfg_.token.empty())
+            return cfg_.token;
+        return cfg_.lobby ? cfg_.key : std::string();
+    }
+
     void AddProof(json& j) const {
-        if (!cfg_.token.empty()) {
+        if (!cfg_.token.empty())
             j["token"] = cfg_.token;
-        } else if (cfg_.lobby) {
+        else if (cfg_.lobby && !cfg_.key.empty())
+            j["key"] = cfg_.key;
+    }
+
+    // bye and linked: the token, else the key, else the session nonce (still accepted there, so a launcher that has
+    // only the nonce can say bye).
+    std::string FinalBody() const {
+        json j = json::object();
+        AddProof(j);
+        if (cfg_.lobby && j.empty()) {
             char hex[17];
             std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(cfg_.nonce));
             j["nonce"] = hex;
         }
-    }
-
-    std::string TokenBody() const {
-        json j = json::object();
-        AddProof(j);
         return j.dump();
     }
 
@@ -1088,6 +1125,7 @@ private:
             requeue = false;
             break;
         case Answer::Refused:
+        case Answer::NoRelay:
             state_ = "refused"; // 400 bad_request, 403: retrying the same list will not help
             requeue = false;
             break;
@@ -1102,13 +1140,10 @@ private:
     }
 
     void DoTurn() {
-        json tj = json{{"sid", sid_}, {"role", role_}, {"token", cfg_.token}};
-        if (cfg_.token.empty() && cfg_.lobby) {
-            tj.erase("token");
-            AddProof(tj);
-        }
+        json tj = json{{"sid", sid_}, {"role", role_}};
+        AddProof(tj);
         const std::string body = tj.dump();
-        const HttpResponse r = http_->Request(base_ + "/v1/turn", body, kTurnTimeoutMs);
+        const HttpResponse r = http_->Request(base_ + "/v1/turn", body, kTurnTimeoutMs, {});
         const auto now = Clock::now();
         int retry_s = 0;
         const Answer a = Classify(r, &retry_s);
@@ -1116,6 +1151,12 @@ private:
             std::string user, cred;
             std::vector<std::string> urls;
             TurnCreds creds;
+            {
+                const json tj2 = json::parse(r.body, nullptr, false);
+                if (tj2.is_object())
+                    if (const auto t = tj2.find("ttl_s"); t != tj2.end() && t->is_number_integer())
+                        creds.ttl_s = int(std::clamp<int64_t>(t->get<int64_t>(), 0, 86'400));
+            }
             if (ParseTurnJson(r.body, &user, &cred, &urls)) {
                 std::vector<NetAddress> v4, v6;
                 for (const auto& u : urls) {
@@ -1155,10 +1196,12 @@ private:
             CloseToday();
             return;
         }
-        if (a == Answer::RateLimited) {
-            backoff_until_ = now + Units(retry_s);
-            if (retry_s <= kTurnMaxRetryAfterS)
-                return; // try again after the wait
+        if (a == Answer::RateLimited || (a == Answer::Busy && retry_s > 0)) {
+            // 429, or 503 busy with its retry_after_s (5 s, API v1.3): wait, then ask again
+            if (retry_s <= kTurnMaxRetryAfterS) {
+                backoff_until_ = now + Units(retry_s);
+                return;
+            }
         } else if (a == Answer::Unavailable) {
             state_ = "unavailable";
             backoff_until_ = now + Units(kUnavailableBackoffS);
@@ -1177,8 +1220,8 @@ private:
         }
         in_flight_ = true;
         lk.unlock();
-        const HttpResponse r = http_->Request(SignalUrl() + (kind == Final::Bye ? "/bye" : "/linked"), TokenBody(),
-                                              kind == Final::Bye ? kByeTimeoutMs : kSignalTimeoutMs);
+        const HttpResponse r = http_->Request(SignalUrl() + (kind == Final::Bye ? "/bye" : "/linked"), FinalBody(),
+                                              kind == Final::Bye ? kByeTimeoutMs : kSignalTimeoutMs, {});
         lk.lock();
         in_flight_ = false;
         final_done_ = true;
@@ -1205,7 +1248,21 @@ private:
                 continue;
             }
             if (closed_ || final_done_) {
-                cv_.wait(lk, [this] { return stop_; });
+                // Linked on the relay: renewals of the relay credentials still go out (RenewTurn); nothing else.
+                auto renew = [this] { return !closed_ && final_kind_ == Final::Linked && turn_requested_ && turn_result_ == 0; };
+                if (renew()) {
+                    if (Clock::now() < backoff_until_) {
+                        cv_.wait_until(lk, backoff_until_, [this] { return stop_; });
+                        continue;
+                    }
+                    in_flight_ = true;
+                    lk.unlock();
+                    DoTurn();
+                    lk.lock();
+                    in_flight_ = false;
+                    continue;
+                }
+                cv_.wait(lk, [this, renew] { return stop_ || renew(); });
                 continue;
             }
             const auto now = Clock::now();
@@ -1221,7 +1278,7 @@ private:
                 in_flight_ = true;
                 last_post = now;
                 lk.unlock();
-                const HttpResponse r = http_->Request(SignalUrl(), PostBody(cands), kSignalTimeoutMs);
+                const HttpResponse r = http_->Request(SignalUrl(), PostBody(cands), kSignalTimeoutMs, {});
                 lk.lock();
                 in_flight_ = false;
                 const auto t = Clock::now();
@@ -1240,7 +1297,7 @@ private:
             if (published_ && now >= next_poll) {
                 in_flight_ = true;
                 lk.unlock();
-                const HttpResponse r = http_->Request(SignalUrl(), {}, kSignalTimeoutMs);
+                const HttpResponse r = http_->Request(SignalUrl(), {}, kSignalTimeoutMs, Proof());
                 lk.lock();
                 in_flight_ = false;
                 const auto t = Clock::now();
@@ -1300,6 +1357,45 @@ std::unique_ptr<SignalPort> Internal::MakeWorkerSignalScaled(const WorkerSignalC
 
 std::unique_ptr<SignalPort> MakeWorkerSignal(const WorkerSignalConfig& cfg, std::unique_ptr<HttpClient> http) {
     return Internal::MakeWorkerSignalScaled(cfg, std::move(http), 1000);
+}
+
+// ------------------------------------------------------------------------------------------------ relay renewal
+
+namespace {
+constexpr int kDefaultTurnTtlS = 1200;          // API v1.3
+constexpr int64_t kRenewRetryUs = 60'000'000;   // a failed ask: again a minute later
+constexpr int kRenewMaxFailsInRow = 5;
+} // namespace
+
+int64_t RelayRenewer::DelayUs(int ttl_s) {
+    const int64_t t = ttl_s > 0 ? ttl_s : kDefaultTurnTtlS;
+    return std::max<int64_t>(t - 120, t / 2) * 1'000'000;
+}
+
+RelayRenewer::RelayRenewer(SignalPort* sig, int64_t got_us, int ttl_s)
+    : sig_(sig), next_us_(sig != nullptr ? got_us + DelayUs(ttl_s) : INT64_MAX) {}
+
+void RelayRenewer::Tick(int64_t now_us, TurnClient* turn) {
+    if (sig_ == nullptr || turn == nullptr || turn->Failed() || next_us_ == INT64_MAX || now_us < next_us_)
+        return;
+    if (!asking_) {
+        sig_->RenewTurn();
+        asking_ = true;
+    }
+    TurnCreds c;
+    const int r = sig_->TakeTurn(&c);
+    if (r == 0)
+        return;
+    asking_ = false;
+    if (r > 0 && !c.username.empty()) {
+        turn->SetCredentials(c.username, c.credential, now_us);
+        ++renewed_;
+        failed_in_row_ = 0;
+        next_us_ = now_us + DelayUs(c.ttl_s);
+        return;
+    }
+    ++failed_;
+    next_us_ = ++failed_in_row_ >= kRenewMaxFailsInRow ? INT64_MAX : now_us + kRenewRetryUs;
 }
 
 } // namespace JStars::Net::Traversal

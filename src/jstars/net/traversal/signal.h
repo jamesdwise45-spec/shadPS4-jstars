@@ -29,8 +29,10 @@ struct HttpResponse {
 class HttpClient {
 public:
     virtual ~HttpClient() = default;
-    // body empty = GET, else POST with Content-Type application/json.
-    virtual HttpResponse Request(const std::string& url, const std::string& body, int timeout_ms) = 0;
+    // body empty = GET, else POST with Content-Type application/json. proof non-empty: sent as the header
+    // "x-jstars-proof: <proof>" (API v1.3: lobby signalling GETs); "" = no such header.
+    virtual HttpResponse Request(const std::string& url, const std::string& body, int timeout_ms,
+                                 const std::string& proof) = 0;
 };
 // WinHTTP on Windows (HTTPS, system proxy settings, TLS by the OS); null elsewhere.
 std::unique_ptr<HttpClient> MakeSystemHttpClient();
@@ -38,7 +40,10 @@ std::unique_ptr<HttpClient> MakeSystemHttpClient();
 struct TurnCreds {
     std::string username, credential;
     std::vector<NetAddress> servers; // resolved UDP TURN servers, best first
+    int ttl_s = 0;                   // how long they last (API v1.3: 1200); 0 = not given
 };
+
+class TurnClient;
 
 // The signalling id of a session (API doc): hex of the first 16 bytes of HMAC-SHA1("jstars-session-v1", nonce BE).
 std::string SessionId(uint64_t nonce);
@@ -64,9 +69,13 @@ public:
     virtual void Publish(const std::vector<Candidate>& cands) = 0;
     // The other PC's newest list since the last call (true when there is a new one).
     virtual bool TakePeer(std::vector<Candidate>* cands) = 0;
-    // Ask once for relay credentials; TakeTurn: 0 = still waiting, 1 = *out filled, -1 = not available.
+    // Ask once for relay credentials; TakeTurn: 0 = still waiting, 1 = *out filled, -1 = not available. Lobby sessions
+    // only (API v1.3: a join-code session gets none, -1 at once without asking).
     virtual void RequestTurn() = 0;
     virtual int TakeTurn(TurnCreds* out) = 0;
+    // Ask again for fresh relay credentials (a relay path in use: they last 20 minutes). Allowed after Linked (the Worker
+    // renews for the session's 4 hours); not after Bye or closed_today. TakeTurn then answers 0 until the new answer.
+    virtual void RenewTurn() {}
     // The STUN servers (resolved); 0 = still resolving, 1 = filled, -1 = none.
     virtual int TakeStun(std::vector<NetAddress>* out) = 0;
     // Plain words for the support line ("ok", "no answer", "not set", "bad address", "closed today", ...).
@@ -94,15 +103,38 @@ struct WorkerSignalConfig {
     std::string stun_server = "stun.cloudflare.com:3478";
     uint64_t nonce = 0;
     bool joiner = false;
-    std::string token;         // the lobby room member token ("" for join-code games): sent in the signalling POSTs
-                               // when set, and always in the /v1/turn body
-    bool lobby = false;        // a lobby session: with no token, the session nonce goes in those bodies instead (the
-                               // Worker checks SessionId(nonce) == sid)
+    std::string token;         // the lobby room member token ("" for join-code games and the linked relaunch)
+    std::string key;           // the lobby role key (API v1.3, JSTARS_NETPLAY_KEY), 32 hex
+    bool lobby = false;        // a lobby session. Proof (API v1.3): list POSTs, /v1/turn and the GET header
+                               // x-jstars-proof carry the token, else the key, never the nonce; bye and linked carry the
+                               // token, else the key, else the session nonce (the Worker checks SessionId(nonce) == sid).
+                               // Join-code sessions carry no proof and get no relay.
 };
 // Runs a thread: resolves the STUN server, POSTs on Publish and again every 10 s as a heartbeat, polls GET on the API
 // cadence (1 s for the first minute, 3 s to 10 min, then 10 s), POST /v1/turn on RequestTurn and resolves the TURN host;
 // all Worker requests stop after Linked, Bye or a 503 closed_today. An invalid base_url behaves as not set ("bad
 // address"). `http` is owned.
 std::unique_ptr<SignalPort> MakeWorkerSignal(const WorkerSignalConfig& cfg, std::unique_ptr<HttpClient> http);
+
+// Keeps a linked relay path's credentials fresh (API v1.3: they last ttl_s, 20 minutes, renewed per role at most 2 at
+// once, then 1 per 10 minutes): about 2 minutes before they end it asks the Worker again (SignalPort::RenewTurn) and
+// hands the answer to the TURN client (TurnClient::SetCredentials). A failed ask is tried again a minute later, 5 times
+// in a row at most. Single-threaded (the relay proxy's thread).
+class RelayRenewer {
+public:
+    // got_us: when the current credentials came; ttl_s 0 = 1200.
+    RelayRenewer(SignalPort* sig, int64_t got_us, int ttl_s);
+    void Tick(int64_t now_us, TurnClient* turn);
+    int64_t NextUs() const { return next_us_; }   // when the next ask goes out (INT64_MAX: never again)
+    int Renewed() const { return renewed_; }
+    int Failed() const { return failed_; }
+    static int64_t DelayUs(int ttl_s);            // ttl - 120 s (at least half the ttl)
+
+private:
+    SignalPort* sig_;
+    int64_t next_us_;
+    bool asking_ = false;
+    int renewed_ = 0, failed_ = 0, failed_in_row_ = 0;
+};
 
 } // namespace JStars::Net::Traversal

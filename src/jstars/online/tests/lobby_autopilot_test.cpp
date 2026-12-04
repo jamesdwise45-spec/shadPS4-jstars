@@ -62,6 +62,7 @@ struct Game {
             if (outs.empty()) return;
             for (auto& o : outs) {
                 if (o.kind == OutKind::Http) {
+                    g_srv.now_ms = g_now;
                     const auto a = g_srv.handle(o.req.method, o.req.path, o.req.body);
                     flow->reply(o.id, a.first, a.second);
                 } else if (o.kind == OutKind::Handoff) {

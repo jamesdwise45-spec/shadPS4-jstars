@@ -182,6 +182,33 @@ int main()
     CHECK(utf8_cut("a\xC3\xA9", 2) == "a" && utf8_cut("a\xC3\xA9", 3) == "a\xC3\xA9");
     CHECK(utf8_cut("\xF0\x9F\x98\x80" "b", 3).empty());
 
+    // ---- API v1.3: the role key travels in the hand-off and reaches the relaunch as JSTARS_NETPLAY_KEY ----
+    {
+        Handoff h;
+        h.kind = HandoffKind::Link;
+        h.launch_id = "0123456789abcdef";
+        h.made_ms = 5000;
+        h.host = false;
+        h.nonce = "0102030405060708";
+        h.sid = "8792504b34d1becad4ebf22abc3babc3";
+        h.key = "ffeeddccbbaa99887766554433221100";
+        h.room = "r1";
+        Handoff back;
+        CHECK(parse_handoff(handoff_json(h), "0123456789abcdef", 5000, &back).empty() && back.key == h.key);
+        std::string text = handoff_json(h);
+        text.replace(text.find(h.key), 32, "not-a-key-not-a-key-not-a-key-00");
+        CHECK(parse_handoff(text, "0123456789abcdef", 5000, &back) == "bad key");
+        Handoff old = h;
+        old.key.clear();   // a v1.2 server: no key; the file is still fine, the relaunch gets none
+        CHECK(handoff_json(old).find("\"key\"") == std::string::npos && parse_handoff(handoff_json(old), "0123456789abcdef", 5000, &back).empty());
+        std::string key_env = "<absent>";
+        for (const auto& kv : handoff_env(h)) if (kv.first == kEnvKey) key_env = kv.second;
+        CHECK(key_env == h.key);
+        Handoff ret;
+        ret.kind = HandoffKind::Return;
+        for (const auto& kv : handoff_env(ret)) if (kv.first == kEnvKey) key_env = kv.second;
+        CHECK(key_env.empty());   // a return clears it
+    }
     std::printf("lobby_handoff_test: %d checks, %d failed\n", checks, fails);
     return fails || checks == 0 ? 1 : 0;
 }

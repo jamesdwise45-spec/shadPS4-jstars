@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "jstars/net/traversal/crypto.h"
+#include "jstars/net/traversal/signal.h"
 #include "jstars/net/traversal/stun.h"
 #include "jstars/netcore/tests/check.h"
 
@@ -375,6 +376,114 @@ static void TestRetransmitAndGiveUp() {
     CHECK(q.c->Allocated(), "allocated despite 2 lost packets");
 }
 
+// API v1.3: relay credentials last 20 minutes. SetCredentials swaps them in on a live allocation; a server that keeps
+// the allocation's own username gets the previous ones back, and the allocation lives on.
+static void TestRenewCredentials() {
+    { // the server takes the new credentials
+        Rig r;
+        const NetAddress peer = NetAddress::V4(192, 0, 2, 44, 6000);
+        r.c->Start(0);
+        r.Pump();
+        r.c->Permit(peer, r.now);
+        r.Pump();
+        CHECK(r.c->Allocated(), "allocated");
+        const int refreshes = r.srv.refreshes;
+        r.srv.user = "u-456";
+        r.srv.pass = "new-pass";
+        r.c->SetCredentials("u-456", "new-pass", r.now);
+        r.Pump();
+        CHECK(r.srv.refreshes == refreshes + 1, "a Refresh checks the new credentials at once (%d)", r.srv.refreshes);
+        CHECK(r.c->Allocated() && !r.c->Failed() && !r.c->RenewRefused(), "renewed ('%s')", r.c->Error().c_str());
+        // the old ones are gone on the server: everything after this must use the new ones
+        for (int i = 0; i < 30 * 60; ++i)
+            r.Advance(1'000'000);
+        CHECK(r.c->Allocated() && !r.c->Failed(), "30 min on the new credentials ('%s')", r.c->Error().c_str());
+        CHECK(r.c->SendTo(peer, B("x").data(), 1, r.now), "send after renewal");
+    }
+    { // the server insists on the allocation's username: back to the old credentials, nothing breaks
+        Rig r;
+        r.c->Start(0);
+        r.Pump();
+        CHECK(r.c->Allocated(), "allocated (2)");
+        r.c->SetCredentials("u-456", "new-pass", r.now);
+        r.Pump();
+        CHECK(r.c->RenewRefused() && r.c->Allocated() && !r.c->Failed(), "refused renewal falls back ('%s')",
+              r.c->Error().c_str());
+        for (int i = 0; i < 20 * 60; ++i)
+            r.Advance(1'000'000);
+        CHECK(r.c->Allocated() && !r.c->Failed(), "20 min on the old credentials ('%s')", r.c->Error().c_str());
+    }
+    { // the same credentials again change nothing
+        Rig r;
+        r.c->Start(0);
+        r.Pump();
+        const size_t sent = r.client_sent.size();
+        r.c->SetCredentials("u-123", "secret-pass", r.now);
+        CHECK(r.client_sent.size() == sent && !r.c->RenewRefused(), "no-op for the same credentials");
+    }
+}
+
+// A signal port that answers relay renewals from a script.
+class RenewSignal final : public SignalPort {
+public:
+    void Publish(const std::vector<Candidate>&) override {}
+    bool TakePeer(std::vector<Candidate>*) override { return false; }
+    void RequestTurn() override {}
+    void RenewTurn() override {
+        ++asks;
+        pending = true;
+    }
+    int TakeTurn(TurnCreds* out) override {
+        if (!pending)
+            return -1;
+        if (wait_takes > 0) {
+            --wait_takes;
+            return 0;
+        }
+        pending = false;
+        if (fail)
+            return -1;
+        out->username = "u-" + std::to_string(100 + asks);
+        out->credential = "p";
+        out->ttl_s = 1200;
+        return 1;
+    }
+    int TakeStun(std::vector<NetAddress>*) override { return -1; }
+    std::string State() const override { return "linked"; }
+    void Bye() override {}
+    void Linked() override {}
+    PeerInfo Peer() const override { return {}; }
+    int asks = 0, wait_takes = 0;
+    bool pending = false, fail = false;
+};
+
+static void TestRelayRenewer() {
+    CHECK(RelayRenewer::DelayUs(1200) == 1080'000'000LL && RelayRenewer::DelayUs(0) == 1080'000'000LL &&
+              RelayRenewer::DelayUs(100) == 50'000'000LL,
+          "renew 2 minutes before the end (at least half the ttl)");
+    Rig r;
+    r.c->Start(0);
+    r.Pump();
+    RenewSignal sig;
+    RelayRenewer rn(&sig, 0, 1200);
+    rn.Tick(1079'000'000LL, r.c.get());
+    CHECK(sig.asks == 0, "not before 18 minutes");
+    sig.wait_takes = 2;
+    rn.Tick(1080'000'000LL, r.c.get());
+    rn.Tick(1080'100'000LL, r.c.get());
+    CHECK(sig.asks == 1 && rn.Renewed() == 0, "asked once, waiting");
+    rn.Tick(1080'200'000LL, r.c.get());
+    CHECK(rn.Renewed() == 1 && rn.NextUs() == 1080'200'000LL + 1080'000'000LL, "renewed, next in 18 minutes");
+    sig.fail = true;
+    for (int i = 0; i < 10; ++i)
+        rn.Tick(rn.NextUs(), r.c.get());
+    CHECK(rn.Failed() == 5 && rn.NextUs() == INT64_MAX && sig.asks == 6, "5 failed asks in a row, then no more (%d, %d)",
+          rn.Failed(), sig.asks);
+    RelayRenewer off(nullptr, 0, 1200);
+    off.Tick(INT64_MAX - 1, r.c.get());
+    CHECK(off.NextUs() == INT64_MAX, "no signal port: never");
+}
+
 static void TestBadCredentials() {
     Rig r("wrong-pass");
     r.srv.stale_once = false;
@@ -557,6 +666,8 @@ int main(int argc, char** argv) {
     TestFlow();
     TestRetransmitAndGiveUp();
     TestBadCredentials();
+    TestRenewCredentials();
+    TestRelayRenewer();
     TestForged();
     TestServerErrors();
     TestFuzz();
