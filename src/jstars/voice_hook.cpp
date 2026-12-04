@@ -120,6 +120,12 @@ void OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me) {
     Global().OnFrame(frame, aux0, aux1, me);
 }
 
+void OnFrameUnknown(int64_t frame) {
+    if (g_installed.load(std::memory_order_acquire)) {
+        Global().OnFrameUnknown(frame);
+    }
+}
+
 uint8_t LocalAux() {
     return g_installed.load(std::memory_order_acquire) ? Global().LocalAux() : 0;
 }

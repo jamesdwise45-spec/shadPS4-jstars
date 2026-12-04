@@ -1233,8 +1233,25 @@ void SetFrameInputs(const Netcore::InputFrame& inputs) {
     s.current = inputs;
     s.have_frame = true;
     // Resim: OnResimRun stored the frame just before (re-runs included: a lower frame is a rewind).
+    // The agreement reads the aux bytes of a frame far enough back to be confirmed on both PCs (the
+    // prediction never runs more than the window ahead of the confirmed frame), so a predicted aux
+    // byte never decides anything and an aux change never costs a re-run.
     Voice::Install();
-    Voice::OnFrame(s.resim_run_frame, inputs[0].aux, inputs[1].aux, s.opt.role == Role::Host ? 0 : 1);
+    {
+        const Netcore::Frame lagged = Netcore::Frame(s.resim_run_frame) - Netcore::Frame(s.opt.window + 8);
+        Netcore::Input8 a0, a1;
+        bool known = false;
+        if (lagged >= 0 && s.loop) {
+            std::lock_guard lk(s.loop_mutex);
+            const Netcore::Session* ses = s.loop->GetSession();
+            known = ses != nullptr && ses->ConfirmedInput(lagged, 0, a0) && ses->ConfirmedInput(lagged, 1, a1);
+        }
+        if (known) {
+            Voice::OnFrame(s.resim_run_frame, a0.aux, a1.aux, s.opt.role == Role::Host ? 0 : 1);
+        } else {
+            Voice::OnFrameUnknown(s.resim_run_frame);
+        }
+    }
 }
 
 void ApplyInput(const Netcore::Input8& in, OrbisPadData* data, int count) {

@@ -44,6 +44,8 @@ public:
     /// this PC's player index. A frame number not above the previous one is a rewind (resim): ends
     /// released at or after it are hidden again and decided anew from the re-run's inputs.
     void OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me);
+    /// A frame whose agreement inputs are not known (yet): rewind bookkeeping only, no decision.
+    void OnFrameUnknown(int64_t frame);
 
     struct Stats {
         uint64_t ends_seen = 0, ends_released = 0, timeouts = 0, rewinds = 0, masked_reads = 0;
@@ -92,6 +94,7 @@ bool On();
 void Install();
 /// Per frame (main thread): forwards to the process-wide Agree.
 void OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me);
+void OnFrameUnknown(int64_t frame);
 uint8_t LocalAux();
 /// One end-of-match log line.
 void LogStats();

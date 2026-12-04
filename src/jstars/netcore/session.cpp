@@ -502,7 +502,10 @@ void Session::ResolvePredictions() {
                 continue;
             rec.predicted = uint8_t(rec.predicted & ~bit);
             ++stats_.predicted_inputs;
-            if (!(actual == rec.in[size_t(p)])) {
+            // The aux byte (voice-line agreement, read only from confirmed frames) never needs a re-run.
+            Input8 a = actual, b = rec.in[size_t(p)];
+            a.aux = b.aux = 0;
+            if (!(a == b)) {
                 ++stats_.mispredicted_inputs;
                 first_incorrect_ = std::min(first_incorrect_, f);
             }

@@ -50,6 +50,19 @@ uint32_t Agree::OnStatus(uint64_t id, uint32_t real) {
     return shown;
 }
 
+void Agree::OnFrameUnknown(int64_t frame) {
+    if (frame <= frame_) {
+        ++stats_.rewinds;
+        for (size_t i = 0; i < ends_.size(); ++i) {
+            if (ends_[i].released >= frame) {
+                ends_[i].released = -1;
+                first_open_ = std::min(first_open_, i);
+            }
+        }
+    }
+    frame_ = frame;
+}
+
 void Agree::OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me) {
     if (frame <= frame_) {
         ++stats_.rewinds;
