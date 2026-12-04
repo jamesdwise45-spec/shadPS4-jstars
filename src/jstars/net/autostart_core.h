@@ -59,7 +59,11 @@ struct Tuning {
     int max_tries = 6;         // confirm presses per screen visit before giving up
     int stall = 900;           // unknown screen this long after the route started -> Circle (back)
     int max_backs = 3;
-    int max_save_bounces = 2;  // save screen -> "Press any button" this often (No on the new-save prompt): give up
+    int max_save_bounces = 2;
+    // the new-save prompt ("create save data?", cursor on No): Left only after the screen has been up this many game
+    // frames, Cross only this many frames after the Left (tests/pad/boot_to_menu.txt: prompt, ~1 s, LEFT, ~1 s, CROSS;
+    // 20 boundaries after the Left was too soon, pair 9155107). Without a flip count: 2 boundaries per frame (2P).
+    int save_yes_frames = 32;  // save screen -> "Press any button" this often (No on the new-save prompt): give up
     int join_after = 30;       // character select: the joiner's join press this long after it read ready
     int hand_over = 120;       // character select without a "joined" probe: both PCs hand the pads back this long
                                // after it read ready (with the probe: as soon as player 2 has joined)
@@ -72,6 +76,7 @@ const char* PhaseName(Phase p);
 struct Observation {
     uint64_t boundary = 0;                 // frame clock (monotonic)
     uint64_t file_reads = 0;               // guest file reads so far (timeline mode's quiet gates)
+    uint64_t flips = 0;                    // game frames shown so far (FrameClock::Flips); 0 = unknown
     MenuProbe::Reading reading;            // probe mode
 };
 
@@ -121,7 +126,10 @@ private:
     int moves_ = 0;   // counted cursor moves this visit (no cursor probe)
     int backs_ = 0;
     int save_bounces_ = 0; // the game went from the save screen back to "Press any button"
-    bool saw_save_ = false; // the save screen came up since the last "Press any button"
+    bool saw_save_ = false;
+    uint64_t screen_flips_ = 0, left_at_ = 0, left_flips_ = 0;   // the save screen's last Left (game frames)
+    int save_lefts_ = 0;                                          // Lefts since the last Cross on this visit
+    bool FramesPassed(const Observation& obs, uint64_t since_b, uint64_t since_f, int frames) const; // the save screen came up since the last "Press any button"
     bool joined_ = false;
     std::optional<uint64_t> charsel_at_;
     // timeline mode

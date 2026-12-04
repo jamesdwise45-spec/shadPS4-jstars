@@ -371,89 +371,9 @@ DoctorLine CheckGameFiles(const std::string& dir_utf8) {
 // ---- the firewall prompt before a linked relaunch (firewall_prime.h, LOBBY_REVIEW F10) -----------------------------
 
 #ifdef _WIN32
-/// What Windows Firewall says about this program. Reading needs no admin rights; nothing is changed.
-Firewall::Status QueryFirewall(const fs::path& exe) {
-    Firewall::Status st;
-    const HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool uninit = SUCCEEDED(ci);
-    INetFwPolicy2* pol = nullptr;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER,
-                                   __uuidof(INetFwPolicy2), reinterpret_cast<void**>(&pol))) &&
-        pol != nullptr) {
-        long types = 0;
-        pol->get_CurrentProfileTypes(&types);
-        bool any_on = false, any_notify = false;
-        for (const NET_FW_PROFILE_TYPE2 p :
-             {NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC}) {
-            if ((types & p) == 0) {
-                continue;
-            }
-            VARIANT_BOOL on = VARIANT_FALSE, off = VARIANT_TRUE;
-            if (SUCCEEDED(pol->get_FirewallEnabled(p, &on)) && on == VARIANT_TRUE) {
-                any_on = true;
-                if (SUCCEEDED(pol->get_NotificationsDisabled(p, &off)) && off == VARIANT_FALSE) {
-                    any_notify = true;
-                }
-            }
-        }
-        st.enabled = any_on;
-        st.notifications = any_notify;
-        std::error_code ec;
-        const std::wstring want = fs::weakly_canonical(exe, ec).wstring();
-        INetFwRules* rules = nullptr;
-        if (SUCCEEDED(pol->get_Rules(&rules)) && rules != nullptr) {
-            IUnknown* unk = nullptr;
-            if (SUCCEEDED(rules->get__NewEnum(&unk)) && unk != nullptr) {
-                IEnumVARIANT* en = nullptr;
-                if (SUCCEEDED(unk->QueryInterface(__uuidof(IEnumVARIANT), reinterpret_cast<void**>(&en))) &&
-                    en != nullptr) {
-                    st.known = true;
-                    VARIANT v;
-                    VariantInit(&v);
-                    ULONG got = 0;
-                    while (en->Next(1, &v, &got) == S_OK && got == 1) {
-                        if (v.vt == VT_DISPATCH && v.pdispVal != nullptr) {
-                            INetFwRule* r = nullptr;
-                            if (SUCCEEDED(v.pdispVal->QueryInterface(__uuidof(INetFwRule),
-                                                                     reinterpret_cast<void**>(&r))) &&
-                                r != nullptr) {
-                                BSTR app = nullptr;
-                                if (SUCCEEDED(r->get_ApplicationName(&app)) && app != nullptr) {
-                                    if (_wcsicmp(app, want.c_str()) == 0) {
-                                        st.rule = true;
-                                        VARIANT_BOOL on = VARIANT_FALSE;
-                                        NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_OUT;
-                                        NET_FW_ACTION act = NET_FW_ACTION_ALLOW;
-                                        if (SUCCEEDED(r->get_Enabled(&on)) && on == VARIANT_TRUE &&
-                                            SUCCEEDED(r->get_Direction(&dir)) && dir == NET_FW_RULE_DIR_IN &&
-                                            SUCCEEDED(r->get_Action(&act)) && act == NET_FW_ACTION_BLOCK) {
-                                            st.blocked = true;
-                                        }
-                                    }
-                                    SysFreeString(app);
-                                }
-                                r->Release();
-                            }
-                        }
-                        VariantClear(&v);
-                    }
-                    en->Release();
-                }
-                unk->Release();
-            }
-            rules->Release();
-        }
-        pol->Release();
-    }
-    if (uninit) {
-        CoUninitialize();
-    }
-    return st;
-}
-
 /// Opens the match's UDP port on every interface (the next free one if it is taken) and starts a receive, which is
 /// what makes Windows ask. Returns INVALID_SOCKET when it could not.
-SOCKET OpenPrimeSocket() {
+[[maybe_unused]] SOCKET OpenPrimeSocket() { // no caller since the question moved into the game (12-04)
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         return INVALID_SOCKET;
@@ -490,34 +410,7 @@ void ClosePrimeSocket(SOCKET s) {
         WSACleanup();
     }
 }
-#else
-Firewall::Status QueryFirewall(const fs::path&) {
-    Firewall::Status st; // no firewall prompt outside Windows
-    st.known = true;
-    st.enabled = false;
-    return st;
-}
 #endif
-
-/// The firewall query on its own thread (COM enumerates every rule of the PC: never on the UI thread). The thread
-/// holds only its own copies, so a launcher that quits first does not wait for it.
-std::future<Firewall::Status> QueryFirewallAsync(const fs::path& exe) {
-    auto promise = std::make_shared<std::promise<Firewall::Status>>();
-    std::future<Firewall::Status> f = promise->get_future();
-    std::thread([promise, exe] { promise->set_value(QueryFirewall(exe)); }).detach();
-    return f;
-}
-
-/// The same for a one-off decision at a game change: waits at most `ms`; past that the status is unknown (known =
-/// false: Firewall::Decide then asks nothing and blocks nothing).
-Firewall::Status QueryFirewallWithin(const fs::path& exe, int ms) {
-    std::future<Firewall::Status> f = QueryFirewallAsync(exe);
-    if (f.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
-        return f.get();
-    }
-    LOG_WARNING(Frontend, "jstars launcher: the firewall query took over {} ms; going on without it", ms);
-    return Firewall::Status{};
-}
 
 struct LogTail {
     fs::path path;
@@ -698,7 +591,6 @@ private:
     void PaintPlain(const View& v);
     void PaintPreparing();
     void Save();
-    void SyncOnline(); // the in-game online switch (online.json) -> the launcher's settings
     void ShowPicker();
     void StartCheck(const std::string& picked_utf8);
     void StartGame(Session::NetplayProfile::Role role = Session::NetplayProfile::Role::Off,
@@ -778,7 +670,7 @@ private:
     bool link_blocked_ = false; // the running linked game started while a block rule existed
     std::optional<JStars::Online::Lobby::Handoff> prime_handoff_;
     double prime_next_query_ = 0.0;
-    std::future<Firewall::Status> prime_query_; // the running rule query (QueryFirewallAsync)
+    std::shared_future<Firewall::Status> prime_query_; // the running rule query (Firewall::QueryAsync)
 #ifdef _WIN32
     SOCKET prime_socket_ = INVALID_SOCKET;
 #endif
@@ -864,7 +756,6 @@ void App::LoadState(const char* argv0) {
     }
     model_ = std::make_unique<Model>(s, c);
     online_available_ = c.online_available;
-    SyncOnline();
     if (c.online_available && c.ladder) {
         firewall_check_ = std::async(std::launch::async, [] { return !Firewall::RuleExists(); });
     }
@@ -1226,32 +1117,6 @@ Session::NetplayProfile App::NetplayProfileFor(Session::NetplayProfile::Role rol
     return p;
 }
 
-// Online lives only in the game (owner 2026-12-04): the hub turns it on (asks first) and off, and writes online.json
-// (overlay/hub_controller.h). The launcher has no online row; it reads that file at start, before every game start
-// and before a lobby hand-off, and keeps launcher.json and the emulator's network switch in step. No file yet (a
-// fresh install, or an install from before the switch moved) keeps launcher.json's value; on, it is written to the
-// file so the game's hub opens online too.
-void App::SyncOnline() {
-    namespace HC = JStars::Overlay::HubController;
-    const fs::path file = HC::Root() / "online.json";
-    std::error_code ec;
-    const bool on_file = fs::exists(file, ec);
-    const bool was = model_->GetSettings().online;
-    if (on_file) {
-        model_->SetOnline(HC::LoadSaved(file).online);
-    } else if (was && online_available_) {
-        HC::Saved saved;
-        saved.online = true;
-        if (!HC::WriteSaved(file, saved)) {
-            LOG_WARNING(Frontend, "jstars launcher: could not write {}", file.string());
-        }
-    }
-    if (model_->GetSettings().online != was) {
-        LOG_INFO(Frontend, "jstars launcher: online {} (set in the game)", model_->GetSettings().online ? "on" : "off");
-        Save();
-    }
-}
-
 void App::Save() {
     const auto& s = model_->GetSettings();
     const std::string text = DumpSettings(s, settings_text_);
@@ -1529,7 +1394,6 @@ void App::PaintPreparing() {
 void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lobby::Handoff* lobby) {
     using Role = Session::NetplayProfile::Role;
     const bool lobby_link = lobby != nullptr && lobby->kind == JStars::Online::Lobby::HandoffKind::Link;
-    SyncOnline(); // the game may have turned online on or off since the last start
     const Settings& s = model_->GetSettings();
     const fs::path game_dir = FromUtf8(s.game_dir);
     const fs::path eboot = game_dir / "eboot.bin";
@@ -1882,7 +1746,6 @@ bool App::TakeLobbyHandoff() {
     if (!text) {
         return false;
     }
-    SyncOnline(); // the player turned online on in the game's hub: the firewall question below sees it
     std::error_code ec;
     fs::remove(file, ec); // used once
     LB::Handoff h;
@@ -1901,21 +1764,10 @@ bool App::TakeLobbyHandoff() {
     }
     using Role = Session::NetplayProfile::Role;
     if (h.kind == LB::HandoffKind::Link) {
-        if (Autopilot() && model_->GetSettings().online && model_->FirewallAskDue()) {
-            // TEST ONLY: nobody is there to answer; the question is not asked and no rule is added or changed
-            LOG_WARNING(Frontend, "jstars lobby autopilot: firewall question not asked (test run; no rule change)");
-        } else if (model_->GetSettings().online && model_->FirewallAskDue()) {
-            // the first online action of this PC: the launcher's one "Allow J-Stars through Windows Firewall?"
-            // question (one UAC prompt), as before a first Host / Join; then ContinueLink (Action::LinkCheck)
-            prime_handoff_ = h;
-            FrontForChoice();
-            Handle(model_->AskFirewallBefore(Action::LinkCheck));
-            return true;
-        }
-        return ContinueLink(h);
+        return ContinueLink(h); // the firewall question was the game's (hub), never the launcher's here
     } else {
         LOG_INFO(Frontend, "jstars launcher: lobby hand-off: back to the lobby");
-        if (link_blocked_ || QueryFirewallWithin(exe_, 1500).blocked) {
+        if (link_blocked_ || Firewall::QueryWithin(exe_, 1500).blocked) {
             h.reason = Firewall::WithBlockHint(h.reason, true);
         }
         link_blocked_ = false;
@@ -1924,50 +1776,16 @@ bool App::TakeLobbyHandoff() {
     return game_ != nullptr;
 }
 
-// The fallback checks before a linked relaunch (firewall_prime.h): a block rule -> one message (Try anyway / Back);
-// no rule yet (the player chose "Not now", or the rule went away) -> the port opened with the launcher in front; then
-// the relaunch. True when the game started or a choice / wait is pending.
+// The linked relaunch. The firewall question and the block message live in the game's hub now (owner 2026-12-04:
+// online only in the game): the launcher never comes to the front here. It reads the status once (at most 1.5 s, one
+// query thread at most) only to name a block rule if the link then fails ("Could not reach the other player").
 bool App::ContinueLink(const JStars::Online::Lobby::Handoff& h) {
     using Role = Session::NetplayProfile::Role;
-    {
-        const Firewall::Plan plan =
-            Firewall::Decide(model_->GetSettings().online, QueryFirewallWithin(exe_, 1500), primed_run_);
-        LOG_INFO(Frontend, "jstars launcher: firewall before the linked relaunch: {} ({})",
-                 plan.decision == Firewall::Decision::Prime ? "ask now" : "skip", plan.why);
-        if (Autopilot() && plan.decision != Firewall::Decision::Skip) {
-            // TEST ONLY: no one to answer a prompt or the block message: as "Try anyway", the rule untouched
-            LOG_WARNING(Frontend, "jstars lobby autopilot: firewall {} not shown (test run; no rule change)",
-                        plan.decision == Firewall::Decision::Blocked ? "block message" : "prompt");
-            link_blocked_ = plan.decision == Firewall::Decision::Blocked;
-            StartGame(h.host ? Role::Host : Role::Join, &h);
-            return game_ != nullptr;
-        }
-        if (plan.decision == Firewall::Decision::Blocked) {
-            // one clear message in the launcher's own page; the player decides, the rule is never touched
-            prime_handoff_ = h;
-            FrontForChoice();
-            model_->FirewallBlocked();
-            return true; // Action::LinkAnyway / LinkBack decide
-        }
-#ifdef _WIN32
-        if (plan.decision == Firewall::Decision::Prime) {
-            prime_socket_ = OpenPrimeSocket();
-            if (prime_socket_ != INVALID_SOCKET) {
-                // the launcher in front, the port open: Windows' own prompt shows over this window
-                prime_handoff_ = h;
-                prime_.Start(Now());
-                prime_next_query_ = Now() + 0.5;
-                model_->SetBusy(Firewall::PromptText());
-                SDL_ShowWindow(window_);
-                SDL_RaiseWindow(window_);
-                return true; // PollFirewallPrime relaunches
-            }
-            LOG_WARNING(Frontend, "jstars launcher: the port for the firewall prompt could not be opened");
-        }
-#endif
-        LOG_INFO(Frontend, "jstars launcher: lobby hand-off: linked relaunch as {}", h.host ? "host" : "join");
-        StartGame(h.host ? Role::Host : Role::Join, &h);
-    }
+    const Firewall::Status st = Firewall::QueryWithin(exe_, 1500);
+    link_blocked_ = st.known && st.enabled && st.blocked;
+    LOG_INFO(Frontend, "jstars launcher: lobby hand-off: linked relaunch as {} (firewall {})", h.host ? "host" : "join",
+             !st.known ? "unknown" : link_blocked_ ? "blocks the game" : st.rule ? "rule present" : "no rule");
+    StartGame(h.host ? Role::Host : Role::Join, &h);
     return game_ != nullptr;
 }
 
@@ -1976,11 +1794,10 @@ bool App::ContinueLink(const JStars::Online::Lobby::Handoff& h) {
 // Online must already be on in launcher.json: the switch never turns it on.
 void App::StartLobby() {
     namespace LB = JStars::Online::Lobby;
-    SyncOnline();
     const Settings& s = model_->GetSettings();
     if (!s.online) {
-        LOG_ERROR(Frontend, "jstars launcher: --lobby: online is off (online.json / launcher.json); staying on the pages");
-        model_->Notice("Online is off. Turn it on in the game first (hold the touchpad or press F2).");
+        LOG_ERROR(Frontend, "jstars launcher: --lobby: this build has no online play; staying on the pages");
+        model_->Notice("This test build can't start the game into the lobby.");
         lobby_start_ = false;
         ap_.cfg = {};
         return;
@@ -2057,10 +1874,11 @@ void App::PollFirewallPrime() {
     bool rule = false;
     if (prime_query_.valid() && prime_query_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         rule = prime_query_.get().rule;
+        prime_query_ = {};
     }
     if (!prime_query_.valid() && Now() >= prime_next_query_) {
         prime_next_query_ = Now() + 0.5;
-        prime_query_ = QueryFirewallAsync(exe_);
+        prime_query_ = Firewall::QueryAsync(exe_);
     }
     if (!prime_.Step(Now(), rule)) {
         return;
@@ -2114,7 +1932,7 @@ void App::OnGameExit(int code) {
         }
         const std::string why = Firewall::WithBlockHint(
             Session::NetplayEndText(link_, Mode::Name(model_->GetSettings().mode)),
-            link_blocked_ || QueryFirewallWithin(exe_, 1500).blocked);
+            link_blocked_ || Firewall::QueryWithin(exe_, 1500).blocked);
         link_blocked_ = false;
         LOG_INFO(Frontend, "jstars launcher: online session ended (linked {}, reason given {})",
                  link_.linked, !why.empty());

@@ -9,10 +9,10 @@
 // Host-tested by src/jstars/online/tests/hub_model_test.cpp (tools/online/Test-Online.ps1).
 //
 // Pages:
-//   OnlineOff      fresh installs. What turning online on does; Turn online on (asks first, default No), Settings, Back.
-//                  With the lobby service (lobby_server) no hub server is needed: Yes asks for EnableOnline with an empty
-//                  server and the controller turns online on. Online lives only in the game (owner 2026-12-04).
-//   Play           the lobby home: Quick Match, Create Room, Room List, Join by Code, Recent Players, Turn online off; each opens the
+//   (Online is always on, owner 2026-12-04: the hub opens straight into the lobby home; there is no on / off switch.
+//   Nothing contacts a server until the player picks a lobby entry. The firewall question (native dialog) is asked when
+//   the caller reports it due (set_firewall) while the hub is open, and again at each lobby entry while still due.)
+//   Play           the lobby home: Quick Match, Create Room, Room List, Join by Code, Recent Players (one column); each opens the
 //                  lobby flow (lobby_flow.h) through ActionKind::OpenLobby. Greyed with a reason: no server / Enhanced only.
 //   Profile        Player Card, Fighters, Match History, Feats & Titles, Rivals (OM1: coming soon), Switch profile, Create profile.
 //   Watch, Ghosts  disabled tabs (coming soon).
@@ -51,11 +51,6 @@ namespace JStars::Online::Hub {
     X(SetTabNetcode, "Netcode")                                                                                                        \
     X(SetTabProfile, "Profile")                                                                                                        \
     X(SetTabAbout, "About")                                                                                                            \
-    X(OffTitle, "Online is off")                                                                                                       \
-    X(OffBody, "Turn online on to play friends in the lobby: create a room or join one by code. "                                      \
-               "Nothing connects until you turn it on, and you can turn it off again here.")                                           \
-    X(ItemGoOnline, "Turn online on")                                                                                                  \
-    X(DescGoOnline, "Opens the online lobby. Asks first.")                                                                             \
     X(ItemSettings, "Settings")                                                                                                        \
     X(DescSettings, "Server, connection and netcode settings.")                                                                        \
     X(ItemBack, "Back")                                                                                                                \
@@ -78,8 +73,6 @@ namespace JStars::Online::Hub {
     X(DescJoinByCode, "Join a friend's room with its code.")                                                                           \
     X(ItemRecentPlayers, "Recent Players")                                                                                             \
     X(DescRecentPlayers, "The players you met lately.")                                                                                \
-    X(ItemTurnOffline, "Turn online off")                                                                                              \
-    X(DescTurnOffline, "Leaves the lobby and turns online off. Turn it on again from here.")                                           \
     X(DescLobbyNoLauncher, "Start the game from the launcher to play online.")                                                         \
     X(DescLobbyNoServer, "No lobby server is set. Choose one in the launcher's Online settings.")                                      \
     X(DescLobbyEnhanced, "Enhanced mode only. In Base mode, play with Create Room and Join by Code.")                                  \
@@ -107,8 +100,6 @@ namespace JStars::Online::Hub {
     X(DescUdpPort, "The port this PC listens on. Any lets the system choose.")                                                         \
     X(SetUpnp, "UPnP")                                                                                                                 \
     X(DescUpnp, "Asks your router to open the port. Off unless you need it.")                                                          \
-    X(SetGoOffline, "Go offline")                                                                                                      \
-    X(DescGoOffline, "Disconnect and turn online features off.")                                                                       \
     X(SetRestore, "Restore defaults")                                                                                                  \
     X(DescRestore, "Put this tab's settings back to their defaults.")                                                                  \
     X(SetInputDelay, "Input delay")                                                                                                    \
@@ -139,12 +130,19 @@ namespace JStars::Online::Hub {
     X(ItemPad4, "Controller 4")                                                                                                        \
     X(DescPad, "Left / Right: choose a profile.")                                                                                      \
     X(ItemDone, "Done")                                                                                                                \
-    X(DlgGoOnlineTitle, "Turn online on?")                                                                                             \
-    X(DlgGoOnlineBody, "The lobby connects to the game's server, and a match opens a UDP port on this PC. "                            \
-                       "Windows may ask whether to allow the game through the firewall.")                                              \
-    X(DlgNoServer, "No server chosen yet.")                                                                                            \
     X(BtnYes, "Yes")                                                                                                                   \
     X(BtnNo, "No")                                                                                                                     \
+    X(DlgFirewallTitle, "Allow J-Stars through Windows Firewall?")                                                                     \
+    X(DlgFirewallBody, "So the other player's game can reach yours, Windows Firewall needs to let J-Stars receive "                    \
+                       "match traffic. Windows asks you to confirm once. Nothing else on this PC changes.")                            \
+    X(BtnAllow, "Allow")                                                                                                               \
+    X(BtnNotNow, "Not now")                                                                                                            \
+    X(DlgFwBlockedTitle, "Windows Firewall is blocking J-Stars")                                                                       \
+    X(DlgFwBlockedBody, "Windows Firewall is blocking J-Stars, so the other player probably can't reach you. Open 'Allow an app "      \
+                        "through Windows Firewall', find shadps4.exe and tick Private and Public, then try again.")                    \
+    X(BtnTryAnyway, "Try anyway")                                                                                                      \
+    X(BtnBack, "Back")                                                                                                                 \
+    X(MsgFirewallNotChanged, "Windows Firewall was not changed. The match may still connect; if not, choose Allow next time.")         \
     X(DlgNotSavedTitle, "Not saved")                                                                                                   \
     X(DlgNotSavedBody, "Your settings could not be saved.")                                                                            \
     X(BtnRetry, "Retry")                                                                                                               \
@@ -154,14 +152,11 @@ namespace JStars::Online::Hub {
     X(DlgRestoreNetBody, "Input delay goes back to its default.")                                                                      \
     X(BtnRestore, "Restore")                                                                                                           \
     X(BtnCancel, "Cancel")                                                                                                             \
-    X(DlgCantReachTitle, "Can't reach the server")                                                                                     \
-    X(DlgCantReachBody, "Check the server address and your connection, then try again.")                                              \
     X(BtnTryAgain, "Try again")                                                                                                        \
     X(BtnSettings, "Settings")                                                                                                         \
     X(DlgSoonTitle, "Coming soon")                                                                                                     \
     X(DlgSoonBody, "This part of J-Stars Online is on its way.")                                                                       \
     X(BtnOk, "OK")                                                                                                                     \
-    X(MsgPickServer, "Choose a server first.")                                                                                         \
     X(MsgHostEmpty, "Enter a server address.")                                                                                         \
     X(MsgHostBad, "That server name is not valid.")                                                                                    \
     X(MsgIpBad, "That IP address is not valid.")                                                                                       \
@@ -185,7 +180,6 @@ namespace JStars::Online::Hub {
     X(KbSpace, "Space")                                                                                                                \
     X(KbBackspace, "Delete")                                                                                                           \
     X(KbDone, "Done")                                                                                                                  \
-    X(HelpOff, "Cross: select. Circle: back. Online stays off until you turn it on.")                                                  \
     X(HelpHub, "L1 / R1: change tab. Cross: select. Circle: leave J-Stars Online. Options: close this card.")                         \
     X(HelpSoon, "This tab is coming soon. L1 / R1: change tab. Circle: leave.")                                                       \
     X(HelpSettings, "L1 / R1: change tab. Left / Right: change a value. Cross: edit. Circle: save and leave.")                         \
@@ -224,9 +218,9 @@ inline const char* text_key(Text t)   // the id's name, for the art lane's font 
 // ---- inputs, pages, settings ----------------------------------------------------------------------------------------------------------
 enum class Input : uint8_t { Up, Down, Left, Right, Cross, Circle, Square, Triangle, L1, R1, Options, Count };   // edges; the caller does repeat
 
-enum class Page : uint8_t { OnlineOff, Play, Profile, Watch, Ghosts, Settings, CreateProfile, WhosPlaying, Count };
+enum class Page : uint8_t { Play, Profile, Watch, Ghosts, Settings, CreateProfile, WhosPlaying, Count };
 enum class SetTab : uint8_t { Connection, Netcode, Profile, About, Count };
-enum class Dialog : uint8_t { None, ConfirmGoOnline, NotSaved, RestoreDefaults, CantReachServer, ComingSoon };
+enum class Dialog : uint8_t { None, NotSaved, RestoreDefaults, ComingSoon, ConfirmFirewall, FirewallBlocked };
 enum class Relay : uint8_t { Auto, Always, Off };
 
 inline constexpr int kInputDelayMax = 8;
@@ -255,8 +249,8 @@ struct ProfileEntry { std::string id, name; };
 enum class ActionKind : uint8_t {
     None,
     Close,              // leave the hub (back to the game's Online Battle)
-    EnableOnline,       // go online with `settings` (the saved ones); answer set_online(true) or server_unreachable()
-    DisableOnline,      // go offline; answer set_online(false)
+    AllowFirewall,      // add the J-Stars firewall rule (one UAC prompt); answer firewall_result(). `lobby` >= 0: the lobby
+                        // entry to open afterwards whatever the answer (-1: none)
     SaveSettings,       // write `settings`; answer save_result()
     OpenGameRankMatch,  // show the game's own Rank Match (by data, never by presses); not on the Play page for now
     OpenLobby,          // open the lobby flow (lobby_flow.h) at entry `lobby` (Lobby::Entry order: Quick Match, Create Room,
@@ -282,7 +276,6 @@ struct Hooks {
 };
 
 struct Config {
-    bool online = false;                 // fresh installs: false
     Settings saved;
     std::vector<ProfileEntry> profiles;
     std::array<std::string, kPads> bindings{};   // profile id per controller, "" = Guest
@@ -301,11 +294,11 @@ struct Config {
 
 // ---- the view the renderer reads -------------------------------------------------------------------------------------------------
 enum class ItemId : uint16_t {
-    None, GoOnline, OpenSettings, Back,
+    None, OpenSettings, Back,
     QuickPlay, RankMatch, JoinWithCode, DirectConnection,
     QuickMatch, CreateRoom, RoomList, JoinByCode, RecentPlayers,
     PlayerCard, Fighters, MatchHistory, FeatsTitles, Rivals, SwitchProfile, CreateProfile,
-    Server, Relay, UdpPort, Upnp, GoOffline, RestoreDefaults, InputDelay, NetcodeLabel, DefaultProfile, Build, ServerStatus,
+    Server, Relay, UdpPort, Upnp, RestoreDefaults, InputDelay, NetcodeLabel, DefaultProfile, Build, ServerStatus,
     Pad1, Pad2, Pad3, Pad4, Done,
 };
 struct ItemView {
@@ -348,19 +341,18 @@ struct KeyboardView {
     Text message = Text::None;
 };
 struct View {
-    Page page = Page::OnlineOff;
+    Page page = Page::Play;
     Text title = Text::None, body = Text::None, status = Text::None;
-    std::vector<TabView> tabs;       // top level (empty on OnlineOff, CreateProfile, WhosPlaying and Settings opened from OnlineOff)
+    std::vector<TabView> tabs;       // top level (empty on CreateProfile and WhosPlaying)
     std::vector<TabView> sub_tabs;   // Settings' own tabs
     int cols = 1;                    // 2 = the Play page's 2x2 tiles
     std::vector<ItemView> items;
-    Text message = Text::None;       // a one-line notice (e.g. MsgPickServer); cleared by the next input
+    Text message = Text::None;       // a one-line notice (e.g. MsgFirewallNotChanged); cleared by the next input
     DialogView dialog;
     bool help = false;
     Text help_text = Text::None;
     KeyboardView keyboard;
     bool busy = false;               // waiting for the caller's answer; inputs are ignored
-    bool online = false;
 
     std::string serialize() const;
     uint64_t hash() const;
@@ -457,12 +449,12 @@ inline const std::vector<std::vector<std::string>>& kb_rows(KbPage p)
 class Model {
 public:
     explicit Model(Config c = {})
-        : hooks_(std::move(c.hooks)), soon_focusable_(c.soon_focusable), online_(c.online), saved_(c.saved), work_(c.saved),
+        : hooks_(std::move(c.hooks)), soon_focusable_(c.soon_focusable), saved_(c.saved), work_(c.saved),
           profiles_(std::move(c.profiles)), bindings_(c.bindings), pads_(c.pads_connected), build_(std::move(c.build)),
           status_(std::move(c.server_status)), lobby_enhanced_(c.lobby_enhanced), lobby_server_(c.lobby_server),
           lobby_quick_base_(c.lobby_quick_in_base), lobby_launcher_(c.lobby_launcher)
     {
-        page_ = online_ ? Page::Play : Page::OnlineOff;
+        page_ = Page::Play;
         page_focus_.fill(ItemId::None);
         set_focus_.fill(ItemId::None);
         page_focus_[idx(Page::Play)] = ItemId::QuickMatch;
@@ -473,8 +465,11 @@ public:
     View view() const;
 
     // ---- results and data from the caller --------------------------------------------------------------------------------------
-    void set_online(bool on);
-    void server_unreachable(const std::string& reason);
+    // Windows Firewall (the caller's query): `due` = no rule lets the game receive match traffic yet (ask), `blocked` =
+    // a block rule names the game (Try anyway / Back at a lobby entry). Due while the hub is open: asked at once.
+    void set_firewall(bool due, bool blocked);
+    void firewall_result(bool ok);
+    bool firewall_due() const { return fw_due_; }
     void save_result(bool ok, const std::string& reason = {});
     void profile_result(bool ok);
     void set_profiles(std::vector<ProfileEntry> p) { profiles_ = std::move(p); prune_bindings(); fix_focus(); }
@@ -493,7 +488,7 @@ public:
     const std::array<std::string, kPads>& bindings() const { return bindings_; }
 
 private:
-    enum class Wait : uint8_t { None, Online, Save, Profile };
+    enum class Wait : uint8_t { None, Save, Profile, Firewall };
     struct Item { ItemId id; Text label, desc; bool enabled, soon; Text value_id; std::string value; };
     struct Kb { bool open = false; KbPurpose purpose = KbPurpose::Name; KbPage page = KbPage::Letters; int row = 0, col = 0; std::string text; Text msg = Text::None; };
 
@@ -553,7 +548,6 @@ private:
 
     Hooks hooks_;
     bool soon_focusable_ = false;
-    bool online_ = false;
     Settings saved_, work_;
     std::vector<ProfileEntry> profiles_;
     std::array<std::string, kPads> bindings_{};
@@ -561,8 +555,12 @@ private:
     std::string build_, status_;
     bool lobby_enhanced_ = true, lobby_server_ = true, lobby_quick_base_ = false, lobby_launcher_ = true;
 
-    Page page_ = Page::OnlineOff;
-    Page settings_ret_ = Page::OnlineOff, create_ret_ = Page::Profile, whos_ret_ = Page::Profile;
+    bool fw_due_ = false, fw_blocked_ = false, fw_asked_ = false;   // fw_asked_: the open-time question was asked
+    int fw_lobby_ = -1;                                               // the lobby entry waiting on a firewall dialog
+    bool ask_firewall_now();
+    Action open_lobby(int entry);
+    Page page_ = Page::Play;
+    Page settings_ret_ = Page::Play, create_ret_ = Page::Profile, whos_ret_ = Page::Profile;
     bool first_run_ = false;
     SetTab set_tab_ = SetTab::Connection;
     std::array<ItemId, static_cast<int>(Page::Count)> page_focus_{};
@@ -589,11 +587,6 @@ inline std::vector<Model::Item> Model::items() const
     };
     auto soon = [&](ItemId id, Text label) { add(id, label, Text::DescComingSoon, false, true, Text::ValComingSoon); };
     switch (page_) {
-    case Page::OnlineOff:
-        add(ItemId::GoOnline, Text::ItemGoOnline, Text::DescGoOnline);
-        add(ItemId::OpenSettings, Text::ItemSettings, Text::DescSettings);
-        add(ItemId::Back, Text::ItemBack, Text::DescBack);
-        break;
     case Page::Play: {   // the lobby home
         auto lobby = [&](ItemId id, Text label, Text desc, bool needs_server, bool enhanced_only) {
             if (needs_server && !lobby_launcher_) add(id, label, Text::DescLobbyNoLauncher, false);
@@ -606,7 +599,6 @@ inline std::vector<Model::Item> Model::items() const
         lobby(ItemId::RoomList, Text::ItemRoomList, Text::DescRoomList, true, true);
         lobby(ItemId::JoinByCode, Text::ItemJoinByCode, Text::DescJoinByCode, true, false);
         lobby(ItemId::RecentPlayers, Text::ItemRecentPlayers, Text::DescRecentPlayers, false, false);
-        add(ItemId::GoOffline, Text::ItemTurnOffline, Text::DescTurnOffline);   // online lives only in the game (owner)
         break;
     }
     case Page::Profile:
@@ -631,7 +623,6 @@ inline std::vector<Model::Item> Model::items() const
             add(ItemId::UdpPort, Text::SetUdpPort, Text::DescUdpPort, true, false, work_.udp_port == 0 ? Text::ValPortAny : Text::None,
                 work_.udp_port == 0 ? std::string() : std::to_string(work_.udp_port));
             add(ItemId::Upnp, Text::SetUpnp, Text::DescUpnp, true, false, work_.upnp ? Text::ValOn : Text::ValOff);
-            add(ItemId::GoOffline, Text::SetGoOffline, Text::DescGoOffline, online_);
             add(ItemId::RestoreDefaults, Text::SetRestore, Text::DescRestore);
             break;
         }
@@ -704,10 +695,10 @@ inline void Model::focus_vertical(int dir) { step_focus(dir * cols()); }
 inline std::vector<Text> Model::dialog_buttons() const
 {
     switch (dlg_) {
-    case Dialog::ConfirmGoOnline: return {Text::BtnYes, Text::BtnNo};
+    case Dialog::ConfirmFirewall: return {Text::BtnAllow, Text::BtnNotNow};
+    case Dialog::FirewallBlocked: return {Text::BtnTryAnyway, Text::BtnBack};
     case Dialog::NotSaved: return {Text::BtnRetry, Text::BtnDiscard};
     case Dialog::RestoreDefaults: return {Text::BtnRestore, Text::BtnCancel};
-    case Dialog::CantReachServer: return {Text::BtnTryAgain, Text::BtnSettings};
     case Dialog::ComingSoon: return {Text::BtnOk};
     default: return {};
     }
@@ -716,10 +707,10 @@ inline std::vector<Text> Model::dialog_buttons() const
 inline Text Model::dialog_body() const
 {
     switch (dlg_) {
-    case Dialog::ConfirmGoOnline: return Text::DlgGoOnlineBody;
+    case Dialog::ConfirmFirewall: return Text::DlgFirewallBody;
+    case Dialog::FirewallBlocked: return Text::DlgFwBlockedBody;
     case Dialog::NotSaved: return Text::DlgNotSavedBody;
     case Dialog::RestoreDefaults: return set_tab_ == SetTab::Netcode ? Text::DlgRestoreNetBody : Text::DlgRestoreConnBody;
-    case Dialog::CantReachServer: return Text::DlgCantReachBody;
     case Dialog::ComingSoon: return Text::DlgSoonBody;
     default: return Text::None;
     }
@@ -737,15 +728,18 @@ inline Action Model::dialog_input(Input in)
     const int b = dlg_btn_;
     dlg_ = Dialog::None, dlg_detail_.clear();
     switch (d) {
-    case Dialog::ConfirmGoOnline:
-        if (cancel || b != 0) break;
-        if (saved_.server.empty() && !lobby_server_) {   // no lobby service and no server: pick one first
-            enter_settings(SetTab::Connection, page_, ItemId::Server);
-            msg_ = Text::MsgPickServer;
-            break;
+    case Dialog::ConfirmFirewall:
+        if (!cancel && b == 0) {   // Allow: one UAC prompt (the caller), then the lobby entry if one waits
+            wait_ = Wait::Firewall;
+            a.kind = ActionKind::AllowFirewall, a.lobby = fw_lobby_;
+        } else if (fw_lobby_ >= 0) {   // Not now: asked again at the next lobby entry; this one goes on
+            a.kind = ActionKind::OpenLobby, a.lobby = fw_lobby_;
         }
-        wait_ = Wait::Online;
-        a.kind = ActionKind::EnableOnline, a.settings = saved_;
+        fw_lobby_ = -1;
+        break;
+    case Dialog::FirewallBlocked:
+        if (!cancel && b == 0 && fw_lobby_ >= 0) a.kind = ActionKind::OpenLobby, a.lobby = fw_lobby_;   // Try anyway
+        fw_lobby_ = -1;
         break;
     case Dialog::NotSaved:
         if (cancel) break;   // stay on Settings, changes kept
@@ -754,11 +748,6 @@ inline Action Model::dialog_input(Input in)
         break;
     case Dialog::RestoreDefaults:
         if (!cancel && b == 0) restore_tab();
-        break;
-    case Dialog::CantReachServer:
-        if (cancel) break;
-        if (b == 0) { wait_ = Wait::Online; a.kind = ActionKind::EnableOnline, a.settings = saved_; }
-        else enter_settings(SetTab::Connection, page_, ItemId::Server);
         break;
     default:
         break;
@@ -828,7 +817,6 @@ inline Action Model::settings_input(Input in, ItemId f)
         case ItemId::Relay: work_.relay = static_cast<Relay>((static_cast<int>(work_.relay) + 1) % 3); break;
         case ItemId::Upnp: work_.upnp = !work_.upnp; break;
         case ItemId::DefaultProfile: cycle_default_profile(1); break;
-        case ItemId::GoOffline: a.kind = ActionKind::DisableOnline; break;
         case ItemId::RestoreDefaults: open_dialog(Dialog::RestoreDefaults, 1); break;
         default: break;
         }
@@ -1026,17 +1014,6 @@ inline Action Model::input(Input in)
     }
     const ItemId f = focus();
     switch (page_) {
-    case Page::OnlineOff:
-        if (in == Input::Up || in == Input::Down) focus_vertical(in == Input::Up ? -1 : 1);
-        else if (in == Input::Circle) a.kind = ActionKind::Close;
-        else if (in == Input::Cross) {
-            if (f == ItemId::GoOnline)
-                open_dialog(Dialog::ConfirmGoOnline, 1,
-                            !saved_.server.empty() ? saved_.server : lobby_server_ ? std::string() : text(Text::DlgNoServer));
-            else if (f == ItemId::OpenSettings) enter_settings(SetTab::Connection, Page::OnlineOff);
-            else if (f == ItemId::Back) a.kind = ActionKind::Close;
-        }
-        break;
     case Page::Play:
     case Page::Profile:
     case Page::Watch:
@@ -1066,11 +1043,8 @@ inline Action Model::input(Input in)
             for (const auto& it : items())
                 if (it.id == f && it.soon && !it.enabled) { open_dialog(Dialog::ComingSoon, 0); return a; }
             if (f == ItemId::RankMatch) a.kind = ActionKind::OpenGameRankMatch;
-            else if (f >= ItemId::QuickMatch && f <= ItemId::RecentPlayers) {
-                a.kind = ActionKind::OpenLobby;
-                a.lobby = static_cast<int>(f) - static_cast<int>(ItemId::QuickMatch);
-            }
-            else if (f == ItemId::GoOffline) a.kind = ActionKind::DisableOnline;
+            else if (f >= ItemId::QuickMatch && f <= ItemId::RecentPlayers)
+                a = open_lobby(static_cast<int>(f) - static_cast<int>(ItemId::QuickMatch));
             else if (f == ItemId::SwitchProfile) { whos_ret_ = page_; page_ = Page::WhosPlaying; }
             else if (f == ItemId::CreateProfile) start_create(page_);
             break;
@@ -1087,29 +1061,39 @@ inline Action Model::input(Input in)
     return a;
 }
 
-inline void Model::set_online(bool on)
+// The open-time firewall question: once, when due, with nothing else on screen.
+inline bool Model::ask_firewall_now()
 {
-    online_ = on;
-    if (wait_ == Wait::Online) wait_ = Wait::None;
-    if (dlg_ == Dialog::ConfirmGoOnline || dlg_ == Dialog::CantReachServer) dlg_ = Dialog::None;
-    if (on) {
-        if (page_ == Page::OnlineOff) {
-            if (profiles_.empty()) { first_run_ = true; whos_ret_ = Page::Play; start_create(Page::Play); }
-            else page_ = Page::Play;
-        }
-        if (page_ == Page::Settings && settings_ret_ == Page::OnlineOff) settings_ret_ = Page::Play;
-    } else {
-        if (page_ == Page::Settings) { if (settings_ret_ != Page::OnlineOff) settings_ret_ = Page::OnlineOff; }
-        else if (page_ != Page::OnlineOff) { kb_ = Kb{}; page_ = Page::OnlineOff; }
-    }
-    fix_focus();
+    if (!fw_due_ || fw_asked_ || dlg_ != Dialog::None || wait_ != Wait::None || kb_.open) return false;
+    fw_asked_ = true, fw_lobby_ = -1;
+    open_dialog(Dialog::ConfirmFirewall, 0);
+    return true;
 }
 
-inline void Model::server_unreachable(const std::string& reason)
+// A lobby entry (a match is about to be looked for): a block rule gets its message (Back focused), a missing rule the
+// question again ("Not now" before); Recent Players needs neither.
+inline Action Model::open_lobby(int entry)
 {
-    if (wait_ != Wait::Online) return;
+    Action a;
+    const bool match = entry != static_cast<int>(ItemId::RecentPlayers) - static_cast<int>(ItemId::QuickMatch);
+    if (match && fw_blocked_) { fw_lobby_ = entry; open_dialog(Dialog::FirewallBlocked, 1); return a; }
+    if (match && fw_due_) { fw_asked_ = true, fw_lobby_ = entry; open_dialog(Dialog::ConfirmFirewall, 0); return a; }
+    a.kind = ActionKind::OpenLobby, a.lobby = entry;
+    return a;
+}
+
+inline void Model::set_firewall(bool due, bool blocked)
+{
+    fw_due_ = due && !blocked, fw_blocked_ = blocked;
+    ask_firewall_now();
+}
+
+inline void Model::firewall_result(bool ok)
+{
+    if (wait_ != Wait::Firewall) return;
     wait_ = Wait::None;
-    open_dialog(Dialog::CantReachServer, 0, reason);
+    if (ok) fw_due_ = false;
+    else msg_ = Text::MsgFirewallNotChanged;
 }
 
 inline void Model::save_result(bool ok, const std::string& reason)
@@ -1135,13 +1119,11 @@ inline View Model::view() const
 {
     View v;
     v.page = page_;
-    v.online = online_;
     v.busy = wait_ != Wait::None;
     v.message = v.busy ? Text::MsgWorking : msg_;
     v.help = help_;
     v.cols = cols();
     switch (page_) {
-    case Page::OnlineOff: v.title = Text::OffTitle, v.body = Text::OffBody, v.help_text = Text::HelpOff; break;
     case Page::Play:
     case Page::Profile: v.title = Text::HubTitle, v.help_text = Text::HelpHub; break;
     case Page::Watch: v.title = Text::HubTitle, v.body = Text::WatchBody, v.help_text = Text::HelpSoon; break;
@@ -1152,7 +1134,7 @@ inline View Model::view() const
     default: break;
     }
     if (kb_.open) v.help_text = Text::HelpKeyboard;
-    const bool hub_tabs = is_top(page_) || (page_ == Page::Settings && settings_ret_ != Page::OnlineOff);
+    const bool hub_tabs = is_top(page_) || page_ == Page::Settings;
     if (hub_tabs) {
         const std::pair<Page, Text> t[] = {{Page::Play, Text::TabPlay}, {Page::Profile, Text::TabProfile}, {Page::Watch, Text::TabWatch},
                                            {Page::Ghosts, Text::TabGhosts}, {Page::Settings, Text::TabSettings}};
@@ -1175,10 +1157,10 @@ inline View Model::view() const
         v.dialog.body = dialog_body();
         v.dialog.detail = dlg_detail_;
         switch (dlg_) {
-        case Dialog::ConfirmGoOnline: v.dialog.title = Text::DlgGoOnlineTitle; break;
+        case Dialog::ConfirmFirewall: v.dialog.title = Text::DlgFirewallTitle; break;
+        case Dialog::FirewallBlocked: v.dialog.title = Text::DlgFwBlockedTitle; break;
         case Dialog::NotSaved: v.dialog.title = Text::DlgNotSavedTitle; break;
         case Dialog::RestoreDefaults: v.dialog.title = Text::DlgRestoreTitle; break;
-        case Dialog::CantReachServer: v.dialog.title = Text::DlgCantReachTitle; break;
         default: v.dialog.title = Text::DlgSoonTitle; break;
         }
         const auto b = dialog_buttons();
@@ -1239,7 +1221,7 @@ inline std::string View::serialize() const
         for (const auto& k : r) n(static_cast<int>(k.kind)), t(k.glyph), n(static_cast<int>(k.label)), n(k.enabled), n(k.focused);
     }
     s += "M";
-    n(static_cast<int>(message)), n(help), n(static_cast<int>(help_text)), n(busy), n(online);
+    n(static_cast<int>(message)), n(help), n(static_cast<int>(help_text)), n(busy);
     return s;
 }
 

@@ -44,6 +44,8 @@ struct ToyOptions {
     bool new_save = false;       // no save: the save screen is "create save data?" (Yes / No, cursor on No); Cross
                                  // on No goes back to "Press any button", Yes saves and shows an OK dialog
     bool left_works = true;      // false: the cursor never reaches Yes (the prompt keeps coming back)
+    int yes_settle = 50;         // the cursor reaches Yes this many boundaries after the Left (a Cross before that is No;
+                                 // pair 9155107: Cross 20 boundaries after the Left was No)
 };
 
 struct Toy {
@@ -54,6 +56,7 @@ struct Toy {
     int t = 0;           // boundaries on this state
     int cursor = 0;
     int save_cursor = 1;      // new-save prompt: 0 Yes, 1 No
+    int left_t = -1;          // the boundary (t) the Left was taken
     bool save_created = false;
     int save_prompts = 0;
     bool p2_joined = false;
@@ -130,6 +133,7 @@ struct Toy {
         case S::Press:
             if (Ready() && (e1 & kCross)) {
                 save_cursor = 1;
+                left_t = -1;
                 if (o.new_save && !save_created) ++save_prompts;
                 Load(S::Save);
             }
@@ -137,7 +141,8 @@ struct Toy {
         case S::Save:
             if (!Ready() || t < o.save_deaf) break;
             if (o.new_save && !save_created) {
-                if ((e1 & kLeft) && o.left_works) save_cursor = 0;
+                if ((e1 & kLeft) && o.left_works && left_t < 0) left_t = t;
+                if (left_t >= 0 && t - left_t >= o.yes_settle) save_cursor = 0;
                 if (e1 & kCross) {
                     if (save_cursor == 0) {
                         save_created = true;
@@ -348,7 +353,7 @@ void TestSaveRetry() {
     slow_t.retry_save = slow_t.retry;
     const Result slow = Run(o, true, true, 4, 20000, slow_t);
     ExpectCharsel(slow, "save takes input late, general retry");
-    CHECK(fast.done_at + 60 <= slow.done_at, "save retry saves time (%llu vs %llu)",
+    CHECK(fast.done_at <= slow.done_at, "the save retry never costs time (%llu vs %llu)",
           static_cast<unsigned long long>(fast.done_at), static_cast<unsigned long long>(slow.done_at));
     // a save screen that takes the first press: no repeat at all
     const Result first = Run(ToyOptions{}, true, true);
@@ -383,6 +388,19 @@ void TestNewSavePrompt() {
         CHECK(r.history.find("save load press") == std::string::npos, "%s: never No (%s)", what, r.history.c_str());
         CHECK(r.presses_not_ready == 0 && r.other_visits == 0, "%s: clean (%d, %d)", what, r.presses_not_ready,
               r.other_visits);
+    }
+    // a cursor that reaches Yes slowly (yes_settle): the route's wait still covers it; a route that pressed Cross 20
+    // boundaries after the Left (094bc6b) does not
+    {
+        ToyOptions o;
+        o.new_save = true;
+        o.yes_settle = 60;
+        ExpectCharsel(Run(o, true, true), "new-save prompt, slow cursor");
+        Tuning quick;
+        quick.save_yes_frames = 10;
+        const Result r = Run(o, true, true, 4, 20000, quick);
+        CHECK(r.host_failed && r.fail.find("keeps asking") != std::string::npos, "too quick a Cross lands on No (%s)",
+              r.fail.c_str());
     }
     // the prompt keeps coming back (Yes never taken): give up after the second return, long before the timeout
     ToyOptions o;

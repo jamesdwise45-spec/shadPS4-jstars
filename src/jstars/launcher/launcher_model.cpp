@@ -31,9 +31,9 @@ std::string PortText() {
 
 Model::Model(const Settings& settings, const ModelConfig& config)
     : s_(settings), c_(config), fullscreen_(config.fullscreen) {
-    if (!c_.online_available) {
-        s_.online = false;
-    }
+    // online is always on in a build that has it (owner 2026-12-04: no switch anywhere; it lives only in the game, and
+    // nothing contacts a server until the player opens the in-game lobby); setup-check builds (tb0) have none
+    s_.online = c_.online_available;
     Open(s_.game_dir.empty() ? Page::Welcome : Page::Main);
 }
 

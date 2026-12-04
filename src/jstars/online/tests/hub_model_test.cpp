@@ -57,7 +57,6 @@ static void press(Model& m, std::initializer_list<Input> ins) { for (Input i : i
 static Model online_model(std::vector<ProfileEntry> profiles = {{"p1", "Goku"}, {"p2", "Luffy"}})
 {
     Config c;
-    c.online = true;
     c.saved.server = "lobby.example.org:3657";
     c.profiles = std::move(profiles);
     return Model(c);
@@ -124,121 +123,85 @@ int main(int, char**)
             for (const auto& r : kb_rows(static_cast<KbPage>(p))) for (const auto& g : r) CHECK(utf8_len(g) == 1);
     }
 
-    // ---- fresh install: OnlineOff; Go online needs confirm, default No (no lobby service: a hub server is needed) -------------------
+    // ---- online is always on (owner 2026-12-04): a fresh install opens straight into the lobby home; no on / off text --------------
     {
-        Config oc;
-        oc.lobby_server = false;
-        Model m(oc);
+        Model m;   // fresh install: no profiles, no server, nothing saved
         View v = m.view();
-        CHECK(v.page == Page::OnlineOff && !v.online && v.tabs.empty() && v.title == Text::OffTitle && v.body == Text::OffBody);
-        CHECK(v.items.size() == 3 && focused(v) == ItemId::GoOnline);
-        CHECK(m.input(Input::Cross).kind == ActionKind::None);
-        v = m.view();
-        CHECK(v.dialog.kind == Dialog::ConfirmGoOnline && v.dialog.buttons.size() == 2);
-        CHECK(v.dialog.buttons[1].focused && v.dialog.buttons[1].label == Text::BtnNo);   // default No
-        CHECK(v.dialog.body == Text::DlgGoOnlineBody && v.dialog.detail == text(Text::DlgNoServer));
-        CHECK(focused(v) == ItemId::None);                                                 // the dialog owns focus
-        CHECK(m.input(Input::Cross).kind == ActionKind::None);                             // Cross on No
-        CHECK(m.view().dialog.kind == Dialog::None && m.page() == Page::OnlineOff);
-        m.input(Input::Cross);
-        CHECK(m.input(Input::Circle).kind == ActionKind::None && m.view().dialog.kind == Dialog::None);
-        // Yes without a server: Settings > Connection, Server focused, a notice; nothing connects
-        m.input(Input::Cross);
-        m.input(Input::Left);
-        CHECK(m.view().dialog.buttons[0].focused);
-        CHECK(m.input(Input::Cross).kind == ActionKind::None);
-        v = m.view();
-        CHECK(v.page == Page::Settings && focused(v) == ItemId::Server && v.message == Text::MsgPickServer && v.tabs.empty());
-        CHECK(item(v, ItemId::Server)->value_id == Text::ValNotSet && !item(v, ItemId::GoOffline)->enabled);
-        CHECK(m.input(Input::Circle).kind == ActionKind::None && m.page() == Page::OnlineOff);   // nothing changed: no save
-        // Back and Circle close
-        press(m, {Input::Down, Input::Down});
-        CHECK(focused(m.view()) == ItemId::Back && m.input(Input::Cross).kind == ActionKind::Close);
+        CHECK(v.page == Page::Play && v.tabs.size() == 5 && active_tab(v.tabs) == 0 && focused(v) == ItemId::QuickMatch);
+        CHECK(v.items.size() == 5 && v.dialog.kind == Dialog::None && !v.busy && !m.busy());
+        for (const auto& it : v.items) CHECK(it.id >= ItemId::QuickMatch && it.id <= ItemId::RecentPlayers);
+        for (int i = 0; i < kTextCount; i++) {
+            std::string t = text(static_cast<Text>(i));
+            for (auto& ch : t) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            for (const char* w : {"online on", "online off", "go online", "go offline", "turn online", "online is off", "offline"})
+                CHECK(t.find(w) == std::string::npos);
+        }
+        // nothing is asked of the caller (no server contact) until the player picks a lobby entry
+        CHECK(m.input(Input::Down).kind == ActionKind::None && m.input(Input::Up).kind == ActionKind::None);
+        const Action a = m.input(Input::Cross);
+        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 0);
         CHECK(m.input(Input::Circle).kind == ActionKind::Close);
-        CHECK(m.input(Input::L1).kind == ActionKind::None && m.page() == Page::OnlineOff);
     }
 
-    // ---- the lobby service (the release): online lives only in the game. Turn online on asks first (No focused), Yes turns it on
-    // with no hub server; the lobby home offers Turn online off, which turns it off again --------------------------------------
+    // ---- the firewall question, in the hub: asked when it turns out due while the hub is open (Allow focused), again at each lobby
+    // entry while still due ("Not now"); Allow -> one helper run (the caller's UAC prompt), then the lobby entry whatever the answer -
     {
-        Config c;
-        c.profiles = {ProfileEntry{"p1", "Aki"}};
-        Model m(c);
+        Model m = online_model();
+        m.set_firewall(true, false);
         View v = m.view();
-        CHECK(v.page == Page::OnlineOff && !v.online && focused(v) == ItemId::GoOnline);
-        CHECK(std::string(text(Text::ItemGoOnline)) == "Turn online on" && std::string(text(Text::DlgGoOnlineTitle)) == "Turn online on?");
+        CHECK(v.dialog.kind == Dialog::ConfirmFirewall && v.dialog.title == Text::DlgFirewallTitle && v.dialog.body == Text::DlgFirewallBody);
+        CHECK(v.dialog.buttons.size() == 2 && v.dialog.buttons[0].label == Text::BtnAllow && v.dialog.buttons[0].focused &&
+              v.dialog.buttons[1].label == Text::BtnNotNow);
+        m.input(Input::Right);
+        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.view().dialog.kind == Dialog::None);   // Not now
+        m.set_firewall(true, false);   // a second status read: the open-time question is not repeated
+        CHECK(m.view().dialog.kind == Dialog::None && m.firewall_due());
+        focus_to(m, ItemId::CreateRoom);
+        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.view().dialog.kind == Dialog::ConfirmFirewall);   // a match start
+        m.input(Input::Right);
+        Action a = m.input(Input::Cross);   // Not now: the entry goes on
+        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 1);
+        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.view().dialog.kind == Dialog::ConfirmFirewall);   // asked again
+        a = m.input(Input::Cross);   // Allow
+        CHECK(a.kind == ActionKind::AllowFirewall && a.lobby == 1 && m.busy() && m.view().busy);
+        CHECK(m.input(Input::Cross).kind == ActionKind::None);   // waiting for the prompt
+        m.firewall_result(false);   // no at the Windows prompt
+        CHECK(!m.busy() && m.view().message == Text::MsgFirewallNotChanged && m.firewall_due());
         m.input(Input::Cross);
-        v = m.view();
-        CHECK(v.dialog.kind == Dialog::ConfirmGoOnline && v.dialog.buttons[1].focused && v.dialog.detail.empty());
-        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.page() == Page::OnlineOff);   // Cancel is the default
-        m.input(Input::Cross);
-        m.input(Input::Left);
-        Action a = m.input(Input::Cross);
-        CHECK(a.kind == ActionKind::EnableOnline && a.settings.server.empty() && m.busy());   // no Settings detour
-        m.set_online(true);
-        v = m.view();
-        CHECK(v.online && v.page == Page::Play && item(v, ItemId::CreateRoom)->enabled && item(v, ItemId::JoinByCode)->enabled);
-        CHECK(v.items.back().id == ItemId::GoOffline && v.items.back().label == Text::ItemTurnOffline && v.items.back().enabled);
-        focus_to(m, ItemId::GoOffline);
-        CHECK(m.input(Input::Cross).kind == ActionKind::DisableOnline);
-        m.set_online(false);
-        CHECK(m.page() == Page::OnlineOff && !m.view().online);
-    }
-
-    // ---- Yes with a server: EnableOnline, busy until the answer; unreachable; then online with no profile: first run --------------
-    {
-        Config c;
-        c.saved.server = "10.0.0.2:3657";
-        Model m(c);
-        m.input(Input::Cross);
-        CHECK(m.view().dialog.detail == "10.0.0.2:3657");
-        m.input(Input::Left);
-        Action a = m.input(Input::Cross);
-        CHECK(a.kind == ActionKind::EnableOnline && a.settings.server == "10.0.0.2:3657");
-        CHECK(m.busy() && m.view().busy && m.view().message == Text::MsgWorking);
-        CHECK(m.input(Input::Circle).kind == ActionKind::None && m.busy());   // ignored while waiting
-        m.server_unreachable("No answer in 10 s.");
-        View v = m.view();
-        CHECK(!v.busy && v.dialog.kind == Dialog::CantReachServer && v.dialog.detail == "No answer in 10 s." && v.dialog.buttons[0].focused);
-        a = m.input(Input::Cross);   // Try again
-        CHECK(a.kind == ActionKind::EnableOnline && m.busy());
-        m.set_online(true);
-        v = m.view();
-        CHECK(v.online && v.page == Page::CreateProfile && v.keyboard.open && v.keyboard.purpose == KbPurpose::Name);
-        type(m, "Naruto");
-        CHECK(m.view().keyboard.text == "Naruto");
-        CHECK(kb_goto_special(m, KeyKind::Done));
         a = m.input(Input::Cross);
-        CHECK(a.kind == ActionKind::CreateProfile && a.name == "Naruto" && m.busy());
-        m.set_profiles({{"n1", "Naruto"}});
-        m.profile_result(true);
-        v = m.view();
-        CHECK(v.page == Page::WhosPlaying && !v.keyboard.open);
-        a = m.input(Input::Right);
-        CHECK(a.kind == ActionKind::SelectProfile && a.pad == 1 && a.profile_id == "n1");
-        CHECK(item(m.view(), ItemId::Pad1)->value == "Naruto");
-        m.input(Input::Circle);
-        CHECK(m.page() == Page::Play);
-        // the CantReachServer Settings button
-        Model m2(c);
-        press(m2, {Input::Cross, Input::Left});
-        m2.input(Input::Cross);
-        m2.server_unreachable("x");
-        m2.input(Input::Right);
-        m2.input(Input::Cross);
-        CHECK(m2.page() == Page::Settings && focused(m2.view()) == ItemId::Server);
-    }
-
-    // ---- first run skip: Circle on the name keyboard goes to the hub as Guest ------------------------------------------------------
-    {
-        Config c;
-        c.saved.server = "a.b:1";
-        Model m(c);
-        press(m, {Input::Cross, Input::Left, Input::Cross});
-        m.set_online(true);
-        CHECK(m.page() == Page::CreateProfile);
-        m.input(Input::Circle);
-        CHECK(m.page() == Page::Play && !m.view().keyboard.open);
+        CHECK(a.kind == ActionKind::AllowFirewall);
+        m.firewall_result(true);
+        CHECK(!m.firewall_due() && !m.busy());
+        a = m.input(Input::Cross);
+        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 1 && m.view().dialog.kind == Dialog::None);   // no more questions
+        // Recent Players looks for no match: never asks
+        Model r = online_model();
+        r.set_firewall(true, false);
+        r.input(Input::Right), r.input(Input::Cross);   // Not now
+        focus_to(r, ItemId::RecentPlayers);
+        CHECK(r.input(Input::Cross).kind == ActionKind::OpenLobby);
+        // a status that arrives while another dialog or the keyboard is up waits for the next lobby entry
+        Model k = online_model();
+        k.input(Input::R1);
+        focus_to(k, ItemId::CreateProfile);
+        k.input(Input::Cross);
+        CHECK(k.view().keyboard.open);
+        k.set_firewall(true, false);
+        CHECK(k.view().dialog.kind == Dialog::None);
+        // a block rule: one message at a lobby entry (Back focused); Try anyway goes on, Back stays; the rule is never touched
+        Model b = online_model();
+        b.set_firewall(true, true);
+        CHECK(b.view().dialog.kind == Dialog::None && !b.firewall_due());
+        focus_to(b, ItemId::JoinByCode);
+        CHECK(b.input(Input::Cross).kind == ActionKind::None);
+        v = b.view();
+        CHECK(v.dialog.kind == Dialog::FirewallBlocked && v.dialog.title == Text::DlgFwBlockedTitle && v.dialog.buttons[1].focused &&
+              v.dialog.buttons[0].label == Text::BtnTryAnyway && v.dialog.buttons[1].label == Text::BtnBack);
+        CHECK(b.input(Input::Cross).kind == ActionKind::None && b.view().dialog.kind == Dialog::None);   // Back
+        b.input(Input::Cross);
+        b.input(Input::Left);
+        a = b.input(Input::Cross);
+        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 3);
     }
 
     // ---- tabs: wrap, disabled tabs skipped; Settings opens and returns ------------------------------------------------------------
@@ -268,7 +231,6 @@ int main(int, char**)
         CHECK(m.input(Input::Circle).kind == ActionKind::Close);
         // soon_focusable: the Watch / Ghosts tabs are reachable and say coming soon
         Config c;
-        c.online = true;
         c.soon_focusable = true;
         Model s(c);
         press(s, {Input::R1, Input::R1});
@@ -283,9 +245,8 @@ int main(int, char**)
     {
         Model m = online_model();
         View v = m.view();
-        CHECK(v.cols == 1 && v.items.size() == 6 && focused(v) == ItemId::QuickMatch);
+        CHECK(v.cols == 1 && v.items.size() == 5 && focused(v) == ItemId::QuickMatch);
         for (const auto& it : v.items) CHECK(it.enabled && !it.soon);
-        CHECK(v.items.back().id == ItemId::GoOffline);   // Turn online off, last
         m.input(Input::Down);
         m.input(Input::Down);
         CHECK(focused(m.view()) == ItemId::RoomList);
@@ -293,13 +254,10 @@ int main(int, char**)
         CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 2 && m.page() == Page::Play);
         m.input(Input::Up);
         m.input(Input::Up);
-        m.input(Input::Up);   // wraps to Turn online off
-        CHECK(focused(m.view()) == ItemId::GoOffline);
-        m.input(Input::Up);
+        m.input(Input::Up);   // wraps to Recent Players
         CHECK(focused(m.view()) == ItemId::RecentPlayers && m.input(Input::Cross).lobby == 4);
         // Base: Quick Match and the room list greyed with the reason; Create Room first
         Config bc;
-        bc.online = true;
         bc.lobby_enhanced = false;
         Model b(bc);
         v = b.view();
@@ -309,8 +267,6 @@ int main(int, char**)
         CHECK(focused(b.view()) == ItemId::JoinByCode);
         b.input(Input::Down);
         CHECK(focused(b.view()) == ItemId::RecentPlayers);
-        b.input(Input::Down);
-        CHECK(focused(b.view()) == ItemId::GoOffline);
         b.input(Input::Down);
         CHECK(focused(b.view()) == ItemId::CreateRoom);
         b.set_lobby(false, true, true);   // owner switch: Quick Match in Base
@@ -346,7 +302,6 @@ int main(int, char**)
         CHECK(focused(m.view()) == ItemId::None && item(m.view(), ItemId::Build)->value_id == Text::ValUnknown);
         // soon_focusable: Cross on a coming-soon item (Profile page) opens Coming soon
         Config c;
-        c.online = true;
         c.soon_focusable = true;
         Model s(c);
         s.input(Input::R1);
@@ -438,16 +393,10 @@ int main(int, char**)
         CHECK(m.working().default_profile == "p1" && item(m.view(), ItemId::DefaultProfile)->value == "Goku");
         m.input(Input::Left), m.input(Input::Left);
         CHECK(m.working().default_profile == "p2");
-        // Go offline
-        subtab_to(m, 0);
-        focus_to(m, ItemId::GoOffline);
-        CHECK(focused(m.view()) == ItemId::GoOffline);
-        CHECK(m.input(Input::Cross).kind == ActionKind::DisableOnline);
-        m.set_online(false);
         a = m.input(Input::Circle);
         CHECK(a.kind == ActionKind::SaveSettings);
         m.save_result(true);
-        CHECK(m.page() == Page::OnlineOff);
+        CHECK(m.page() == Page::Play);
     }
 
     // ---- host:port validation ------------------------------------------------------------------------------------------------------
@@ -508,7 +457,6 @@ int main(int, char**)
     // ---- keyboard: backspace at 0, max length, pages, hooks ------------------------------------------------------------------------
     {
         Config c;
-        c.online = true;
         c.hooks.name_max = 4;
         c.hooks.name_char_ok = [](const std::string& ch) { return ch != "#"; };
         c.hooks.check_name = [](const std::string& n) {
@@ -584,7 +532,6 @@ int main(int, char**)
         CHECK(m.page() == Page::Profile && !m.view().keyboard.open);
         // Taken comes from the hook
         Config c2;
-        c2.online = true;
         c2.hooks.check_name = c.hooks.check_name;
         Model t(c2);
         press(t, {Input::R1, Input::Down, Input::Cross});
@@ -603,7 +550,6 @@ int main(int, char**)
     // ---- Who's playing ---------------------------------------------------------------------------------------------------------------
     {
         Config c;
-        c.online = true;
         c.profiles = {{"a", "Ann"}, {"b", "Ben"}};
         c.pads_connected = 0x5;   // controllers 1 and 3
         c.bindings = {"b", "", "", ""};
@@ -630,7 +576,6 @@ int main(int, char**)
         CHECK(m.bindings()[0] == "b" && m.bindings()[2] == "a");
         // only Guest left: no action
         Config one;
-        one.online = true;
         one.profiles = {{"a", "Ann"}};
         one.pads_connected = 0x3;
         one.bindings = {"a", "", "", ""};
@@ -661,8 +606,6 @@ int main(int, char**)
         CHECK(m.input(Input::Cross).kind == ActionKind::None && m.view().help);
         m.input(Input::Circle);
         CHECK(!m.view().help && m.page() == Page::Play);
-        m.set_online(false);
-        CHECK(m.page() == Page::OnlineOff && m.view().tabs.empty());
     }
 
     // ---- determinism and the action set: replay a random input sequence twice ----------------------------------------------------
@@ -675,6 +618,7 @@ int main(int, char**)
             c.build = "1.0.0 (abc123)";
             c.hooks.name_max = 12;
             Model m(c);
+            m.set_firewall(true, seed % 2 == 0);
             uint64_t h = 1469598103934665603ull;
             std::vector<ProfileEntry> profiles;
             for (int step = 0; step < 20000; step++) {
@@ -683,8 +627,7 @@ int main(int, char**)
                 kinds.insert(a.kind);
                 switch (a.kind) {
                 case ActionKind::SaveSettings: m.save_result(rnd() % 3 != 0, "disk"); break;
-                case ActionKind::EnableOnline: if (rnd() % 2) m.set_online(true); else m.server_unreachable("timeout"); break;
-                case ActionKind::DisableOnline: m.set_online(false); break;
+                case ActionKind::AllowFirewall: m.firewall_result(rnd() % 2 == 0); break;
                 case ActionKind::CreateProfile:
                     if (rnd() % 4) { profiles.push_back({"id" + std::to_string(step), a.name}); m.set_profiles(profiles); m.profile_result(true); }
                     else m.profile_result(false);
@@ -717,11 +660,11 @@ int main(int, char**)
         int bad3 = 0;
         CHECK(run(999, k3, bad3) != h1 && bad3 == 0);
         // every action the hub produced is one of the hand-off-by-data kinds: none presses a game button
-        const std::set<ActionKind> allowed = {ActionKind::None, ActionKind::Close, ActionKind::EnableOnline, ActionKind::DisableOnline,
+        const std::set<ActionKind> allowed = {ActionKind::None, ActionKind::Close, ActionKind::AllowFirewall,
                                               ActionKind::SaveSettings, ActionKind::OpenGameRankMatch, ActionKind::OpenLobby, ActionKind::CreateProfile,
                                               ActionKind::SelectProfile};
         for (ActionKind k : k1) CHECK(allowed.count(k) == 1);
-        CHECK(k1.count(ActionKind::SaveSettings) && k1.count(ActionKind::EnableOnline) && k1.count(ActionKind::Close));
+        CHECK(k1.count(ActionKind::SaveSettings) && k1.count(ActionKind::OpenLobby) && k1.count(ActionKind::Close));
         std::printf("replay: %zu action kinds seen, view hash %016llx\n", k1.size(), static_cast<unsigned long long>(h1));
     }
 
