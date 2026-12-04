@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstdlib>
 #include "common/elf_info.h"
 #include "common/singleton.h"
@@ -16,6 +17,7 @@
 namespace Libraries::SystemService {
 
 bool g_splash_status{true};
+std::atomic<u32> g_splash_hides{0}; // JStars: SplashHideCount
 std::queue<OrbisSystemServiceEvent> g_event_queue;
 std::mutex g_event_queue_mutex;
 s32 g_sdk_version{};
@@ -78,6 +80,10 @@ static void SetCodecActivated(OrbisSystemServiceActivationType type, bool activa
 
 bool IsSplashVisible() {
     return EmulatorSettings.IsShowSplash() && g_splash_status;
+}
+
+u32 SplashHideCount() {
+    return g_splash_hides.load(std::memory_order_relaxed);
 }
 
 int PS4_SYSV_ABI sceAppMessagingClearEventFlag() {
@@ -1942,6 +1948,7 @@ int PS4_SYSV_ABI sceSystemServiceGetVersionNumberOfCameraCalibrationData() {
 s32 PS4_SYSV_ABI sceSystemServiceHideSplashScreen() {
     LOG_INFO(Lib_SystemService, "called");
     g_splash_status = false;
+    g_splash_hides.fetch_add(1, std::memory_order_relaxed);
     return ORBIS_OK;
 }
 

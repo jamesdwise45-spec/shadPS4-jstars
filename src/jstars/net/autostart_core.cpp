@@ -3,6 +3,7 @@
 
 #include "jstars/net/autostart_core.h"
 
+#include <algorithm>
 #include <string_view>
 #include <utility>
 
@@ -216,7 +217,11 @@ Output Route::StepProbe(const Observation& obs) {
     const bool host = role_ == Role::Host;
     if (!known) {
         if (phase_ == Phase::Boot) {
-            if (host && (!last_press_ || b - *last_press_ >= static_cast<uint64_t>(t_.boot_tap_every))) {
+            // No taps during the logos: they end by themselves (~300 frames); a tap there keeps them up.
+            const bool logos_over =
+                obs.splash_hides >= 2 || b - start_ >= static_cast<uint64_t>(std::max(t_.boot_quiet_cap, 0));
+            if (host && logos_over &&
+                (!last_press_ || b - *last_press_ >= static_cast<uint64_t>(t_.boot_tap_every))) {
                 Press(b, kCross, o, "Cross (skip)");
             }
             return o;

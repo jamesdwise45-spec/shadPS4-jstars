@@ -19,7 +19,9 @@
 //     a press is made only on a known screen that has read "ready" for `settle` boundaries in a row, and repeated after
 //     `retry` boundaries if the screen did not change (a press the game dropped). Cursor screens (main menu, Free
 //     Battle dialog) move the cursor by the probe's cursor index when mapped, else by counted moves. Before the first
-//     known screen the host taps Cross every `boot_tap_every` boundaries (logo / opening movie skip). A route stuck
+//     known screen the host taps Cross every `boot_tap_every` boundaries (opening movie skip), but only once the game
+//     has hidden its splash screen twice (the end of the logo phase; taps during the logos keep them up, 1155
+//     boundaries instead of ~600 in pairs 20261204-133720 ff.) or `boot_quiet_cap` boundaries passed. A route stuck
 //     on an unknown screen for `stall` boundaries presses Circle (back) up to `max_backs` times.
 //   * timeline (no probe yet): the gated timeline of tests/pad/resim_pair_2p_fast_*.txt, which passes in linked pairs
 //     today: the same segments with the same "quiet" gates as the pad-script engine (pad_script_core.h: a load
@@ -49,6 +51,7 @@ constexpr uint16_t kCross = 0x4000, kCircle = 0x2000, kUp = 0x0010, kDown = 0x00
 struct Tuning {
     int tap = 12;              // press length
     int boot_tap_every = 60;   // probe mode, before the first known screen: one Cross tap this often (host)
+    int boot_quiet_cap = 900;  // ... but none before the second HideSplashScreen, or this long into the route
     int settle = 20;           // ready boundaries in a row before a press
     int retry = 150;           // confirm press repeated after this long on an unchanged screen
     // ... on the save screen (its first press often comes before the "loaded" dialog takes input; a press that is
@@ -77,6 +80,7 @@ struct Observation {
     uint64_t boundary = 0;                 // frame clock (monotonic)
     uint64_t file_reads = 0;               // guest file reads so far (timeline mode's quiet gates)
     uint64_t flips = 0;                    // game frames shown so far (FrameClock::Flips); 0 = unknown
+    uint32_t splash_hides = 0;             // sceSystemServiceHideSplashScreen calls so far (2 = the logos are over)
     MenuProbe::Reading reading;            // probe mode
 };
 
