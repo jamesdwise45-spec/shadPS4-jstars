@@ -964,24 +964,136 @@ int main()
             advance({&p, &q}, 7000);
             CHECK(p.handoffs.size() == 1 && q.handoffs.size() == 1 && p.handoffs[0].host && !q.handoffs[0].host);   // same sides
         }
-        // the joiner can stop waiting (Circle); after the stub's lifetime it gives up in plain words
+        // the waiting screen is no empty room page: title Rematch, the wait in the busy line, Circle stops waiting; then
+        // nothing was asked (no room); after kRematchWaitMs it gives up in plain words
         CHECK(session(cp, cq, sid));
         {
             Client q(cq);
             q.flow.open_rematch(sid, false);
             pump(q);
             advance({&q}, 4000);
+            FlowView qv = q.flow.view();
+            CHECK(qv.title == "Rematch" && qv.rows.empty() && qv.help == "Circle: stop waiting." &&
+                  qv.busy == "Waiting for the other player to choose Rematch...");
             press(q, In::Circle);
-            CHECK(q.flow.screen() == Screen::Closed && !q.flow.in_room());
+            CHECK(q.flow.screen() == Screen::Closed && !q.flow.in_room() && g_srv.stubs[sid].room.empty());
             Client q2(cq);
             q2.flow.open_rematch(sid, false);
             pump(q2);
-            advance({&q2}, kRematchWaitMs + 1000);
-            CHECK(!q2.flow.in_room() && q2.flow.view().dialog &&
+            advance({&q2}, kRematchWaitMs - 2000);
+            CHECK(!q2.flow.view().dialog);
+            advance({&q2}, 3000);
+            CHECK(!q2.flow.in_room() && q2.flow.view().dialog && q2.flow.view().dialog_title == "Rematch" &&
                   q2.flow.view().dialog_text.size() == 1 &&
-                  q2.flow.view().dialog_text[0].find("not coming back") != std::string::npos);
+                  q2.flow.view().dialog_text[0] == "The other player did not choose Rematch. You are back in the lobby.");
+            CHECK(g_srv.stubs[sid].room.empty());
         }
-        // an older Worker without the peek route: the joiner asks at once (the old behaviour; the call answers)
+        // the host declines ("Back to the lobby") while the joiner waits: the host stops asking at once, the joiner
+        // never makes a room and ends with the plain words when its wait runs out
+        CHECK(session(cp, cq, sid));
+        {
+            Client p(cp), q(cq);
+            p.flow.open_rematch_offer(sid, true);
+            q.flow.open_rematch_offer(sid, false);
+            pump(p), pump(q);
+            press(q, In::Cross);
+            advance({&p, &q}, 5000);
+            CHECK(p.flow.view().dialog_title == "Sabo wants a rematch");
+            press(p, In::Right);
+            press(p, In::Cross);
+            CHECK(p.flow.screen() == Screen::Closed && p.closes == 1);
+            const int hp = g_srv.peeks[cp.who.pid];
+            advance({&p, &q}, kRematchWaitMs);
+            CHECK(g_srv.peeks[cp.who.pid] == hp);   // the host asks nothing more
+            CHECK(!q.flow.in_room() && g_srv.stubs[sid].room.empty() && q.flow.view().dialog &&
+                  q.flow.view().dialog_text[0].find("did not choose Rematch") != std::string::npos);
+        }
+        // the network goes away for a moment: the joiner keeps waiting; for longer: "Lost contact", honestly, and no room
+        CHECK(session(cp, cq, sid));
+        {
+            Client q(cq);
+            q.flow.open_rematch(sid, false);
+            pump(q);
+            advance({&q}, 3000);
+            g_srv.down = true;
+            advance({&q}, 2500);
+            g_srv.down = false;
+            advance({&q}, 4000);
+            CHECK(!q.flow.view().dialog && q.flow.view().busy == "Waiting for the other player to choose Rematch...");
+            g_srv.down = true;
+            advance({&q}, 10000);
+            g_srv.down = false;
+            CHECK(!q.flow.in_room() && q.flow.view().dialog && q.flow.view().dialog_title == "Connection lost" &&
+                  q.flow.view().dialog_text[0] == "Lost contact with the lobby server. You are in the lobby.");
+            CHECK(g_srv.stubs[sid].room.empty());
+        }
+        // 429 with retry_after_s 10: no peek before the 10 s are up; then peeking goes on
+        CHECK(session(cp, cq, sid));
+        {
+            Client q(cq);
+            q.flow.open_rematch(sid, false);
+            pump(q);
+            advance({&q}, 1000);
+            g_srv.inject.push_back(MockWorker::Server::err(429, "rate_limited", 10));
+            for (int k = 0; k < 20 && !g_srv.inject.empty(); k++) advance({&q}, 500);
+            CHECK(g_srv.inject.empty());
+            const int calls = g_srv.calls;
+            advance({&q}, 9000);
+            CHECK(g_srv.calls == calls && !q.flow.view().dialog);
+            advance({&q}, 1500);
+            CHECK(g_srv.calls > calls && !q.flow.in_room());
+        }
+        // an answer it cannot read (a proxy's page) never makes the joiner ask: it peeks again and joins the host's room
+        CHECK(session(cp, cq, sid));
+        {
+            Client p(cp), q(cq);
+            q.flow.open_rematch(sid, false);
+            pump(q);
+            advance({&q}, 1000);
+            g_srv.inject.push_back({200, "<html>Please wait</html>"});
+            for (int k = 0; k < 20 && !g_srv.inject.empty(); k++) advance({&q}, 500);
+            advance({&q}, 2000);
+            CHECK(!q.flow.in_room() && !q.flow.view().dialog && g_srv.stubs[sid].room.empty());
+            p.flow.open_rematch(sid, true);
+            pump(p);
+            advance({&p, &q}, 2500);
+            CHECK(p.flow.room().you == 0 && q.flow.in_room() && q.flow.room().you == 1);
+        }
+        // the session's rematch time ran out (410): said at once, no ask
+        CHECK(session(cp, cq, sid));
+        {
+            Client q(cq);
+            q.flow.open_rematch(sid, false);
+            pump(q);
+            advance({&q}, 1000);
+            g_srv.inject.push_back(MockWorker::Server::err(410, "expired"));
+            for (int k = 0; k < 20 && !g_srv.inject.empty(); k++) advance({&q}, 500);
+            CHECK(!q.flow.in_room() && q.flow.view().dialog &&
+                  q.flow.view().dialog_text[0].find("not coming back") != std::string::npos && g_srv.stubs[sid].room.empty());
+        }
+        // the request budget: a whole wait peeks about 25 times (2 s, then 5 s, then 10 s), and the match-ended dialog
+        // stops asking after kRematchOfferPeekMaxMs (the dialog stays)
+        CHECK(session(cp, cq, sid));
+        {
+            Client p(cp), q(cq);
+            const int q0 = g_srv.peeks[cq.who.pid];
+            q.flow.open_rematch(sid, false);
+            pump(q);
+            advance({&q}, kRematchWaitMs + 1000);
+            const int qn = g_srv.peeks[cq.who.pid] - q0;
+            CHECK(qn >= 20 && qn <= 30);
+            const int p0 = g_srv.peeks[cp.who.pid];
+            p.flow.open_rematch_offer(sid, true);
+            pump(p);
+            advance({&p}, kRematchOfferPeekMaxMs);
+            const int pn = g_srv.peeks[cp.who.pid] - p0;
+            CHECK(pn >= 30 && pn <= 45);
+            advance({&p}, 300000);
+            CHECK(g_srv.peeks[cp.who.pid] - p0 == pn && p.flow.screen() == Screen::Rematch &&
+                  p.flow.view().dialog_title == "The online match ended");
+        }
+        // an older Worker without the peek route: the joiner asks after the old 1.5 s head start for the host; a
+        // joiner that ends up making the room says so in the log
         CHECK(session(cp, cq, sid));
         {
             g_srv.rematch_peek = false;
@@ -989,7 +1101,12 @@ int main()
             q.flow.open_rematch(sid, false);
             pump(q);
             advance({&q}, 1000);
-            CHECK(q.flow.in_room());
+            CHECK(!q.flow.in_room());
+            advance({&q}, 1500);
+            CHECK(q.flow.in_room() && q.flow.room().you == 0);
+            bool flipped = false;
+            for (const auto& l : q.logs) flipped = flipped || l.find("rematch_role_flipped") != std::string::npos;
+            CHECK(flipped);
             g_srv.rematch_peek = true;
         }
         // Back to the lobby closes; an older Worker (no peek route) still offers Rematch, quietly

@@ -61,6 +61,7 @@ public:
     struct Stub { std::string pid[2]; std::string room; std::map<std::string, std::pair<int64_t, std::string>> want; };
     bool rematch_want = true;   // the proposed peek "want" / "room" fields (false: the Worker as deployed before them)
     std::map<std::string, Stub> stubs;   // rematch stubs by sid (requested API, LOBBY_REVIEW F11)
+    std::map<std::string, int> peeks;   // rematch peeks answered, by pid (the request budget tests)
     std::string region = "FRA";
     bool room_rtt = false;      // the proposed room ping: heartbeat / ready keep "rtt_ms", member views show it per slot
 
@@ -82,6 +83,7 @@ public:
         if (method == "POST" && path == "/v1/quick") return quick(j);
         if (method == "POST" && path == "/v1/rematch/peek") {   // requested API (UX review A2); off: an older Worker
             if (!rematch_peek) return err(404, "not_found");
+            peeks[j.get_str("pid")]++;
             auto st = stubs.find(j.get_str("sid"));
             if (st == stubs.end()) return err(404, "not_found");
             const std::string pid = j.get_str("pid");
