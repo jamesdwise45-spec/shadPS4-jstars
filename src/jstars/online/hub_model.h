@@ -9,8 +9,10 @@
 // Host-tested by src/jstars/online/tests/hub_model_test.cpp (tools/online/Test-Online.ps1).
 //
 // Pages:
-//   OnlineOff      fresh installs. What going online does; Go online (asks first, default No), Settings, Back.
-//   Play           the lobby home: Quick Match, Create Room, Room List, Join by Code, Recent Players (one column); each opens the
+//   OnlineOff      fresh installs. What turning online on does; Turn online on (asks first, default No), Settings, Back.
+//                  With the lobby service (lobby_server) no hub server is needed: Yes asks for EnableOnline with an empty
+//                  server and the controller turns online on. Online lives only in the game (owner 2026-12-04).
+//   Play           the lobby home: Quick Match, Create Room, Room List, Join by Code, Recent Players, Turn online off; each opens the
 //                  lobby flow (lobby_flow.h) through ActionKind::OpenLobby. Greyed with a reason: no server / Enhanced only.
 //   Profile        Player Card, Fighters, Match History, Feats & Titles, Rivals (OM1: coming soon), Switch profile, Create profile.
 //   Watch, Ghosts  disabled tabs (coming soon).
@@ -50,10 +52,10 @@ namespace JStars::Online::Hub {
     X(SetTabProfile, "Profile")                                                                                                        \
     X(SetTabAbout, "About")                                                                                                            \
     X(OffTitle, "Online is off")                                                                                                       \
-    X(OffBody, "Going online adds Quick Play, room codes, profiles and more to the game's own Online Battle. "                         \
-               "Nothing connects until you choose Go online.")                                                                        \
-    X(ItemGoOnline, "Go online")                                                                                                       \
-    X(DescGoOnline, "Connect to the server you chose in Settings.")                                                                    \
+    X(OffBody, "Turn online on to play friends in the lobby: create a room or join one by code. "                                      \
+               "Nothing connects until you turn it on, and you can turn it off again here.")                                           \
+    X(ItemGoOnline, "Turn online on")                                                                                                  \
+    X(DescGoOnline, "Opens the online lobby. Asks first.")                                                                             \
     X(ItemSettings, "Settings")                                                                                                        \
     X(DescSettings, "Server, connection and netcode settings.")                                                                        \
     X(ItemBack, "Back")                                                                                                                \
@@ -76,6 +78,8 @@ namespace JStars::Online::Hub {
     X(DescJoinByCode, "Join a friend's room with its code.")                                                                           \
     X(ItemRecentPlayers, "Recent Players")                                                                                             \
     X(DescRecentPlayers, "The players you met lately.")                                                                                \
+    X(ItemTurnOffline, "Turn online off")                                                                                              \
+    X(DescTurnOffline, "Leaves the lobby and turns online off. Turn it on again from here.")                                           \
     X(DescLobbyNoLauncher, "Start the game from the launcher to play online.")                                                         \
     X(DescLobbyNoServer, "No lobby server is set. Choose one in the launcher's Online settings.")                                      \
     X(DescLobbyEnhanced, "Enhanced mode only. In Base mode, play with Create Room and Join by Code.")                                  \
@@ -135,9 +139,9 @@ namespace JStars::Online::Hub {
     X(ItemPad4, "Controller 4")                                                                                                        \
     X(DescPad, "Left / Right: choose a profile.")                                                                                      \
     X(ItemDone, "Done")                                                                                                                \
-    X(DlgGoOnlineTitle, "Go online?")                                                                                                  \
-    X(DlgGoOnlineBody, "This connects to the server you chose and opens a UDP port on this PC. "                                       \
-                       "Windows may ask whether to allow the game through the firewall.")                                            \
+    X(DlgGoOnlineTitle, "Turn online on?")                                                                                             \
+    X(DlgGoOnlineBody, "The lobby connects to the game's server, and a match opens a UDP port on this PC. "                            \
+                       "Windows may ask whether to allow the game through the firewall.")                                              \
     X(DlgNoServer, "No server chosen yet.")                                                                                            \
     X(BtnYes, "Yes")                                                                                                                   \
     X(BtnNo, "No")                                                                                                                     \
@@ -181,7 +185,7 @@ namespace JStars::Online::Hub {
     X(KbSpace, "Space")                                                                                                                \
     X(KbBackspace, "Delete")                                                                                                           \
     X(KbDone, "Done")                                                                                                                  \
-    X(HelpOff, "Cross: select. Circle: back. Online features stay off until you go online.")                                          \
+    X(HelpOff, "Cross: select. Circle: back. Online stays off until you turn it on.")                                                  \
     X(HelpHub, "L1 / R1: change tab. Cross: select. Circle: leave J-Stars Online. Options: close this card.")                         \
     X(HelpSoon, "This tab is coming soon. L1 / R1: change tab. Circle: leave.")                                                       \
     X(HelpSettings, "L1 / R1: change tab. Left / Right: change a value. Cross: edit. Circle: save and leave.")                         \
@@ -602,6 +606,7 @@ inline std::vector<Model::Item> Model::items() const
         lobby(ItemId::RoomList, Text::ItemRoomList, Text::DescRoomList, true, true);
         lobby(ItemId::JoinByCode, Text::ItemJoinByCode, Text::DescJoinByCode, true, false);
         lobby(ItemId::RecentPlayers, Text::ItemRecentPlayers, Text::DescRecentPlayers, false, false);
+        add(ItemId::GoOffline, Text::ItemTurnOffline, Text::DescTurnOffline);   // online lives only in the game (owner)
         break;
     }
     case Page::Profile:
@@ -734,7 +739,7 @@ inline Action Model::dialog_input(Input in)
     switch (d) {
     case Dialog::ConfirmGoOnline:
         if (cancel || b != 0) break;
-        if (saved_.server.empty()) {
+        if (saved_.server.empty() && !lobby_server_) {   // no lobby service and no server: pick one first
             enter_settings(SetTab::Connection, page_, ItemId::Server);
             msg_ = Text::MsgPickServer;
             break;
@@ -1025,7 +1030,9 @@ inline Action Model::input(Input in)
         if (in == Input::Up || in == Input::Down) focus_vertical(in == Input::Up ? -1 : 1);
         else if (in == Input::Circle) a.kind = ActionKind::Close;
         else if (in == Input::Cross) {
-            if (f == ItemId::GoOnline) open_dialog(Dialog::ConfirmGoOnline, 1, saved_.server.empty() ? text(Text::DlgNoServer) : saved_.server);
+            if (f == ItemId::GoOnline)
+                open_dialog(Dialog::ConfirmGoOnline, 1,
+                            !saved_.server.empty() ? saved_.server : lobby_server_ ? std::string() : text(Text::DlgNoServer));
             else if (f == ItemId::OpenSettings) enter_settings(SetTab::Connection, Page::OnlineOff);
             else if (f == ItemId::Back) a.kind = ActionKind::Close;
         }
@@ -1063,6 +1070,7 @@ inline Action Model::input(Input in)
                 a.kind = ActionKind::OpenLobby;
                 a.lobby = static_cast<int>(f) - static_cast<int>(ItemId::QuickMatch);
             }
+            else if (f == ItemId::GoOffline) a.kind = ActionKind::DisableOnline;
             else if (f == ItemId::SwitchProfile) { whos_ret_ = page_; page_ = Page::WhosPlaying; }
             else if (f == ItemId::CreateProfile) start_create(page_);
             break;

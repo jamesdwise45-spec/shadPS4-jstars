@@ -41,6 +41,9 @@ struct ToyOptions {
     bool start_cursor_1 = false; // main menu opens with the cursor on item 1 (remembered cursor)
     int save_deaf = 0;           // save screen: reads ready, but presses before this many boundaries are lost
                                  // (the "loaded" dialog comes up later; pair 20261204-123010)
+    bool new_save = false;       // no save: the save screen is "create save data?" (Yes / No, cursor on No); Cross
+                                 // on No goes back to "Press any button", Yes saves and shows an OK dialog
+    bool left_works = true;      // false: the cursor never reaches Yes (the prompt keeps coming back)
 };
 
 struct Toy {
@@ -50,6 +53,9 @@ struct Toy {
     S after_load = S::Title;
     int t = 0;           // boundaries on this state
     int cursor = 0;
+    int save_cursor = 1;      // new-save prompt: 0 Yes, 1 No
+    bool save_created = false;
+    int save_prompts = 0;
     bool p2_joined = false;
     uint64_t reads = 0;
     uint16_t prev1 = 0, prev2 = 0;
@@ -122,10 +128,27 @@ struct Toy {
             }
             break;
         case S::Press:
-            if (Ready() && (e1 & kCross)) Load(S::Save);
+            if (Ready() && (e1 & kCross)) {
+                save_cursor = 1;
+                if (o.new_save && !save_created) ++save_prompts;
+                Load(S::Save);
+            }
             break;
         case S::Save:
-            if (Ready() && t >= o.save_deaf && (e1 & kCross)) Load(S::Menu);
+            if (!Ready() || t < o.save_deaf) break;
+            if (o.new_save && !save_created) {
+                if ((e1 & kLeft) && o.left_works) save_cursor = 0;
+                if (e1 & kCross) {
+                    if (save_cursor == 0) {
+                        save_created = true;
+                        Load(S::Save); // "saving", then the "save data created" OK
+                    } else {
+                        Load(S::Press);
+                    }
+                }
+            } else if (e1 & kCross) {
+                Load(S::Menu);
+            }
             break;
         case S::Menu:
             if (!Ready()) break;
@@ -346,6 +369,35 @@ void TestSaveRetry() {
     }
 }
 
+void TestNewSavePrompt() {
+    // no save on either PC (-Save none, or a host blob neither PC got): "create save data?" with the cursor on No.
+    // The route picks Yes and reaches character select; pair 20261204-14xxxx looped on No until the timeout.
+    for (int deaf : {0, 100}) {
+        ToyOptions o;
+        o.new_save = true;
+        o.save_deaf = deaf;
+        const Result r = Run(o, true, true);
+        char what[64];
+        std::snprintf(what, sizeof(what), "new-save prompt, deaf %d", deaf);
+        ExpectCharsel(r, what);
+        CHECK(r.history.find("save load press") == std::string::npos, "%s: never No (%s)", what, r.history.c_str());
+        CHECK(r.presses_not_ready == 0 && r.other_visits == 0, "%s: clean (%d, %d)", what, r.presses_not_ready,
+              r.other_visits);
+    }
+    // the prompt keeps coming back (Yes never taken): give up after the second return, long before the timeout
+    ToyOptions o;
+    o.new_save = true;
+    o.left_works = false;
+    const Result r = Run(o, true, true);
+    CHECK(r.host_failed && r.fail.find("keeps asking to create save data") != std::string::npos,
+          "a prompt that keeps coming back gives up with the reason (%s)", r.fail.c_str());
+    CHECK(r.done_at == 0 || r.done_at < 6000, "gives up early");
+    CHECK(!r.joined, "never reached character select");
+    // with a save: one save visit, Left does nothing there
+    const Result loaded = Run(ToyOptions{}, true, true);
+    ExpectCharsel(loaded, "loaded save, Left first");
+}
+
 void TestProbeTimeout() {
     ToyOptions o;
     o.logos = 100000; // never leaves the logos
@@ -396,6 +448,7 @@ int main(int argc, char** argv) {
     TestProbeCursor();
     TestProbeJoin();
     TestSaveRetry();
+    TestNewSavePrompt();
     TestProbeTimeout();
     TestTimeline();
     TestFinishedIsQuiet();

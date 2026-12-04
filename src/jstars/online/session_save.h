@@ -14,8 +14,13 @@
 //                       <user>/jstars/session_save/root and gives the game JSTARS_NETPLAY_SAVE_ROOT=<that>. EVERY linked
 //                       start (lobby or join-by-code) runs on that folder, never on the players' own saves: no host save
 //                       = the release's minimal save (user/minimal_save) when one is shipped, else an EMPTY folder (the
-//                       game makes a fresh save there, on both PCs). Unlinked starts: the copy is removed. A refused
-//                       hand-off deletes its stash. Launcher start: CleanUp.
+//                       game makes a fresh save there, on both PCs). A host save this PC cannot use (refused, not
+//                       writable) never falls back: the start is refused (kHostSaveUnusableText, bye to the other PC).
+//                       Unlinked starts: the copy is removed. A refused hand-off deletes its stash. Launcher start:
+//                       CleanUp.
+//   both games          JSTARS_NETPLAY_SAVE_ID (SaveId: which save the root holds) is a word of the match settings
+//                       (netplay_profile.h ConfigText "save="): two PCs on different saves (a blob lost on the way)
+//                       never link; both name the "save" setting and say kSavesDifferText.
 //   game                save_instance.cpp / savedata.cpp: JSTARS_NETPLAY_SAVE_ROOT stands in for <home>/<user>/savedata
 //                       (every user id shares it; only player 1's user saves in this game).
 //
@@ -39,6 +44,15 @@
 namespace JStars::Online::SessionSave {
 
 inline constexpr const char* kEnvSaveRoot = "JSTARS_NETPLAY_SAVE_ROOT";
+inline constexpr const char* kEnvSaveId = "JSTARS_NETPLAY_SAVE_ID"; // "host-<16 hex>", "minimal-<16 hex>" or "none"
+// This PC could not use the host's save (refused, not writable): the start is refused here (launcher, lobby).
+inline constexpr const char* kHostSaveUnusableText = "Couldn't use the host's save, so the match can't start.";
+// The linked games' handshake found different save ids (a blob lost on the way): both PCs say this, after "Match
+// settings differ between the two PCs: the session save (save) differs."
+inline constexpr const char* kSavesDifferText =
+    "The two games started from different saves. Start the match again from the lobby.";
+// The bye's reason key for that case (lobby_handoff.h req_bye).
+inline constexpr const char* kByeReasonSave = "host_save_unusable";
 inline constexpr const char* kStashFile = "session_save.b64"; // in the lobby game's JSTARS_SESSION_DIR: "<sid>\n<blob>"
 inline constexpr size_t kMaxBlobChars = 4096;                 // = the Worker's save_blob limit
 inline constexpr size_t kMaxRawBytes = 1u << 20;              // unpacked, all files
@@ -135,6 +149,19 @@ inline bool ExpectedFile(const std::string& rel, size_t size) {
     if (same("CUSA01593/SYSTEM-DATA/sce_sys/param.sfo"))
         return size <= kMaxParamSfo;
     return false;
+}
+
+// The id of a session save, the same on both PCs for the same files: "host-" / "minimal-" + FNV-1a 64 of the blob text
+// (or of the packed minimal files), "none" for an empty folder.
+inline std::string SaveId(const char* kind, const std::string& bytes) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const char c : bytes)
+        h = (h ^ static_cast<uint8_t>(c)) * 0x100000001b3ull;
+    static const char* hex = "0123456789abcdef";
+    std::string out = std::string(kind) + "-";
+    for (int i = 15; i >= 0; --i)
+        out += hex[(h >> (4 * i)) & 15];
+    return out;
 }
 
 inline void PutU32(std::string& out, uint32_t v) {
@@ -287,12 +314,14 @@ std::string WriteRoot(const std::string& blob, const std::filesystem::path& root
 /// The launcher, before starting a game. `prev_session_dir`: the folder of the game that just ended (its stash);
 /// `sid`: the lobby session being started ("" = none: join-by-code, offline); `work`: <user>/jstars/session_save;
 /// `minimal`: the release's minimal save folder (holds <serial>/...). The stash is always deleted, and only used when
-/// `linked` and it names `sid`. A linked start always gets a save root (the host's save, else the minimal save, else
-/// an empty folder): never the players' own saves. Unlinked: an empty path (no redirect, the old copy is removed).
-/// *note: what happened, for the log.
+/// `linked` and it names `sid`. A linked start gets a save root (the host's save, else the minimal save, else an empty
+/// folder): never the players' own saves. A host save this PC cannot use: an empty path and *host_save_unusable (no
+/// fallback: the two PCs would start from different saves). Unlinked: an empty path (no redirect, the old copy is
+/// removed). *note: what happened, for the log; *save_id: SaveId of the root ("" when none).
 std::filesystem::path PrepareRoot(const std::filesystem::path& prev_session_dir, const std::string& sid,
                                   const std::filesystem::path& work, const std::filesystem::path& minimal, bool linked,
-                                  std::string* note);
+                                  std::string* note, std::string* save_id = nullptr,
+                                  bool* host_save_unusable = nullptr);
 /// A refused or cancelled hand-off: its stash goes at once.
 void DropStash(const std::filesystem::path& session_dir);
 /// Launcher start: the temporary copy and any stash left in old session folders go.

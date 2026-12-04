@@ -238,10 +238,21 @@ void Handle(const Hub::Action& a) {
     case Hub::ActionKind::Close:
         break;
     case Hub::ActionKind::EnableOnline:
+        if (a.settings.server.empty()) {
+            // the lobby service (no hub server of its own): the player's Yes turns online on. online.json is the one
+            // online switch (owner 2026-12-04: online lives only in the game); the launcher reads it before every
+            // start and hand-off (it asks the firewall question there, before a linked match, when one is due).
+            s.saved.online = true;
+            Persist();
+            s.model->set_online(true);
+            LOG_INFO(Lib_Pad, "jstars hub: online on (lobby service)");
+            break;
+        }
         LOG_INFO(Lib_Pad, "jstars hub: checking server {}", a.settings.server);
         StartReachCheck(a.settings.server);
         break;
     case Hub::ActionKind::DisableOnline:
+        LobbyController::Shutdown(); // leave a room / give a search back first
         s.saved.online = false;
         Persist();
         s.model->set_online(false);

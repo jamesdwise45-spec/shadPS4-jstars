@@ -243,6 +243,46 @@ int main(int argc, char** argv) {
                       Profile::Fnv64(mp) != Profile::Fnv64(as_text),
                   "custom probe digested: %s", mp.c_str());
         }
+        {
+            // the session save (online/session_save.h SaveId): a word only when the launcher set it. The link itself
+            // proves both PCs start from the same save: different ids refuse (naming the setting, in plain words),
+            // the same id links, none / none links.
+            CHECK(base.find(" save=") == std::string::npos, "no save field unless set");
+            FakeEnv se = e;
+            const auto text_for = [&](const char* id) {
+                se.v["JSTARS_NETPLAY_SAVE_ID"] = id;
+                return Profile::ConfigText(se.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");
+            };
+            const std::string host_save = text_for("host-0123456789abcdef");
+            CHECK(host_save == base + " save=host-0123456789abcdef", "save word: %s", host_save.c_str());
+            const std::string none_save = text_for("none");
+            const auto info = [](const std::string& text, Role r) {
+                HandshakeInfo i;
+                i.role = r;
+                i.build_label = "tb1-1a2b3c4";
+                i.game_version = 102;
+                i.config_text = text;
+                i.config_digest = Profile::Fnv64(text);
+                return i;
+            };
+            // mismatched digests refuse, on both PCs, with the same words
+            const Verdict v1 = Compare(info(host_save, Role::Host), info(none_save, Role::Join));
+            const Verdict v2 = Compare(info(none_save, Role::Join), info(host_save, Role::Host));
+            CHECK(v1.reason == Refusal::Config && v2.reason == Refusal::Config, "different saves refuse");
+            const std::string want = "Match settings differ between the two PCs: the session save (save) differs. The "
+                                     "two games started from different saves. Start the match again from the lobby.";
+            CHECK(v1.message == want && v2.message == want, "plain words, both PCs: %s", v1.message.c_str());
+            // matching digests link; none / none links
+            CHECK(Compare(info(host_save, Role::Host), info(text_for("host-0123456789abcdef"), Role::Join)).Ok(),
+                  "same host save links");
+            CHECK(Compare(info(none_save, Role::Host), info(text_for("none"), Role::Join)).Ok(), "none / none links");
+            CHECK(Compare(info(text_for("host-1111111111111111"), Role::Host), info(host_save, Role::Join)).reason ==
+                      Refusal::Config,
+                  "two different host saves refuse");
+            se.v["JSTARS_NETPLAY_AUTOSTART"] = "charsel";
+            const std::string with_auto = text_for("none");
+            CHECK(with_auto == none_save + " auto=charsel", "the autostart word stays last: %s", with_auto.c_str());
+        }
         FakeEnv w = e;
         w.v["JSTARS_NETPLAY_WINDOW"] = "4";
         const std::string w4 = Profile::ConfigText(w.Fn(), "base", "tb1-1a2b3c4", "builtin-v102-00000000");

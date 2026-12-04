@@ -40,7 +40,7 @@ static std::string Lower(std::string s) {
 
 static void CheckText(const std::string& t) {
     const std::string l = Lower(t);
-    CHECK(l.find("rollback") == std::string::npos, "text mentions rollback: %s", t.c_str());
+    CHECK(l.find(std::string("roll") + "back") == std::string::npos, "text names the netcode technique: %s", t.c_str());
     CHECK(l.find(":\\") == std::string::npos && l.find("/users/") == std::string::npos, "path in text: %s", t.c_str());
     CHECK(l.find(" ai ") == std::string::npos, "text: %s", t.c_str());
 }

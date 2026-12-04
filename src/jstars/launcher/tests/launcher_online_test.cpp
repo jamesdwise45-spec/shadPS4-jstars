@@ -238,15 +238,14 @@ int main(int argc, char** argv) {
         Model m(Ready(), Config());
         View v = m.BuildView();
         CHECK(!m.GetSettings().online, "fresh install: online off");
-        m.Feed(Input::Down); // Online lobby
-        m.Feed(Input::Down);
-        CHECK(Focused(m.BuildView()) == RowId::HostMatch, "host row");
-        CHECK(m.Feed(Input::Confirm) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline,
+        // no main-page row any more (owner 2026-12-04): the test / command-line opener
+        CHECK(RowIndex(v, RowId::HostMatch) < 0 && RowIndex(v, RowId::JoinMatch) < 0, "no Host / Join rows on Main");
+        CHECK(m.OpenHostJoin(Page::Host) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline,
               "Host asks to turn online on");
         CHECK(m.BuildView().buttons.size() == 2 && m.BuildView().buttons[1].focused, "Cancel focused");
         CHECK(m.Feed(Input::Confirm) == Action::None && !m.GetSettings().online && m.GetPage() == Page::Main,
               "Cancel: still off, still Main");
-        m.Feed(Input::Confirm);
+        m.OpenHostJoin(Page::Host);
         m.Feed(Input::Left);
         CHECK(m.Feed(Input::Confirm) == Action::SaveSettings && m.GetSettings().online && m.GetPage() == Page::Host,
               "Turn on: online saved and the Host page opens");
@@ -319,12 +318,12 @@ int main(int argc, char** argv) {
         m.NetplayEnded("", true);
         v = m.BuildView();
         CHECK(v.page == Page::Main && v.dialog == DialogKind::None && Contains(v.help, "Hosting stopped") &&
-                  Focused(v) == RowId::HostMatch,
+                  Focused(v) == RowId::Play,
               "stopped: back on Main, no dialog");
         CHECK(m.HostCode().empty(), "code forgotten");
 
         // online already on: Host opens straight away; nothing found but this PC: never preselected
-        CHECK(m.Feed(Input::Confirm) == Action::None && m.GetPage() == Page::Host && m.GetDialog() == DialogKind::None,
+        CHECK(m.OpenHostJoin(Page::Host) == Action::None && m.GetPage() == Page::Host && m.GetDialog() == DialogKind::None,
               "online on: no question");
         m.SetAddresses(S::RankAddresses({}));
         CHECK(m.HostIp().empty() && m.Typing(), "only this PC found: the player types an address");
@@ -336,11 +335,7 @@ int main(int argc, char** argv) {
         Settings s = Ready();
         s.online = true;
         Model m(s, Config());
-        m.Feed(Input::Down); // Online lobby
-        m.Feed(Input::Down);
-        m.Feed(Input::Down);
-        CHECK(Focused(m.BuildView()) == RowId::JoinMatch, "join row");
-        CHECK(m.Feed(Input::Confirm) == Action::None && m.GetPage() == Page::Join, "Join page");
+        CHECK(m.OpenHostJoin(Page::Join) == Action::None && m.GetPage() == Page::Join, "Join page");
         View v = m.BuildView();
         CHECK(Focused(v) == RowId::JoinCode && v.typing && !Row(v, RowId::Connect)->enabled, "typing the code");
         CHECK(Contains(Row(v, RowId::JoinCode)->value, "_"), "caret");
@@ -384,10 +379,10 @@ int main(int argc, char** argv) {
                   !v.dialog_text.empty() && Contains(v.dialog_text[0], "Enhanced mode on"),
               "end dialog with the mode hint");
         m.Feed(Input::Confirm);
-        CHECK(m.GetDialog() == DialogKind::None && Focused(m.BuildView()) == RowId::JoinMatch, "OK closes");
+        CHECK(m.GetDialog() == DialogKind::None && Focused(m.BuildView()) == RowId::Play, "OK closes");
 
         // a linked match that ended says so
-        m.Feed(Input::Confirm);
+        m.OpenHostJoin(Page::Join);
         CHECK(m.GetPage() == Page::Join && m.JoinCode() == code, "the code is kept");
         m.Feed(Input::Down);
         m.Feed(Input::Down);
@@ -414,15 +409,16 @@ int main(int argc, char** argv) {
         CHECK(nf.GetPage() == Page::Welcome, "no folder: welcome");
         Model m(Ready(), Config());
         const View mv = m.BuildView();
-        CHECK(m.Click(RowIndex(mv, RowId::JoinMatch)) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline,
-              "click Join asks first");
+        CHECK(RowIndex(mv, RowId::JoinMatch) < 0 && m.OpenHostJoin(Page::Join) == Action::None &&
+                  m.GetDialog() == DialogKind::ConfirmOnline,
+              "Join (test opener) asks first");
         CHECK(m.ClickButton(0) == Action::SaveSettings && m.GetPage() == Page::Join, "click Turn on: Join page");
     }
 
     // ---- Check this PC ----------------------------------------------------------------------------
     {
         Model m(Ready(), Config());
-        for (int i = 0; i < 7; ++i) m.Feed(Input::Down); // past Online lobby, Host, Join, Online, Enhanced, folder
+        for (int i = 0; i < 3; ++i) m.Feed(Input::Down); // past Mode, Game folder
         CHECK(Focused(m.BuildView()) == RowId::OpenSettings, "settings row");
         m.Feed(Input::Confirm);
         m.Feed(Input::Down);
@@ -486,7 +482,8 @@ int main(int argc, char** argv) {
             Model m(st, c);
             m.PasteText(longest); // not on the Join page: ignored, fine
             const View mv = m.BuildView();
-            m.Click(RowIndex(mv, RowId::JoinMatch));
+            (void)mv;
+            m.OpenHostJoin(Page::Join);
             CHECK(m.GetPage() == Page::Join, "join page");
             m.PasteText(longest);
             CHECK(m.JoinCode().size() >= 300 && JoinCheck(m.JoinCode(), nullptr).empty(),
@@ -495,7 +492,7 @@ int main(int argc, char** argv) {
         Model m(st, c);
         m.SetFirewallNeeded(true);
         View v = m.BuildView();
-        CHECK(m.Click(RowIndex(v, RowId::HostMatch)) == Action::None && m.GetPage() == Page::Host, "host page");
+        CHECK(m.OpenHostJoin(Page::Host) == Action::None && m.GetPage() == Page::Host, "host page");
         CHECK(!m.WantsAddresses(), "no adapter list needed");
         v = m.BuildView();
         CHECK(RowIndex(v, RowId::HostAddress) < 0 && RowIndex(v, RowId::HostPort) < 0 && v.rows.size() == 2,
@@ -532,8 +529,7 @@ int main(int argc, char** argv) {
               "Connected: %s", Row(v, RowId::LinkPath)->value.c_str());
         m.NetplayEnded("", true);
         // joining: firewall not asked again after Allow; a failure keeps the plain reason
-        v = m.BuildView();
-        m.Click(RowIndex(v, RowId::JoinMatch));
+        m.OpenHostJoin(Page::Join);
         m.PasteText(code2);
         v = m.BuildView();
         CHECK(m.Click(RowIndex(v, RowId::Connect)) == Action::JoinStart, "join starts at once");
@@ -549,12 +545,12 @@ int main(int argc, char** argv) {
         // Not now: carries on without the rule, asked again next time
         Model n(st, c);
         n.SetFirewallNeeded(true);
-        n.Click(RowIndex(n.BuildView(), RowId::HostMatch));
+        n.OpenHostJoin(Page::Host);
         n.Click(RowIndex(n.BuildView(), RowId::StartHosting));
         CHECK(n.Feed(Input::Back) == Action::HostStart, "Not now still hosts");
         Model d(st, c);
         d.SetFirewallNeeded(true);
-        d.Click(RowIndex(d.BuildView(), RowId::HostMatch));
+        d.OpenHostJoin(Page::Host);
         d.Click(RowIndex(d.BuildView(), RowId::StartHosting));
         d.Feed(Input::Confirm);
         CHECK(d.FirewallDone(false) == Action::HostStart && Contains(d.BuildView().help, "not changed"),

@@ -44,7 +44,7 @@ bool ParseTarget(const char* value, Target* out);
 enum class Role : uint8_t { Host, Join };
 
 // PS4 pad digital bits (OrbisPadButtonDataOffset).
-constexpr uint16_t kCross = 0x4000, kCircle = 0x2000, kUp = 0x0010, kDown = 0x0040;
+constexpr uint16_t kCross = 0x4000, kCircle = 0x2000, kUp = 0x0010, kDown = 0x0040, kLeft = 0x0080;
 
 struct Tuning {
     int tap = 12;              // press length
@@ -59,6 +59,7 @@ struct Tuning {
     int max_tries = 6;         // confirm presses per screen visit before giving up
     int stall = 900;           // unknown screen this long after the route started -> Circle (back)
     int max_backs = 3;
+    int max_save_bounces = 2;  // save screen -> "Press any button" this often (No on the new-save prompt): give up
     int join_after = 30;       // character select: the joiner's join press this long after it read ready
     int hand_over = 120;       // character select without a "joined" probe: both PCs hand the pads back this long
                                // after it read ready (with the probe: as soon as player 2 has joined)
@@ -119,6 +120,8 @@ private:
     int tries_ = 0;   // confirm presses this visit
     int moves_ = 0;   // counted cursor moves this visit (no cursor probe)
     int backs_ = 0;
+    int save_bounces_ = 0; // the game went from the save screen back to "Press any button"
+    bool saw_save_ = false; // the save screen came up since the last "Press any button"
     bool joined_ = false;
     std::optional<uint64_t> charsel_at_;
     // timeline mode

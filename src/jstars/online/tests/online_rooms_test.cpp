@@ -3,7 +3,7 @@
 //
 // Host test of src/jstars/online/online_rooms.h: the ROOM_LIST parse (a reply captured from re-psn's own server code, and a fuzz loop),
 // the Matching2 attribute pack, the room tag (toolkit patch 7943: only shown fields, never an address), old-build rooms listed with "?",
-// the netcode labels (rollback only for a tag of this build; 3 vs 3 coming later, its tab disabled), the list model (newest first, tabs,
+// the netcode labels (the best netcode only for a tag of this build; 3 vs 3 coming later, its tab disabled), the list model (newest first, tabs,
 // pages, pacing, a lost answer given up, staleness), Quick Play and the ping text. No game, no server, no sockets.
 #include "../online_rooms.h"
 #include <cstdio>
@@ -33,7 +33,7 @@ static std::string room_list(int total, const std::vector<R>& rs)
 }
 static WirePage parse(const std::string& s) { WirePage p; CHECK(parse_room_list((const uint8_t*)s.data(), s.size(), &p)); return p; }
 static std::string unhex(const char* h) { std::string s; for (; h[0] && h[1]; h += 2) { unsigned v; std::sscanf(h, "%2x", &v); s += (char)v; } return s; }
-static std::string tag(uint32_t build, Mode m, bool rb, const char* host, const char* name = "") { Advert a; a.build = build; a.mode = m; a.rollback = rb; a.host = host; a.name = name; return attr_bin(kAdvertAttr, make_advert(a)); }
+static std::string tag(uint32_t build, Mode m, bool rb, const char* host, const char* name = "") { Advert a; a.build = build; a.mode = m; a.resim = rb; a.host = host; a.name = name; return attr_bin(kAdvertAttr, make_advert(a)); }
 
 // A ROOM_LIST payload from re-psn 0.8.0's own server code (server/rooms.go searchRooms over loopback, a Go test in a scratch copy, 2026-11-28):
 // rooms 1 alice (2/4, the game-like pack 0x4C=7, 0x55="abc"), 2 carol (1/4, the same pack and the tag "jsr=1;ver=1234abcd;mode=1v1;rb=1;
@@ -62,14 +62,14 @@ int main()
         const std::vector<RoomEntry> v = L.rooms();
         CHECK(v.size() == 4 && v[0].id == 4 && v[1].id == 3 && v[2].id == 2 && v[3].id == 1);   // newest first
         const RoomEntry& carol = v[2];
-        CHECK(carol.tagged && carol.mode == Mode::M1v1 && carol.display_name() == "Friday" && carol.ver == Ver::Match && carol.rb == Rb::Yes && carol.rollback);
+        CHECK(carol.tagged && carol.mode == Mode::M1v1 && carol.display_name() == "Friday" && carol.ver == Ver::Match && carol.rb == Rb::Yes && carol.resim);
         CHECK(std::string(carol.version_text()) == "Same version" && carol.mode_label() == "1 vs 1");
-        // old builds' rooms, and gina's room whose tag names a host who left: listed, mode / name / version "?", rollback never claimed
+        // old builds' rooms, and gina's room whose tag names a host who left: listed, mode / name / version "?", the best netcode never claimed
         for (const RoomEntry* e : { &v[0], &v[1], &v[3] }) {
             CHECK(!e->tagged && e->mode_label() == "?" && e->display_name() == "?" && std::string(e->version_text()) == "Not shown");
-            CHECK(e->rb != Rb::Yes && !e->rollback);
+            CHECK(e->rb != Rb::Yes && !e->resim);
         }
-        CHECK(v[0].rb == Rb::Maybe && std::string(v[0].netcode) == "Rollback if you both run the same version.");   // dave: 2 humans with me
+        CHECK(v[0].rb == Rb::Maybe && std::string(v[0].netcode) == "Best netcode if you both run the same version.");   // dave: 2 humans with me
         CHECK(v[1].rb == Rb::Maybe && v[1].host == "gina");                                                  // hank's tag is ignored
         CHECK(v[3].rb == Rb::No && std::string(v[3].netcode).rfind("Game netcode", 0) == 0);      // alice: 3 humans at setting 2
         CHECK(v[0].tab_mode == Mode::M1v1 && v[3].tab_mode == Mode::M2v2);
@@ -78,7 +78,7 @@ int main()
         CHECK(L.quick_pick(Tab::All, &q) && q.id == 2);                   // only the tagged room of this build
         Context other = c; other.own_build = 1; L.set_context(other);
         L.apply(p, 0, 200);
-        CHECK(L.rooms()[2].ver == Ver::Other && !L.rooms()[2].rollback && !L.quick_pick(Tab::All, &q));
+        CHECK(L.rooms()[2].ver == Ver::Other && !L.rooms()[2].resim && !L.quick_pick(Tab::All, &q));
     }
     // ---- fuzz: truncations, flipped bytes and random lengths never crash, never read past the end ----
     {
@@ -122,11 +122,11 @@ int main()
     }
     // ---- the tag: only shown fields, never an address, never 3v3 ----
     {
-        Advert a; a.build = 0x1234abcdu; a.mode = Mode::M2v2; a.rollback = true; a.host = "carol"; a.name = "  Friday;night=fights|:  ";
+        Advert a; a.build = 0x1234abcdu; a.mode = Mode::M2v2; a.resim = true; a.host = "carol"; a.name = "  Friday;night=fights|:  ";
         const std::string t = make_advert(a);
         CHECK(t == "jsr=1;ver=1234abcd;mode=2v2;rb=1;host=carol;name=Fridaynightfights");
         const Advert b = parse_advert(t);
-        CHECK(b.ok && b.build == 0x1234abcdu && b.mode == Mode::M2v2 && b.rollback && b.host == "carol" && b.name == "Fridaynightfights");
+        CHECK(b.ok && b.build == 0x1234abcdu && b.mode == Mode::M2v2 && b.resim && b.host == "carol" && b.name == "Fridaynightfights");
         Advert nh = a; nh.host = ""; CHECK(make_advert(nh).empty());                       // no host name: no tag
         nh.host = "bad name"; CHECK(make_advert(nh).empty());
         CHECK(!parse_advert("jsr=1;ver=00000001;mode=2v2;rb=1").ok);                      // a tag without host= counts as none
@@ -165,10 +165,10 @@ int main()
         CHECK(netcode_for(Mode::M1v1, Ver::Unknown, false, false, 2, 2).rb == Rb::Maybe);
         CHECK(netcode_for(Mode::M2v2, Ver::Unknown, false, false, 3, 2).rb == Rb::No);   // over the setting: the game's own netcode whatever the build
         CHECK(netcode_for(Mode::M1v1, Ver::Other, true, true, 2, 2).rb == Rb::No);
-        CHECK(netcode_for(Mode::M1v1, Ver::Match, true, false, 2, 2).rb == Rb::No);       // the host turned rollback off
+        CHECK(netcode_for(Mode::M1v1, Ver::Match, true, false, 2, 2).rb == Rb::No);       // the host turned the best netcode off
         CHECK(!tab_enabled(Tab::T3v3) && tab_enabled(Tab::T1v1) && std::string(tab_note(Tab::T3v3)) == "Coming later" && std::string(tab_text(Tab::T3v3)) == "3 vs 3");
     }
-    // ---- entries and tabs (a future 3v3 tag is listed under All only, never rollback, never Quick Play) ----
+    // ---- entries and tabs (a future 3v3 tag is listed under All only, never the best netcode, never Quick Play) ----
     {
         Context c; c.own_build = 0xaaaa0001u; c.max_players_setting = 2;
         const std::string tag3 = attr_bin(kAdvertAttr, "jsr=1;ver=aaaa0001;mode=3v3;rb=1;host=Mid;name=Six");   // only a later build could write it
@@ -176,7 +176,7 @@ int main()
         L.requested(1000);
         L.apply(parse(room_list(6, {
             { 5, "Old", 1, 4, 0, "" },
-            { 7, "Rv", 1, 2, 0x40000000u, "rb=1;ver=00000001" },          // a rollback rendezvous room: never listed
+            { 7, "Rv", 1, 2, 0x40000000u, "rb=1;ver=00000001" },          // a resim rendezvous room: never listed
             { 9, "New", 1, 4, 0, tag(c.own_build, Mode::M1v1, true, "New", "Duel") },
             { 8, "Mid", 2, 6, 0, tag3 },
             { 10, "Big", 2, 4, 0, tag(c.own_build, Mode::M2v2, true, "Big") },
@@ -184,8 +184,8 @@ int main()
         const std::vector<RoomEntry> all = L.rooms();
         CHECK(all.size() == 4 && all[0].id == 10 && all[1].id == 9 && all[2].id == 8 && all[3].id == 5);
         CHECK(L.count(Tab::T1v1) == 2 && L.count(Tab::T2v2) == 1 && L.count(Tab::T3v3) == 0 && L.rooms(Tab::T3v3).empty());   // 9 (tag) and 5 (2 humans)
-        CHECK(all[2].mode == Mode::M3v3 && !all[2].rollback && std::string(all[2].netcode) == "3 vs 3: coming later" && all[2].players_text() == "2/6");
-        CHECK(!all[0].rollback && all[1].rollback);   // 10: I would be the 3rd human at setting 2
+        CHECK(all[2].mode == Mode::M3v3 && !all[2].resim && std::string(all[2].netcode) == "3 vs 3: coming later" && all[2].players_text() == "2/6");
+        CHECK(!all[0].resim && all[1].resim);   // 10: I would be the 3rd human at setting 2
         CHECK(L.rooms_open() == 5);                   // the server's 6, less the rendezvous room
         RoomEntry q;
         CHECK(L.quick_pick(Tab::All, &q) && q.id == 9 && !L.quick_pick(Tab::T3v3, &q) && !L.quick_pick(Tab::T2v2, &q));
@@ -194,7 +194,7 @@ int main()
         CHECK(L.quick_pick(Tab::All, &q) && q.id == 10);
         CHECK(L.newest(10).size() == 1);
         // FIX (test15 review 5, open item): a tagged 1 vs 1 room of this build that holds 2 is full, even though the server shows 4 places and
-        // (3-4 player rollback on) its netcode reads Rollback: Quick Play never picks it, and the fullest-first rule falls to the room with a place
+        // (3-4 player best netcode on) its netcode reads Best netcode: Quick Play never picks it, and the fullest-first rule falls to the room with a place
         L.apply(parse(room_list(3, { { 20, "Duo", 2, 4, 0, tag(c.own_build, Mode::M1v1, true, "Duo") },
                                      { 21, "Solo", 1, 4, 0, tag(c.own_build, Mode::M1v1, true, "Solo") },
                                      { 22, "Two", 2, 4, 0, tag(c.own_build, Mode::M2v2, true, "Two") } })), 0, 2200);

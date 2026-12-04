@@ -202,8 +202,11 @@ void DropStash(const fs::path& session_dir) {
 }
 
 fs::path PrepareRoot(const fs::path& prev_session_dir, const std::string& sid, const fs::path& work,
-                     const fs::path& minimal, bool linked, std::string* note) {
+                     const fs::path& minimal, bool linked, std::string* note, std::string* save_id,
+                     bool* host_save_unusable) {
     std::error_code ec;
+    std::string id;
+    bool unusable = false;
     const fs::path root = work / "root";
     std::string text, blob;
     const fs::path stash = prev_session_dir.empty() ? fs::path() : prev_session_dir / kStashFile;
@@ -227,12 +230,14 @@ fs::path PrepareRoot(const fs::path& prev_session_dir, const std::string& sid, c
         if (std::string why = WriteRoot(blob, root); why.empty()) {
             n = "the host's save for this session";
             out = root;
+            id = SaveId("host", blob);
         } else {
-            n = "the session's save was refused (" + why + ")";
-            fs::remove_all(root, ec);
+            // no fallback: the other PC starts from the host's save (PRERELEASE follow-up: different saves never start)
+            n = "the host's save could not be used (" + why + "): the match is not started";
+            unusable = true;
         }
     }
-    if (out.empty() && linked && !minimal.empty()) {
+    if (out.empty() && linked && !unusable && !minimal.empty()) {
         // join-by-code, or a refused blob: the release's minimal save when one is shipped
         std::vector<File> files;
         std::vector<File> all;
@@ -246,15 +251,18 @@ fs::path PrepareRoot(const fs::path& prev_session_dir, const std::string& sid, c
         if (!all.empty() && all.size() <= kMaxFiles && WriteFiles(all, root).empty()) {
             n += std::string(n.empty() ? "" : "; ") + "the minimal save";
             out = root;
+            std::sort(all.begin(), all.end(), [](const File& a, const File& b) { return a.path < b.path; });
+            id = SaveId("minimal", Pack(all));
         }
     }
-    if (out.empty() && linked) {
+    if (out.empty() && linked && !unusable) {
         // no host save: an EMPTY session save folder (the game makes a fresh save there); never the players' own saves
         fs::remove_all(root, ec);
         fs::create_directories(root, ec);
         if (!ec && fs::is_directory(root, ec)) {
             n += std::string(n.empty() ? "" : "; ") + "an empty session save (the game makes a fresh one)";
             out = root;
+            id = "none";
         } else {
             n += std::string(n.empty() ? "" : "; ") + "the session save folder could not be made";
         }
@@ -266,6 +274,10 @@ fs::path PrepareRoot(const fs::path& prev_session_dir, const std::string& sid, c
     }
     if (note)
         *note = n;
+    if (save_id)
+        *save_id = out.empty() ? std::string() : id;
+    if (host_save_unusable)
+        *host_save_unusable = unusable;
     return out;
 }
 

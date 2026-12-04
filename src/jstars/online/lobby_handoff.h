@@ -115,7 +115,12 @@ inline std::string parse_handoff(const std::string& text, const std::string& exp
     else return "unknown kind";
     h.launch_id = j.get_str("launch_id");
     if (expect_launch.empty() || h.launch_id != expect_launch) return "another launch's file";
-    h.made_ms = static_cast<int64_t>(j.get_num("made_ms"));
+    {
+        // clamped before the cast (a double out of int64 range, or NaN, is undefined to cast); 2^53 covers any clock
+        const double m = j.get_num("made_ms");
+        if (!(m >= 0.0) || m > 9.0e15) return "stale";
+        h.made_ms = static_cast<int64_t>(m);
+    }
     if (now_ms - h.made_ms > kMaxAgeMs || h.made_ms - now_ms > 5000) return "stale";
     if (!mode_from(j.get_str("mode"), &h.mode)) return "bad mode";
     h.build = j.get_str("build");
@@ -193,11 +198,14 @@ inline bool handoff_from_room(const Room& r, const std::string& build, Handoff* 
 // The launcher will not start this side of a linked session (the player went back): tell the Worker at once, so the
 // other PC's ladder sees `bye` and its player is told the other player left (LOBBY_ROOMS_API "Signalling":
 // POST /v1/s/<sid>/<role>/bye {nonce}). Proof is the session nonce from the hand-off. False when the link is unusable.
-inline bool req_bye(const Handoff& link, Request* out)
+// reason: a short key for the other PC ("" = none; e.g. session_save.h kByeReasonSave). Today's Worker ignores it (the
+// other PC says "left before the match started"); a Worker that relays it lets the other PC say the same thing.
+inline bool req_bye(const Handoff& link, Request* out, const std::string& reason = {})
 {
     if (link.kind != HandoffKind::Link || !is_hex(link.sid, 32) || !is_hex(link.nonce, 16)) return false;
     Json::Value b = Json::Value::object();
     b.set("nonce", Json::Value::string(link.nonce));
+    if (!reason.empty() && reason.size() <= 32) b.set("reason", Json::Value::string(reason));
     *out = Request{"POST", "/v1/s/" + link.sid + "/" + (link.host ? "host" : "join") + "/bye", Json::dump(b)};
     return true;
 }
