@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <string>
@@ -27,14 +28,20 @@ class HubLayer final : public ImGui::Layer {
 public:
     void Draw() override;
     bool ShouldKeepDrawing() override {
-        return Bridge::IsOpen() || HubPainter::StatusVisible() || cover_up_ || Net::AutostartGlue::MaskingLocalPad();
+        return Bridge::IsOpen() || HubPainter::StatusVisible() || cover_up_ ||
+               Net::AutostartGlue::MaskingLocalPad();
     }
 
 private:
     bool PaintCover();
+    void LogCover(const Net::AutostartGlue::Cover& cv, bool art, double now);
     std::deque<std::string> recent_;
     bool was_open_ = false;
     bool cover_up_ = false;
+    // cover check for test runs (game-only screenshots do not show the overlay): one log line a second while it is up
+    uint64_t cover_draws_ = 0;
+    uint64_t cover_draws_logged_ = 0;
+    double cover_logged_at_ = -1.0;
 };
 
 HubLayer g_layer;
@@ -70,13 +77,17 @@ bool HubLayer::PaintCover() {
         if (cover_up_) {
             cover_up_ = false;
             HubPainter::SetNetplay(HubPainter::NetplayView{}); // back to the hub's own pages
+            LOG_INFO(Lib_Pad, "jstars autostart: cover down after {} drawn frames", cover_draws_);
         }
         return false;
     }
     if (!cover_up_) {
         cover_up_ = true;
         HubPainter::Reset();
+        cover_draws_ = cover_draws_logged_ = 0;
+        cover_logged_at_ = -1.0;
     }
+    ++cover_draws_;
     auto& io = ImGui::GetIO();
     ImDrawList* bg = ImGui::GetForegroundDrawList();
     bg->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 255));
@@ -91,6 +102,7 @@ bool HubLayer::PaintCover() {
     if (HubPainter::Ready()) {
         HubPainter::SetNetplay(v);
         HubPainter::PaintNetplay(ImGui::GetTime());
+        LogCover(cv, true, ImGui::GetTime());
         return true;
     }
     // No art folder: plain text, centred.
@@ -103,7 +115,21 @@ bool HubLayer::PaintCover() {
         bg->AddText(ImVec2((io.DisplaySize.x - sz.x) * 0.5f, y), IM_COL32(255, 255, 255, 255), line.c_str());
         y += sz.y + 10.0f;
     }
+    LogCover(cv, false, ImGui::GetTime());
     return true;
+}
+
+void HubLayer::LogCover(const Net::AutostartGlue::Cover& cv, bool art, double now) {
+    if (cover_logged_at_ >= 0.0 && now - cover_logged_at_ < 1.0) {
+        return;
+    }
+    LOG_INFO(Lib_Pad,
+             "jstars autostart: cover up ({}): {} frames drawn ({} in the last second), step {}/{} \"{}\", "
+             "\"{}\", link \"{}\", {} s",
+             art ? "game art" : "plain text", cover_draws_, cover_draws_ - cover_draws_logged_, cv.step, cv.steps,
+             cv.detail, cv.title, cv.message, cv.elapsed_s);
+    cover_draws_logged_ = cover_draws_;
+    cover_logged_at_ = now;
 }
 
 void HubLayer::Draw() {
@@ -146,6 +172,7 @@ void HubLayer::Draw() {
         }
     }
     HubController::Poll();
+    LobbyController::AutopilotTick(); // TEST ONLY: nothing unless JSTARS_LOBBY_AUTOPILOT is set
     LobbyController::Poll();
 
     namespace H = Online::Hub;

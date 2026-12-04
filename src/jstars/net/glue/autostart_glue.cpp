@@ -30,6 +30,7 @@
 #include "jstars/net/menu_probe.h"
 #include "jstars/net/netplay_profile.h"
 
+#include "jstars/online/lobby_autopilot.h"
 #include "jstars/online/lobby_handoff.h"
 
 namespace JStars::Net::AutostartGlue {
@@ -104,6 +105,11 @@ struct State {
     std::atomic<bool> leaving{false};
     std::atomic<bool> returned{false};
     std::atomic<s64> t0_ms{0};
+    // TEST ONLY (online/lobby_autopilot.h): the launcher's lobby autopilot asks the linked host to leave this many
+    // seconds after character select, so the match returns to the lobby unattended (0 = never)
+    int ap_leave_s = 0;
+    s64 ap_charsel_ms = 0;
+    bool ap_left = false;
     std::mutex text_mutex;
     std::string detail, notice;
 };
@@ -263,6 +269,11 @@ void Init(State& s) {
     s.masking = true;
     s.cover = true;
     s.t0_ms = NowMs(); // the cap counts from the first use (boot), not from the first pad read
+    if (const char* v = Env(JStars::Online::Lobby::kEnvAutopilotLeaveS); v != nullptr && s.lobby) {
+        s.ap_leave_s = std::clamp(std::atoi(v), 1, 600);
+        LOG_WARNING(Lib_Pad, "jstars lobby autopilot: TEST ONLY: this linked game leaves {} s after character select",
+                    s.ap_leave_s);
+    }
     SetText(Autostart::StepText(1), "");
     LOG_INFO(Lib_Pad, "jstars autostart: on ({} route to character select, {}; cover cap {} s{})",
              probe ? "probe" : "timeline", s.role == Autostart::Role::Host ? "host = player 1 navigates"
@@ -311,6 +322,21 @@ void OnPadRead(int pad_index, bool boundary, Libraries::Pad::OrbisPadData* data,
         return;
     }
     auto& s = Get();
+    if (boundary && s.ap_leave_s > 0 && !s.ap_left && s.route->Finished() &&
+        s.route->GetPhase() == Autostart::Phase::Done) {
+        // TEST ONLY: the lobby autopilot's leave (the other PC sees the player leave and returns too)
+        if (s.ap_charsel_ms == 0) {
+            s.ap_charsel_ms = NowMs();
+        } else if (NowMs() - s.ap_charsel_ms >= static_cast<s64>(s.ap_leave_s) * 1000) {
+            s.ap_left = true;
+            s.post_match_left = true; // a normal leave: no reason in the lobby
+            LOG_INFO(Lib_Pad, "jstars lobby autopilot: leaving the linked match {} s after character select",
+                     s.ap_leave_s);
+            if (!JStars::Net::GameLink::Leave()) {
+                ReturnToLobby("", 2);
+            }
+        }
+    }
     if (boundary) {
         const u64 b = JStars::FrameClock::Frame();
         if (!s.route->Finished() && !s.leaving.load()) {

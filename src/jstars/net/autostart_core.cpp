@@ -248,7 +248,9 @@ Output Route::StepProbe(const Observation& obs) {
         return o;
     }
     if (last_press_) {
-        const uint64_t gap = static_cast<uint64_t>(last_was_move_ ? t_.move_gap : t_.retry);
+        const uint64_t gap = static_cast<uint64_t>(last_was_move_       ? t_.move_gap
+                                                   : s == Screen::Save ? t_.retry_save
+                                                                       : t_.retry);
         if (b - *last_press_ < gap) {
             return o;
         }

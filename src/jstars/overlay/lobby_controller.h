@@ -29,6 +29,9 @@ void OpenRematch(const Player& player);
 void Feed(Bridge::Input input);
 /// Once per drawn frame: time, HTTP answers, the flow's requests and the hand-off.
 void Poll();
+/// TEST ONLY: once per drawn frame while the hub is open, before Poll. Does nothing unless JSTARS_LOBBY_AUTOPILOT is set
+/// (online/lobby_autopilot.h; one warning line when it is).
+void AutopilotTick();
 /// Paints the current lobby screen. False when nothing was painted (not active).
 bool Paint(double now);
 /// The hub closed or the game quits: leave the room / cancel the search.

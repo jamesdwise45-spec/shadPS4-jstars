@@ -73,6 +73,7 @@ int main(int argc, char* argv[]) {
     bool bigPicture = false;
     bool sameProcess = false;
     bool jstarsLauncher = false;
+    bool jstarsLobby = false;
     bool append_log{};
 
     std::optional<std::filesystem::path> addGameFolder;
@@ -93,6 +94,8 @@ int main(int argc, char* argv[]) {
     app.add_flag("--same-process", sameProcess,
                  "Launch the game in the same process when using Big Picture Mode");
     app.add_flag("--launcher", jstarsLauncher, "Start the J-Stars launcher");
+    app.add_flag("--lobby", jstarsLobby,
+                 "Start the J-Stars launcher straight into the in-game lobby (online must be on)");
 
     app.add_option("-f,--fullscreen", fullscreenStr, "Fullscreen mode (true|false)");
 
@@ -170,9 +173,9 @@ int main(int argc, char* argv[]) {
     UserSettings.Load();
 
     // The J-Stars launcher: --launcher, or JSTARS_LAUNCHER=1 when no game is named.
-    if (jstarsLauncher ||
+    if (jstarsLauncher || jstarsLobby ||
         (!gamePath.has_value() && gameArgs.empty() && JStars::Launcher::EnvRequested())) {
-        return JStars::Launcher::Run(argv[0]);
+        return JStars::Launcher::Run(argv[0], jstarsLobby);
     }
     // JSTARS_REPLAY=<replay.jrp>: the recorded switches (game mode included) before anything reads them.
     JStars::Net::GameLink::ApplyReplayEnv();

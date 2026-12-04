@@ -57,6 +57,7 @@
 #include "imgui/renderer/font_stack.h"
 #include "jstars/assets/hub_art_builder.h"
 #include "jstars/assets/hub_art_job.h"
+#include "jstars/online/lobby_autopilot.h"
 #include "jstars/online/lobby_handoff.h"
 #include "jstars/launcher/firewall.h"
 #include "jstars/launcher/firewall_prime.h"
@@ -662,7 +663,7 @@ struct BundleResult {
 
 class App {
 public:
-    int Run(const char* argv0);
+    int Run(const char* argv0, bool lobby);
 
 private:
     void LoadState(const char* argv0);
@@ -687,6 +688,12 @@ private:
     bool ContinueLink(const JStars::Online::Lobby::Handoff& h);
     void FrontForChoice();
     bool pads_up_ = false; // FrontForChoice opened the pads (StartGame lets them go again)
+    // --lobby / JSTARS_LAUNCHER_AUTOSTART=lobby: no pages, the game starts unlinked into the lobby
+    void StartLobby();
+    bool lobby_start_ = false;   // the next StartGame is the --lobby game (ApStart::Lobby)
+    // TEST ONLY lobby autopilot (online/lobby_autopilot.h): role Off unless JSTARS_LOBBY_AUTOPILOT is set
+    JStars::Online::Lobby::ApLauncher ap_;
+    bool Autopilot() const { return ap_.cfg.role != JStars::Online::Lobby::ApRole::Off; }
     Session::NetplayProfile NetplayProfileFor(Session::NetplayProfile::Role role) const;
     void WatchGame();
     void PollLink();
@@ -1560,6 +1567,37 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
             netplay_env.emplace_back(k, std::string());
         }
     }
+    {
+        // TEST ONLY lobby autopilot / test variables the launcher inherited (online/lobby_autopilot.h): a lobby start
+        // (the --lobby game, every relaunch) gets only the ones it needs; any other start never gets the autopilot
+        namespace LB = JStars::Online::Lobby;
+        if (lobby != nullptr) {
+            const LB::ApStart kind =
+                lobby_link ? LB::ApStart::Link : lobby_start_ ? LB::ApStart::Lobby : LB::ApStart::Return;
+            if (kind == LB::ApStart::Link) {
+                ap_.last_sid = lobby->sid;
+            } else if (kind == LB::ApStart::Return) {
+                ++ap_.returns;
+            }
+            for (auto& kv : LB::autopilot_env(ap_, kind, lobby_link && lobby->host)) {
+                netplay_env.emplace_back(std::move(kv));
+            }
+            if (Autopilot()) {
+                LOG_INFO(Frontend, "jstars lobby autopilot: {} start{}",
+                         kind == LB::ApStart::Link ? "linked" : kind == LB::ApStart::Lobby ? "first lobby" : "return",
+                         kind == LB::ApStart::Return && ap_.returns == 1 && ap_.cfg.rematch ? " (step 2: rematch)"
+                         : kind == LB::ApStart::Return                                      ? " (autopilot done)"
+                                                                                            : "");
+            }
+        } else {
+            for (const char* k : LB::autopilot_strip_vars()) {
+                if (std::string_view(k).rfind("JSTARS_LOBBY_AUTOPILOT", 0) == 0 || k == LB::kEnvLauncherAutostart) {
+                    netplay_env.emplace_back(k, std::string());
+                }
+            }
+        }
+        lobby_start_ = false;
+    }
     // the linked session's shared save (session_save.h)
     netplay_env.emplace_back(JStars::Online::SessionSave::kEnvSaveRoot, save_root.empty() ? "" : Utf8(save_root));
     for (const auto& [key, value] : netplay_env) {
@@ -1745,7 +1783,10 @@ bool App::TakeLobbyHandoff() {
     }
     using Role = Session::NetplayProfile::Role;
     if (h.kind == LB::HandoffKind::Link) {
-        if (model_->GetSettings().online && model_->FirewallAskDue()) {
+        if (Autopilot() && model_->GetSettings().online && model_->FirewallAskDue()) {
+            // TEST ONLY: nobody is there to answer; the question is not asked and no rule is added or changed
+            LOG_WARNING(Frontend, "jstars lobby autopilot: firewall question not asked (test run; no rule change)");
+        } else if (model_->GetSettings().online && model_->FirewallAskDue()) {
             // the first online action of this PC: the launcher's one "Allow J-Stars through Windows Firewall?"
             // question (one UAC prompt), as before a first Host / Join; then ContinueLink (Action::LinkCheck)
             prime_handoff_ = h;
@@ -1774,6 +1815,14 @@ bool App::ContinueLink(const JStars::Online::Lobby::Handoff& h) {
         const Firewall::Plan plan = Firewall::Decide(model_->GetSettings().online, QueryFirewall(exe_), primed_run_);
         LOG_INFO(Frontend, "jstars launcher: firewall before the linked relaunch: {} ({})",
                  plan.decision == Firewall::Decision::Prime ? "ask now" : "skip", plan.why);
+        if (Autopilot() && plan.decision != Firewall::Decision::Skip) {
+            // TEST ONLY: no one to answer a prompt or the block message: as "Try anyway", the rule untouched
+            LOG_WARNING(Frontend, "jstars lobby autopilot: firewall {} not shown (test run; no rule change)",
+                        plan.decision == Firewall::Decision::Blocked ? "block message" : "prompt");
+            link_blocked_ = plan.decision == Firewall::Decision::Blocked;
+            StartGame(h.host ? Role::Host : Role::Join, &h);
+            return game_ != nullptr;
+        }
         if (plan.decision == Firewall::Decision::Blocked) {
             // one clear message in the launcher's own page; the player decides, the rule is never touched
             prime_handoff_ = h;
@@ -1801,6 +1850,29 @@ bool App::ContinueLink(const JStars::Online::Lobby::Handoff& h) {
         StartGame(h.host ? Role::Host : Role::Join, &h);
     }
     return game_ != nullptr;
+}
+
+// --lobby (or JSTARS_LAUNCHER_AUTOSTART=lobby): no pages; the game starts unlinked into the lobby, as after a return
+// (JSTARS_LOBBY_OPEN=1), with this launcher's session folder, launch id and signal_url (or the release default).
+// Online must already be on in launcher.json: the switch never turns it on.
+void App::StartLobby() {
+    namespace LB = JStars::Online::Lobby;
+    const Settings& s = model_->GetSettings();
+    if (!s.online) {
+        LOG_ERROR(Frontend, "jstars launcher: --lobby: online is off in launcher.json; staying on the pages");
+        model_->Notice("Online is off. --lobby needs it on in the launcher's settings.");
+        lobby_start_ = false;
+        ap_.cfg = {};
+        return;
+    }
+    LB::Handoff h;
+    h.kind = LB::HandoffKind::Return;
+    h.mode = s.mode == Mode::Mode::Enhanced ? LB::Mode::Enhanced : LB::Mode::Base;
+    const std::string url = EffectiveSignalUrl(s);
+    LOG_INFO(Frontend, "jstars launcher: --lobby: the game starts into the lobby (server {})",
+             url.empty() ? std::string("none") : url);
+    StartGame(Session::NetplayProfile::Role::Off, &h);
+    lobby_start_ = false;
 }
 
 // The launcher comes to the front for a choice between two games (pads open once, window up).
@@ -1969,10 +2041,38 @@ void App::RebuildArt() {
     }
 }
 
-int App::Run(const char* argv0) {
+int App::Run(const char* argv0, bool lobby) {
     // its own log file: the game, a second process, writes shadps4.log and the game's log
     Common::Log::Switch("jstars_launcher.log", false);
     LoadState(argv0);
+    {
+        namespace LB = JStars::Online::Lobby;
+        const char* autostart = std::getenv(LB::kEnvLauncherAutostart);
+        lobby = lobby || (autostart != nullptr && std::string_view(autostart) == "lobby");
+        ap_.cfg = LB::autopilot_config([](const char* k) -> const char* {
+            const char* v = std::getenv(k);
+            return v != nullptr && *v != '\0' ? v : nullptr;
+        });
+        if (Autopilot() && !lobby) {
+            LOG_WARNING(Frontend, "jstars lobby autopilot: {} is set but the launcher was not started with --lobby; off",
+                        LB::kEnvAutopilot);
+            ap_.cfg = {};
+        }
+        if (Autopilot()) {
+            if (const char* v = std::getenv(LB::kEnvAutopilotLinkScript); v != nullptr && *v != '\0') {
+                ap_.link_script = v;
+            }
+            if (const char* v = std::getenv(LB::kEnvAutopilotLeaveS); v != nullptr && *v != '\0') {
+                ap_.leave_s = std::clamp(std::atoi(v), 0, 600);
+            }
+            LOG_WARNING(Frontend,
+                        "jstars lobby autopilot: TEST ONLY autopilot on: {} , folder {}, rematch {}, linked host leaves "
+                        "after {} s, link pad script {}",
+                        LB::ap_role_key(ap_.cfg.role), ap_.cfg.dir, ap_.cfg.rematch ? "yes" : "no", ap_.leave_s,
+                        ap_.link_script.empty() ? "none" : ap_.link_script);
+        }
+        lobby_start_ = lobby;
+    }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         LOG_ERROR(Frontend, "jstars launcher: SDL could not start: {}", SDL_GetError());
         return 1;
@@ -2010,6 +2110,9 @@ int App::Run(const char* argv0) {
     ImGui_ImplSDLRenderer3_Init(renderer_);
     Art::SetImageLoader(LoadSdlImage);
     ClearStaleHandoffs();
+    if (lobby_start_) {
+        StartLobby();
+    }
 
     while (!quit_) {
         if (game_ != nullptr && !watching_) {
@@ -2084,9 +2187,9 @@ bool EnvRequested() {
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
-int Run(const char* argv0) {
+int Run(const char* argv0, bool lobby) {
     App app;
-    return app.Run(argv0);
+    return app.Run(argv0, lobby);
 }
 
 } // namespace JStars::Launcher
