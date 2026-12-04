@@ -963,6 +963,7 @@ void OpenDiverge(State& s, u64 frame) {
 // Every boundary (main thread, after the frame's inputs and the load gate): the movie controllers' window, then the
 // page hashes of the state the frame starts from.
 void AfterBoundary(State& s, u64 frame, bool diverge = true) {
+    Resim::Rewind::SoundProbe(frame); // JSTARS_NETPLAY_SOUNDLOG diagnostic (off by default)
     if (MediaGate::On()) {
         MediaGate::SetFrame(frame, u64(s.opt.det_period_us));
         if (!MediaGate::Global().Open(250'000) && ++s.media_windows_logged <= 10) {

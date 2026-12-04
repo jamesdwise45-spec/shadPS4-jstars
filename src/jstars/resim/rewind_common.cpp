@@ -22,6 +22,7 @@
 #include "jstars/m0/m0_internal.h"
 #include "jstars/net/state_sync.h"
 #include "jstars/resim/rewind_common.h"
+#include "jstars/net/audio_probe.h"
 #include "jstars/resim/synctest_regions.h"
 #include "jstars/snapshot/hash64.h"
 
@@ -481,6 +482,100 @@ bool FighterXZ(int i, float* x, float* z) {
         return ItemAddress(it, &a) && FightRead(a + 0x38, x, 4) && FightRead(a + 0x40, z, 4);
     }
     return false;
+}
+
+namespace {
+struct SoundProbeState {
+    bool parsed = false, scanned = false;
+    u64 from = 0, to = 0;
+    std::vector<u64> players;
+    std::vector<std::pair<u32, u32>> last; // (game status, CRI status)
+    std::array<u64, Net::AudioProbe::kPorts> outputs{};
+};
+SoundProbeState& Probe() {
+    static SoundProbeState p;
+    return p;
+}
+
+u32 ReadU32(u64 addr) {
+    u32 v = 0xFFFFFFFFu;
+    if (addr != 0) {
+        M0::ReadGuest(addr, reinterpret_cast<u8*>(&v), sizeof(v));
+    }
+    return v;
+}
+} // namespace
+
+void SoundProbe(u64 frame) {
+    auto& p = Probe();
+    if (!p.parsed) {
+        p.parsed = true;
+        const char* v = std::getenv("JSTARS_NETPLAY_SOUNDLOG");
+        if (v == nullptr || *v == '\0') {
+            return;
+        }
+        const std::string t(v);
+        const size_t dash = t.find('-');
+        p.from = std::strtoull(t.c_str(), nullptr, 10);
+        p.to = dash == std::string::npos ? p.from : std::strtoull(t.c_str() + dash + 1, nullptr, 10);
+        LOG_INFO(Lib_Pad, "jstars soundlog: sound players logged at boundaries {}-{}", p.from, p.to);
+    }
+    if (p.to == 0 || frame < p.from || frame > p.to) {
+        return;
+    }
+    if (!p.scanned) {
+        p.scanned = true;
+        u64 base = 0;
+        if (!ModuleBase("eboot", &base)) {
+            LOG_WARNING(Lib_Pad, "jstars soundlog: no eboot base");
+            return;
+        }
+        const u64 vt = base + 0x7d88b0;
+        u64 scanned = 0;
+        for (const auto& r : M0::WritableRanges()) {
+            if (r.gpu || Executable(r.prot)) {
+                continue;
+            }
+            for (const SR::Range& run : ReadableRuns(r.start, r.end)) {
+                const u64* q = reinterpret_cast<const u64*>(run.start);
+                const size_t n = size_t((run.end - run.start) / 8);
+                for (size_t i = 0; i < n && p.players.size() < 64; ++i) {
+                    if (q[i] == vt) {
+                        p.players.push_back(run.start + i * 8);
+                    }
+                }
+                scanned += run.end - run.start;
+            }
+        }
+        p.last.assign(p.players.size(), {0xFFFFFFFEu, 0xFFFFFFFEu});
+        std::string list;
+        for (const u64 a : p.players) {
+            list += fmt::format(" {:#x}", a);
+        }
+        LOG_INFO(Lib_Pad, "jstars soundlog: frame {}: {} sound players in {} MiB:{}", frame, p.players.size(),
+                 scanned >> 20, list);
+    }
+    for (size_t i = 0; i < p.players.size(); ++i) {
+        const u64 a = p.players[i];
+        const u32 game = ReadU32(a + 0x90);
+        u64 cri = 0;
+        M0::ReadGuest(a + 0x28, reinterpret_cast<u8*>(&cri), sizeof(cri));
+        const u32 cs = cri != 0 ? ReadU32(cri + 0x10) : 0xFFFFFFFFu;
+        if (game != p.last[i].first || cs != p.last[i].second) {
+            LOG_INFO(Lib_Pad, "jstars soundlog: frame {} player {} ({:#x}): game status {} -> {}, CRI status {} -> {}",
+                     frame, i, a, s32(p.last[i].first), s32(game), s32(p.last[i].second), s32(cs));
+            p.last[i] = {game, cs};
+        }
+    }
+    std::string out;
+    for (int k = 0; k < Net::AudioProbe::kPorts; ++k) {
+        const u64 now = Net::AudioProbe::outputs[size_t(k)].load(std::memory_order_relaxed);
+        if (now != p.outputs[size_t(k)]) {
+            out += fmt::format(" port{} +{}", k, now - p.outputs[size_t(k)]);
+            p.outputs[size_t(k)] = now;
+        }
+    }
+    LOG_INFO(Lib_Pad, "jstars soundlog: frame {} audio buffers:{}", frame, out.empty() ? " none" : out);
 }
 
 } // namespace JStars::Resim::Rewind

@@ -26,6 +26,7 @@
 #include "core/libraries/pad/pad_errors.h"
 #include "core/libraries/system/userservice.h"
 #include "core/user_settings.h"
+#include "jstars/net/audio_probe.h"
 #include "jstars/resim/park.h"
 
 namespace Libraries::AudioOut {
@@ -765,6 +766,7 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
     }
 
     int port_id = GetPortId(handle);
+    JStars::Net::AudioProbe::CountOutput(port_id); // diagnostic counter (JSTARS_NETPLAY_SOUNDLOG)
     if (port_id < 0) {
         LOG_ERROR(Lib_AudioOut, "invalid port id for handle {:#x}", handle);
         return port_id;

@@ -69,6 +69,12 @@ struct ItemRange {
 };
 std::vector<ItemRange> FightItemRanges(u64 object_bytes);
 
+/// Diagnostic (JSTARS_NETPLAY_SOUNDLOG=A-B): at frame boundaries A..B, logs every change of the
+/// game's sound players (SpSoundPlayer, vtable eboot+0x7d88b0: game status +0x90, CRI player +0x28
+/// whose status is at +0x10) and the sceAudioOutOutput buffers per port since the last boundary.
+/// The players are found by one scan of CPU-writable memory at the first boundary in the range.
+void SoundProbe(u64 frame);
+
 /// Starts a batch of fight-state reads (forgets the cached readable ranges). FightHashes() calls it.
 void BeginReads();
 /// Fighter i's position (transform x, z) from the fight-state items; false when not resolvable.
