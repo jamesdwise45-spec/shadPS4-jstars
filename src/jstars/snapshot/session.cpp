@@ -82,8 +82,10 @@ Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
         // A thread woken before this frame but not yet out of its wait: its grant would be lost
         // on a rewind here (wake_ledger.h). Let it through first.
         u32 tries = 0;
-        const Status st = workers.SettleWakes(wakes_in_flight, cfg.park_timeout_us, cfg.settle_us, &token,
-                                              &last_offender, self, &tries);
+        const u64 budget =
+            engine.Oldest() == kNoFrame ? cfg.park_timeout_us : std::min(cfg.wake_budget_us, cfg.park_timeout_us);
+        const Status st =
+            workers.SettleWakes(wakes_in_flight, budget, cfg.wake_pause_us, &token, &last_offender, self, &tries);
         wake_settles += tries;
         if (tries != 0) {
             last_settled = false; // the threads moved since the settle

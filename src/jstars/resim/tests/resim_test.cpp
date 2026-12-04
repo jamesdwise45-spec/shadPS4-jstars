@@ -15,6 +15,7 @@
 // match on both PCs with a plain reason.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -42,6 +43,11 @@ constexpr int kWindow = 8;
 uint64_t g_busy = 0;
 uint64_t Busy() {
     return g_busy;
+}
+// A woken thread that gets through after a while (SaveBudget).
+std::chrono::steady_clock::time_point g_busy_until{};
+uint64_t BusyUntil() {
+    return std::chrono::steady_clock::now() < g_busy_until ? 1 : 0;
 }
 
 // ------------------------------------------------------------------------------------------------------- fake game
@@ -576,6 +582,57 @@ void SkippedSaves(const char* name, Frame from, Frame to, bool drain) {
                 (unsigned long long)b.drains);
 }
 
+// A save with a wake-up in flight waits at most the wake budget (2 ms), not the park timeout: a woken job that does
+// not get back to a wait in time costs the frame its checkpoint (skipped by the driver), never a 50 ms stall. The
+// first save of a session (nothing to fall back to) still waits up to the park timeout. A wake-up that clears within
+// the budget is waited for and the save goes through.
+void SaveBudget() {
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    Game g;
+    Snapshot::RegionSet rs;
+    rs.Add("world", g.w, sizeof(World));
+    CHECK(rs.Finalize() == Snapshot::Status::Ok, "budget: regions");
+    Snapshot::Session snap;
+    Snapshot::SessionConfig sc;
+    sc.engine.threads = 1;
+    sc.engine.max_frames = 8;
+    sc.park_timeout_us = 50'000; // as the emulator (park_ms 50)
+    sc.check_fp = false;
+    CHECK(snap.Configure(rs, sc) == Snapshot::Status::Ok, "budget: configure");
+    snap.Workers().EnableGate(true);
+    snap.SetWakesInFlight(&Busy);
+    g_busy = 1;
+    auto t0 = Clock::now();
+    Snapshot::Status st = snap.Save(1);
+    double t = ms(t0, Clock::now());
+    CHECK(st == Snapshot::Status::WorkerNotParked && t >= 40, "budget: first save waits the park timeout (%s, %.1f ms)",
+          Snapshot::StatusName(st), t);
+    g_busy = 0;
+    CHECK(snap.Save(2) == Snapshot::Status::Ok, "budget: save 2");
+    g_busy = 1;
+    t0 = Clock::now();
+    st = snap.Save(3);
+    t = ms(t0, Clock::now());
+    g_busy = 0;
+    const double refused_ms = t;
+    CHECK(st == Snapshot::Status::WorkerNotParked && t < 10, "budget: refused within the budget (%s, %.2f ms)",
+          Snapshot::StatusName(st), t);
+    CHECK(snap.GetEngine().Newest() == 2, "budget: nothing saved for the refused frame");
+    snap.SetWakesInFlight(&BusyUntil);
+    g_busy_until = Clock::now() + std::chrono::microseconds(600);
+    t0 = Clock::now();
+    st = snap.Save(4);
+    t = ms(t0, Clock::now());
+    CHECK(st == Snapshot::Status::Ok && snap.WakeSettles() >= 1 && t < 10,
+          "budget: a wake-up through within the budget is waited for (%s, %.2f ms, %llu reopens)",
+          Snapshot::StatusName(st), t, (unsigned long long)snap.WakeSettles());
+    std::printf("  save_budget: refused in %.2f ms with a 50 ms park timeout; waited %.2f ms for a 0.6 ms wake-up\n",
+                refused_ms, t);
+}
+
 // Saves that keep failing end the match after the limit (2 s of first-run frames), not at the first refusal.
 void SavesKeepFailing() {
     Run r;
@@ -693,5 +750,6 @@ int main(int argc, char** argv) {
     SkippedSaves("skip_saves_40", 400, 440, false);
     SkippedSaves("skip_saves_40_drain", 600, 640, true);
     SavesKeepFailing();
+    SaveBudget();
     return Check::Finish("resim_test");
 }
