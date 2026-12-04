@@ -81,10 +81,10 @@ struct Options {
     u64 test_seed = 0;
     bool test_lag_resim_only = false; // JSTARS_NETPLAY_TEST_LAG_WHEN=resim: impairment only while predicting
     int max_delay = 0; // JSTARS_NETPLAY_MAX_DELAY=<frames>: cap the adaptive input delay (0 = default)
-    // JSTARS_NETPLAY_PAD_MASK (netcore/pad_mask.h): which prediction differences cost a re-run. 1 (default) = ignore
-    // unread button bits and stick moves inside the game's deadzone, 2 = also left-stick moves that hold no direction,
-    // 0 = every byte. Only this PC's re-run decision; the inputs themselves stay complete.
-    Netcore::PadMask pad_mask = Netcore::PadMask::Deadzone;
+    // JSTARS_NETPLAY_PAD_MASK (netcore/pad_mask.h): which prediction differences cost a re-run. 0 (default) = every
+    // byte, 1 = ignore unread button bits and stick moves inside the game's deadzone, 2 = also left-stick moves that
+    // hold no direction. Only this PC's re-run decision; the inputs themselves stay complete.
+    Netcore::PadMask pad_mask = Netcore::PadMask::Exact;
     // Frame-paced guest audio (audio_gate.h): JSTARS_NETPLAY_DET_AUDIO (on under netplay, =0 off).
     bool det_audio = false;
     AudioGate::Config audio{};
