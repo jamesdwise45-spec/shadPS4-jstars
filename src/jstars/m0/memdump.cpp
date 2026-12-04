@@ -37,7 +37,9 @@
 #include "common/logging/log.h"
 #include "core/linker.h"
 #include "core/memory/kernel.h"
+#include "jstars/m0/guest_space.h"
 #include "jstars/m0/m0_internal.h"
+#include "jstars/m0/safe_copy.h"
 
 namespace JStars::M0 {
 
@@ -80,8 +82,10 @@ const char* EntryType(const Core::VmMapEntry& e) {
 // The backing page table covers guest addresses below 2^ADDRESS_SPACE_BITS (40 bits) only, and its
 // find() does not bound-check the top-level index: an address above that (a stale or garbage
 // pointer read from freed game memory, e.g. while fight 2 loads) indexed past the table and
-// faulted. No guest mapping lies above it, so such an address is "not mapped".
+// faulted. No PS4 pointer is valid above it (the emulator's vm_map reaches higher, but nothing the
+// game maps lands there), so such an address is "not mapped".
 constexpr u64 kBackingLimit = u64{1} << Core::AddressSpace::Traits::ADDRESS_SPACE_BITS;
+static_assert(kBackingLimit == GuestSpace::kLimit);
 
 u8* BackingOf(VAddr addr) {
     if (addr >= kBackingLimit) {
@@ -512,6 +516,7 @@ std::vector<GuestRange> WritableRanges() {
         r.end = e.end;
         r.prot = static_cast<u32>(e.protection);
         r.gpu = e.IsGpuMapping();
+        r.stack = True(e.eflags & Core::VmEntryFlags::GrowsDown);
         r.type = EntryType(e);
         r.name = e.name;
         for (char& c : r.name) {
@@ -525,20 +530,99 @@ std::vector<GuestRange> WritableRanges() {
 }
 
 namespace {
-std::atomic<u64> g_outside_reads{0};
-} // namespace
 
-bool InGuestSpace(VAddr addr, u64 size) {
-    // Inside the guest address space the emulator reserved (vm_map bounds) and below the backing
-    // table's limit. Nothing outside it is guest memory, so it is never read through the host view
-    // either (host memory differs between the two netplay copies; guest bytes do not).
-    if (size == 0) {
-        size = 1;
+std::atomic<u64> g_outside_reads{0};  // reads that hit no guest address (total)
+std::atomic<u64> g_outside_logged{0}; // ... logged since the last ResetOutsideLog()
+std::atomic<u64> g_copy_faults{0};    // host-view copies that faulted (unmapped mid-read)
+constexpr u64 kOutsideLogLines = 8;
+
+// vm_map's usable regions, copied once after the memory manager set them up (they never change
+// afterwards). Lock-free for every later read.
+const std::vector<GuestSpace::Interval>* UsableIntervals() {
+    static std::atomic<const std::vector<GuestSpace::Interval>*> cached{nullptr};
+    if (const auto* p = cached.load(std::memory_order_acquire)) {
+        return p;
     }
-    if (addr + size < addr || addr + size > kBackingLimit) {
+    auto& vm = Core::Memory::Instance()->GetVmMap();
+    if (vm.MaxOffset() == 0) {
+        return nullptr; // not set up yet: nothing is guest memory
+    }
+    auto* v = new std::vector<GuestSpace::Interval>();
+    for (const auto& iv : vm.UsableRegions()) {
+        v->push_back({iv.lower(), iv.upper()});
+    }
+    const std::vector<GuestSpace::Interval>* expected = nullptr;
+    if (!cached.compare_exchange_strong(expected, v, std::memory_order_acq_rel)) {
+        delete v;
+        return expected;
+    }
+    LOG_INFO(Lib_Pad, "jstars m0: guest address space: {} regions, first {:#x}-{:#x}", v->size(),
+             v->empty() ? 0 : v->front().lo, v->empty() ? 0 : v->front().hi);
+    return v;
+}
+
+#ifdef _WIN32
+thread_local int t_safe_copy = 0;
+// Called through a pointer so the fault happens inside a call made from the __try body (clang-cl
+// catches those without asynchronous exception support).
+using CopyFn = void* (*)(void*, const void*, size_t);
+CopyFn volatile g_copy = static_cast<CopyFn>(&std::memcpy);
+
+bool SehCopy(void* dst, const void* src, size_t n) {
+    __try {
+        g_copy(dst, src, n);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                  : EXCEPTION_CONTINUE_SEARCH) {
         return false;
     }
-    return Core::Memory::Instance()->IsValidMapping(addr, size);
+    return true;
+}
+#endif
+
+} // namespace
+
+bool SafeCopyActive() noexcept {
+#ifdef _WIN32
+    return t_safe_copy != 0;
+#else
+    return false;
+#endif
+}
+
+bool SafeCopy(void* dst, const void* src, size_t n) {
+#ifdef _WIN32
+    ++t_safe_copy;
+    const bool ok = SehCopy(dst, src, n);
+    --t_safe_copy;
+    if (!ok) {
+        std::memset(dst, 0, n);
+        if (g_copy_faults.fetch_add(1, std::memory_order_relaxed) < kOutsideLogLines) {
+            LOG_WARNING(Lib_Pad, "jstars m0: host-view read at {:#x} faulted (unmapped during the read); reads as zero",
+                        reinterpret_cast<u64>(src));
+        }
+    }
+    return ok;
+#else
+    std::memcpy(dst, src, n);
+    return true;
+#endif
+}
+
+bool InGuestSpace(VAddr addr, u64 size) {
+    const auto* regions = UsableIntervals();
+    return regions != nullptr && GuestSpace::Contains(*regions, addr, size, kBackingLimit);
+}
+
+u64 OutsideReads() {
+    return g_outside_reads.load(std::memory_order_relaxed);
+}
+
+u64 CopyFaults() {
+    return g_copy_faults.load(std::memory_order_relaxed);
+}
+
+void ResetOutsideLog() {
+    g_outside_logged.store(0, std::memory_order_relaxed);
 }
 
 void ReadGuest(VAddr addr, u8* dst, u64 size) {
@@ -547,31 +631,32 @@ void ReadGuest(VAddr addr, u8* dst, u64 size) {
         const u64 n = std::min<u64>(kGuestPage - in_page, size);
         if (!InGuestSpace(addr, n)) {
             // Not guest memory (a stale pointer chain, e.g. fight 1's objects freed while fight 2
-            // loads): reads as zero, which every chain walker treats as unresolved. Decided by the
-            // guest bytes alone (same fixed layout on both copies), so both copies agree.
-            std::memset(dst, 0, n);
-            if (g_outside_reads.fetch_add(1, std::memory_order_relaxed) < 8) {
-                LOG_INFO(Lib_Pad, "jstars m0: guest read at {:#x} is outside the guest address space; reads as zero",
-                         addr);
+            // loads): reads as zero, which every chain walker treats as unresolved, and is never
+            // read through the host view. Decided by the guest bytes and the fixed layout alone, so
+            // both copies agree.
+            g_outside_reads.fetch_add(1, std::memory_order_relaxed);
+            if (g_outside_logged.fetch_add(1, std::memory_order_relaxed) < kOutsideLogLines) {
+                LOG_WARNING(Lib_Pad,
+                            "jstars m0: guest read at {:#x} is outside the guest address space; reads as zero",
+                            addr);
             }
-            if (addr + n < addr || addr + n == 0) {
-                std::memset(dst, 0, size); // wraps past the top of the address space
+            if (addr >= kBackingLimit) {
+                std::memset(dst, 0, size); // everything after it is above the limit too
                 return;
             }
+            std::memset(dst, 0, n);
             addr += n;
             dst += n;
             size -= n;
             continue;
         }
         if (u8* b = BackingOf(addr); b != nullptr && !ReadViaGuest()) {
-            std::memcpy(dst, b, n);
+            std::memcpy(dst, b, n); // the backing alias is never unmapped
         } else if (b != nullptr && !HostReadable(addr)) {
             std::memcpy(dst, b, n);
         } else {
 #ifdef _WIN32
-            if (HostReadable(addr)) {
-                std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
-            } else {
+            if (!HostReadable(addr) || !SafeCopy(dst, reinterpret_cast<const void*>(addr), n)) {
                 std::memset(dst, 0, n);
             }
 #else

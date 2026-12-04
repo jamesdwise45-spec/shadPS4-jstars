@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <fmt/format.h>
@@ -28,6 +30,7 @@
 #include "common/thread.h"
 #include "core/linker.h"
 #include "jstars/frame_clock.h"
+#include "jstars/m0/fight_root.h"
 #include "jstars/m0/m0.h"
 #include "jstars/m0/m0_internal.h"
 #include "jstars/pad_script.h"
@@ -256,9 +259,33 @@ void LoadHashRanges(State* s) {
 }
 
 bool ResolveBase(const std::string& spec, VAddr* out);
+bool FindFightOwner(VAddr* owner);
 
 // "<base>[->off]..." : each "->off" reads a u64 pointer at the current address and adds off.
+// A spec starting with the fight-clock prefix (fight_root.h) reads its owner object through
+// FightOwner (validated, not the history-dependent fixed path).
 bool ResolveSpec(const std::string& spec, VAddr* out) {
+    if (std::string_view rest; FightRoot::SplitPrefixed(spec, &rest)) {
+        // The prefix leaves the address holding the owner; the next hop reads it: owner + offset.
+        if (rest.substr(0, 2) != "->") {
+            return false;
+        }
+        const size_t next = rest.find("->", 2);
+        u64 off = 0;
+        try {
+            off = std::stoull(std::string(rest.substr(2, next == std::string_view::npos ? std::string_view::npos
+                                                                                        : next - 2)),
+                              nullptr, 0);
+        } catch (...) {
+            return false;
+        }
+        VAddr owner = 0;
+        if (!FindFightOwner(&owner)) {
+            return false;
+        }
+        const std::string tail = next == std::string_view::npos ? std::string() : std::string(rest.substr(next));
+        return ResolveSpec(fmt::format("{:#x}", owner + off) + tail, out);
+    }
     size_t pos = spec.find("->");
     if (!ResolveBase(spec.substr(0, pos), out)) {
         return false;
@@ -281,6 +308,35 @@ bool ResolveSpec(const std::string& spec, VAddr* out) {
         pos = next;
     }
     return true;
+}
+
+bool FindFightOwner(VAddr* owner) {
+    VAddr eboot = 0;
+    if (!ResolveBase("eboot+0", &eboot)) {
+        return false;
+    }
+    const auto read = [](u64 addr, u64* v) {
+        *v = 0;
+        ReadGuest(addr, reinterpret_cast<u8*>(v), sizeof(*v));
+        return true;
+    };
+    FightRoot::Result r;
+    const bool ok = FightRoot::Find(read, eboot, &r);
+    // Log every change of the owner (fight start, fight end, a new fight): the same on both copies.
+    static std::atomic<u64> last_owner{~u64{0}};
+    static std::atomic<int> last_source{-1};
+    static std::atomic<u64> changes{0};
+    if (last_owner.exchange(r.owner, std::memory_order_relaxed) != r.owner ||
+        last_source.exchange(int(r.source), std::memory_order_relaxed) != int(r.source)) {
+        const u64 n = changes.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 64) {
+            LOG_INFO(Lib_Pad, "jstars m0: fight clock owner {} ({}{}), change {}",
+                     ok ? fmt::format("{:#x}", r.owner) : std::string("not found"), FightRoot::SourceName(r.source),
+                     r.source == FightRoot::Source::List ? fmt::format(" step {}", r.step) : std::string(), n);
+        }
+    }
+    *owner = r.owner;
+    return ok;
 }
 
 bool ResolveBase(const std::string& spec, VAddr* out) {
@@ -482,6 +538,10 @@ void LogSummary(State* s, u64 frame) {
 }
 
 } // namespace
+
+bool FightOwner(VAddr* owner) {
+    return FindFightOwner(owner);
+}
 
 std::atomic<bool> g_probes_on{false};
 std::atomic<u64> g_file_reads{0};
