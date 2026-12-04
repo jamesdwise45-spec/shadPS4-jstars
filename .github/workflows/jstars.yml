@@ -3,12 +3,8 @@
 name: jstars
 
 on:
+  # Pushes to jstars only; any other branch can be run by hand (Actions > jstars > Run workflow).
   push:
-    branches-ignore: [main]
-    paths-ignore:
-      - "documents/**"
-      - "**/*.md"
-  pull_request:
     branches: [jstars]
     paths-ignore:
       - "documents/**"
@@ -19,10 +15,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: jstars-${{ github.event_name }}-${{ github.ref }}
-  # jstars moves often: let a started run on it finish (only the newest waiting run is kept).
-  # Other branches cancel the older run.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/jstars' }}
+  group: jstars-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   TOOLS_REPO: jamesdwise45-spec/jstars-vsplus-pc
