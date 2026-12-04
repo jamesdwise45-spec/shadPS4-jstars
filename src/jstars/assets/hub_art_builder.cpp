@@ -149,9 +149,11 @@ private:
 };
 
 const PackSpec* FindPack(std::string_view key) {
-    for (const auto& p : HubPacks()) {
-        if (p.key == key) {
-            return &p;
+    for (const auto* list : {&HubPacks(), &LauncherPacks()}) {
+        for (const auto& p : *list) {
+            if (p.key == key) {
+                return &p;
+            }
         }
     }
     return nullptr;
@@ -308,6 +310,101 @@ const std::vector<SpriteSpec>& HubSprites() {
     return s;
 }
 
+const std::vector<PackSpec>& LauncherPacks() {
+    static const std::vector<PackSpec> packs = {
+        {"ln_logo_us", kOp, "progress/title/progress_scene_title_logo_US_ALL_m.pak"},
+        {"ln_logo_eu", kOp, "progress/title/progress_scene_title_logo_EU_ALL_m.pak"},
+        {"ln_bg", kOp, "progress/bg/progress_bg_ALL_m.pak"},
+        {"ln_menu_us", kOp, "progress/mainmenu/progress_scene_mainmenu_US_m.pak"},
+        {"ln_menu_ns", kOp, "progress/mainmenu/progress_scene_mainmenu_NS_m.pak"},
+    };
+    return packs;
+}
+
+const std::vector<SpriteSpec>& LauncherSprites() {
+    // the main menu's own pieces, from the US pack and then the NS one
+    static const std::vector<SpriteSpec> s = [] {
+        std::vector<SpriteSpec> v = {
+            {"ln_logo", "ln_logo_us", "title_logo_texture_US.srd", "title_logo_tx_logo_HOKUBEI", kNone, false, true},
+            {"ln_logo", "ln_logo_eu", "title_logo_texture_EU.srd", "title_logo_tx_logo_OUSHU", kNone, false, true},
+            {"ln_paper", "ln_bg", "common_bg.srd", "bg_000", kNone, false},
+            {"ln_deco", "ln_bg", "common_bg.srd", "bg_deco_000", kNone, false},
+            {"ln_strip_top", "ln_bg", "common_bg.srd", "comic_up_000", kNone, false},
+            {"ln_strip_bottom", "ln_bg", "common_bg.srd", "comic_dn_000", kNone, false},
+            {"ln_shadow", "ln_bg", "common_shadow.srd", "shadow_000", kNone, false},
+        };
+        struct Menu {
+            std::string_view name, srd, texture;
+            bool additive, trim;
+        };
+        static constexpr Menu menu[] = {
+            {"ln_pic_adventure", "main_img", "main_img_000", false, true},
+            {"ln_pic_battle", "main_img", "main_img_002", false, true},
+            {"ln_pic_customize", "main_img", "main_img_004", false, true},
+            {"ln_pic_gallery", "main_img", "main_img_006", false, true},
+            {"ln_pic_options", "main_img", "main_img_007", false, true},
+            {"ln_pic_arcade", "main_img", "main_img_008", false, true},
+            {"ln_cut_0", "main_img", "main_chara_000", false, true},
+            {"ln_cut_1", "main_img", "main_chara_001", false, true},
+            {"ln_cut_2", "main_img", "main_chara_002", false, true},
+            {"ln_cut_3", "main_img", "main_chara_003", false, true},
+            {"ln_sfx_0", "main_img", "main_img_tx_000", false, true},
+            {"ln_sfx_1", "main_img", "main_img_tx_001", false, true},
+            {"ln_sfx_2", "main_img", "main_img_tx_002", false, true},
+            {"ln_row", "main_menu", "main_menu_pl_000", false, false},
+            {"ln_row_focus", "main_menu", "main_menu_pl_001", true, false},
+            {"ln_cursor", "main_menu", "main_menu_fire_001", true, false},
+            {"ln_cursor_fire", "main_menu", "main_menu_fire_anime_005", true, false},
+            {"ln_backdrop", "main_pl", "main_pl_000", false, false},
+            {"ln_plate", "main_pl", "main_pl_001", false, false},
+        };
+        struct Region {
+            std::string_view pack, img, menu, pl;
+        };
+        static constexpr Region regions[] = {
+            {"ln_menu_us", "main_img_US.srd", "main_menu_US.srd", "main_pl_US.srd"},
+            {"ln_menu_ns", "main_img_NS.srd", "main_menu_NS.srd", "main_pl_NS.srd"},
+        };
+        for (const auto& m : menu) {
+            for (const auto& r : regions) {
+                const std::string_view srd =
+                    m.srd == "main_img" ? r.img : m.srd == "main_menu" ? r.menu : r.pl;
+                v.push_back({m.name, r.pack, srd, m.texture, kNone, m.additive, m.trim});
+            }
+        }
+        return v;
+    }();
+    return s;
+}
+
+std::vector<std::string> LauncherSpriteNames() {
+    std::vector<std::string> out;
+    for (const auto& sp : LauncherSprites()) {
+        if (std::find(out.begin(), out.end(), sp.name) == out.end()) {
+            out.emplace_back(sp.name);
+        }
+    }
+    return out;
+}
+
+std::array<int, 4> OpaqueRect(const Image& img) {
+    int x0 = img.w, y0 = img.h, x1 = -1, y1 = -1;
+    for (int y = 0; y < img.h; ++y) {
+        for (int x = 0; x < img.w; ++x) {
+            if (img.rgba[(static_cast<std::size_t>(y) * img.w + x) * 4 + 3] != 0) {
+                x0 = std::min(x0, x);
+                y0 = std::min(y0, y);
+                x1 = std::max(x1, x);
+                y1 = std::max(y1, y);
+            }
+        }
+    }
+    if (x1 < 0) {
+        return {0, 0, img.w, img.h};
+    }
+    return {x0, y0, x1 - x0 + 1, y1 - y0 + 1};
+}
+
 std::string_view HubLayoutJson() {
     return kHubLayoutJson;
 }
@@ -424,22 +521,29 @@ FontInfo ParseSpft(ByteView blob) {
     return info;
 }
 
-BuildResult BuildHubArt(const fs::path& data_dir, const fs::path& out, std::string_view source) {
-    BuildResult res;
-    PackCache packs(data_dir);
+namespace {
+
+// Decodes each named sprite into out/sprites and records it in `into` (name -> entry). A name
+// listed again is a fallback, tried only while the name is still missing. Returns the count
+// written; the names never found go to `missing`.
+int BuildSprites(PackCache& packs, const std::vector<SpriteSpec>& specs, const fs::path& out,
+                 nlohmann::json& into, std::vector<std::string>& missing,
+                 std::vector<std::string>& notes) {
     // (pack, srd file) -> the first matching SRD and its texture data
     std::map<std::string, std::optional<std::pair<const Bytes*, const Bytes*>>> srd_cache;
-    nlohmann::json manifest;
-    manifest["version"] = 1;
-    manifest["extractor"] = kExtractorVersion;
-    manifest["layout_hash"] = HubLayoutHash();
-    manifest["source"] = std::string(source);
-    manifest["sprites"] = nlohmann::json::object();
-    fs::create_directories(out / "sprites");
-
-    for (const auto& sp : HubSprites()) {
+    std::vector<std::string> order;
+    std::map<std::string, std::vector<std::string>> why;
+    int written = 0;
+    for (const auto& sp : specs) {
+        const std::string name(sp.name);
+        if (std::find(order.begin(), order.end(), name) == order.end()) {
+            order.push_back(name);
+        }
+        if (into.contains(name)) {
+            continue;
+        }
         const PackSpec* pk = FindPack(sp.pack);
-        const PackData* data = pk ? packs.Get(*pk, res.notes) : nullptr;
+        const PackData* data = pk ? packs.Get(*pk, notes) : nullptr;
         std::optional<std::pair<TextureRec, const Bytes*>> rec;
         if (data != nullptr) {
             try {
@@ -464,36 +568,63 @@ BuildResult BuildHubArt(const fs::path& data_dir, const fs::path& out, std::stri
                     }
                 }
             } catch (const std::exception& e) {
-                res.notes.push_back(std::string(sp.name) + ": " + e.what());
+                why[name].push_back(name + ": " + e.what());
             }
         }
         if (!rec) {
-            res.missing.emplace_back(sp.name);
-            res.notes.push_back("missing " + std::string(sp.name) + " (" + std::string(sp.srd_file) +
-                                " > " + std::string(sp.texture) + ")");
+            why[name].push_back("missing " + name + " (" + std::string(sp.srd_file) + " > " +
+                                std::string(sp.texture) + ")");
             continue;
         }
         Image img;
         try {
             img = DecodeTexture(rec->first, *rec->second);
         } catch (const std::exception& e) {
-            res.missing.emplace_back(sp.name);
-            res.notes.push_back("bad " + std::string(sp.name) + ": " + e.what());
+            why[name].push_back("bad " + name + ": " + e.what());
             continue;
         }
         if (sp.additive) {
             AdditiveToAlpha(img.rgba);
         }
-        const std::string rel = "sprites/" + std::string(sp.name) + ".png";
-        WritePng(out / "sprites" / (std::string(sp.name) + ".png"), img);
+        const std::string rel = "sprites/" + name + ".png";
+        WritePng(out / "sprites" / (name + ".png"), img);
         nlohmann::json ent{{"file", rel}, {"size", {img.w, img.h}}};
         if (sp.nine != kNone) {
             ent["nine"] = sp.nine;
         }
-        manifest["sprites"][std::string(sp.name)] = std::move(ent);
-        ++res.sprites;
+        if (sp.trim) {
+            ent["rect"] = OpaqueRect(img);
+        }
+        into[name] = std::move(ent);
+        ++written;
     }
+    for (const auto& name : order) {
+        if (!into.contains(name)) {
+            missing.push_back(name);
+            const auto& w = why[name];
+            notes.insert(notes.end(), w.begin(), w.end());
+        }
+    }
+    return written;
+}
 
+} // namespace
+
+BuildResult BuildHubArt(const fs::path& data_dir, const fs::path& out, std::string_view source) {
+    BuildResult res;
+    PackCache packs(data_dir);
+    nlohmann::json manifest;
+    manifest["version"] = 1;
+    manifest["extractor"] = kExtractorVersion;
+    manifest["layout_hash"] = HubLayoutHash();
+    manifest["source"] = std::string(source);
+    manifest["sprites"] = nlohmann::json::object();
+    fs::create_directories(out / "sprites");
+    res.sprites = BuildSprites(packs, HubSprites(), out, manifest["sprites"], res.missing, res.notes);
+    nlohmann::json launcher = nlohmann::json::object();
+    res.launcher_sprites =
+        BuildSprites(packs, LauncherSprites(), out, launcher, res.launcher_missing, res.notes);
+    manifest["launcher"] = {{"sprites", std::move(launcher)}};
     // the game's font
     const PackSpec* fpk = FindPack(kHubFontPack);
     const PackData* fdata = fpk ? packs.Get(*fpk, res.notes) : nullptr;

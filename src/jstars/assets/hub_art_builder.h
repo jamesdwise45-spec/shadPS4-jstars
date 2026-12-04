@@ -22,14 +22,15 @@
 // Folder contents (the same as tools/assets/jsassets.py hub-art writes):
 //   manifest.json      {"version": 1, "extractor": N, "layout_hash": "...", "source": "...",
 //                       "sprites": {name: {"file", "size": [w, h], "nine"?}},
+//                       "launcher": {"sprites": {name: {"file", "size", "rect"?}}},
 //                       "font": {"atlas", "metrics", "glyphs"}, "layout": "hub_layout.json"}
-//   sprites/<name>.png one per sprite
+//   sprites/<name>.png one per sprite (the launcher's main page art is named ln_*)
 //   font/font_atlas.png, font/font_metrics.json
 //   hub_layout.json    the hub's own layout constants (built in)
 namespace JStars::Assets {
 
 /// Bump when the folder this code writes changes, so older folders are rebuilt.
-inline constexpr int kExtractorVersion = 1;
+inline constexpr int kExtractorVersion = 2;
 
 struct PackSpec {
     std::string_view key, cpk, entry;
@@ -38,11 +39,18 @@ struct SpriteSpec {
     std::string_view name, pack, srd_file, texture;
     std::array<int, 4> nine; // left, top, right, bottom kept unscaled; all 0 = none
     bool additive;           // the game blends it additively: turned into straight alpha
+    bool trim = false;       // the manifest gets a "rect" around the drawn (non-clear) pixels
 };
 
 /// The packs and sprites the hub uses.
 const std::vector<PackSpec>& HubPacks();
 const std::vector<SpriteSpec>& HubSprites();
+/// The launcher's main page art (manifest "launcher"). A name listed more than once is tried in
+/// order (another region's pack, say) until one is found.
+const std::vector<PackSpec>& LauncherPacks();
+const std::vector<SpriteSpec>& LauncherSprites();
+/// The distinct names of LauncherSprites(), in order.
+std::vector<std::string> LauncherSpriteNames();
 /// The pack holding the game's menu font.
 inline constexpr std::string_view kHubFontPack = "resident_us";
 
@@ -62,6 +70,8 @@ struct BuildResult {
     bool font = false;
     std::vector<std::string> missing; // sprite names (and "font") left out
     std::vector<std::string> notes;   // why, one line each
+    int launcher_sprites = 0;
+    std::vector<std::string> launcher_missing; // launcher sprite names left out
 };
 
 /// Writes the art folder into `out` (created if needed; files are overwritten).
@@ -80,6 +90,9 @@ BuildResult PrepareHubArt(const std::filesystem::path& data_dir,
 std::string Stem(std::string_view name);
 /// Writes an 8-bit RGBA PNG. Throws on I/O errors.
 void WritePng(const std::filesystem::path& path, const Image& img);
+/// The smallest rectangle {x, y, w, h} holding every pixel with alpha > 0 (the whole image when
+/// none is).
+std::array<int, 4> OpaqueRect(const Image& img);
 
 struct FontGlyph {
     std::uint32_t x, y, w, h;

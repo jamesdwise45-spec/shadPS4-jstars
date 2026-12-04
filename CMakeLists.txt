@@ -701,6 +701,9 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/overlay/hub_layer.h
             src/jstars/overlay/hub_painter.cpp
             src/jstars/overlay/hub_painter.h
+            src/jstars/overlay/launcher_layout.h
+            src/jstars/overlay/launcher_painter.cpp
+            src/jstars/overlay/launcher_painter.h
             src/jstars/assets/bytes.h
             src/jstars/assets/containers.cpp
             src/jstars/assets/containers.h

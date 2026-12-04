@@ -4,14 +4,21 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include <nlohmann/json.hpp>
+#include <stb_image.h>
 
 #include "common/logging/log.h"
 #include "common/path_util.h"
@@ -47,10 +54,104 @@ struct Tex {
 };
 
 ImageLoader g_loader = nullptr;
+PixelUploader g_uploader = nullptr;
+bool g_launcher = false;
 
-Tex LoadTex(const fs::path& png) {
+// PNGs decoded on a worker thread for the PixelUploader; Pump() hands them over on the caller's
+// thread. A generation number drops results of a folder that was read again meanwhile.
+class Decoder {
+public:
+    struct Done {
+        unsigned gen;
+        std::string file;
+        int w = 0, h = 0;
+        std::vector<unsigned char> rgba; // empty: unreadable
+    };
+
+    void Queue(unsigned gen, std::string file, fs::path path) {
+        {
+            std::lock_guard lock(mu_);
+            jobs_.push_back({gen, std::move(file), std::move(path)});
+            ++pending_;
+            if (!worker_.joinable()) {
+                worker_ = std::jthread([this](std::stop_token st) { Run(st); });
+            }
+        }
+        cv_.notify_one();
+    }
+
+    std::vector<Done> Take(std::size_t max) {
+        std::lock_guard lock(mu_);
+        std::vector<Done> out;
+        while (!done_.empty() && out.size() < max) {
+            out.push_back(std::move(done_.front()));
+            done_.pop_front();
+            --pending_;
+        }
+        return out;
+    }
+
+    int Pending() {
+        std::lock_guard lock(mu_);
+        return pending_;
+    }
+
+private:
+    struct Job {
+        unsigned gen;
+        std::string file;
+        fs::path path;
+    };
+
+    void Run(std::stop_token st) {
+        while (true) {
+            Job job;
+            {
+                std::unique_lock lock(mu_);
+                if (!cv_.wait(lock, st, [&] { return !jobs_.empty(); })) {
+                    return;
+                }
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            Done d{job.gen, std::move(job.file)};
+            std::ifstream in(job.path, std::ios::binary);
+            const std::vector<unsigned char> data((std::istreambuf_iterator<char>(in)),
+                                                  std::istreambuf_iterator<char>());
+            if (!data.empty()) {
+                int n = 0;
+                if (unsigned char* px = stbi_load_from_memory(data.data(), static_cast<int>(data.size()),
+                                                              &d.w, &d.h, &n, 4)) {
+                    d.rgba.assign(px, px + static_cast<std::size_t>(d.w) * d.h * 4);
+                    stbi_image_free(px);
+                }
+            }
+            std::lock_guard lock(mu_);
+            done_.push_back(std::move(d));
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable_any cv_;
+    std::deque<Job> jobs_;
+    std::deque<Done> done_;
+    int pending_ = 0;
+    std::jthread worker_; // last: stopped and joined before the rest goes
+};
+
+Decoder& GetDecoder() {
+    static Decoder d;
+    return d;
+}
+
+unsigned g_gen = 0;
+
+// With a PixelUploader the image comes later (Pump); `file` names it in the art folder.
+Tex LoadTex(const fs::path& png, const std::string& file) {
     Tex t;
-    if (g_loader != nullptr) {
+    if (g_uploader != nullptr) {
+        GetDecoder().Queue(g_gen, file, png);
+    } else if (g_loader != nullptr) {
         t.own = g_loader(png);
     } else {
         t.rc = ImGui::RefCountedTexture::DecodePngFile(png);
@@ -68,6 +169,7 @@ struct Font {
     float size = 44.0f, line = 46.0f, ascent = 37.0f;
     std::unordered_map<char32_t, Glyph> glyphs;
     Tex atlas;
+    std::string atlas_file;
     std::unordered_set<char32_t> missing_logged;
 };
 
@@ -145,7 +247,8 @@ void LoadFont(State& s, const nlohmann::json& f) {
                                       g.at("left").get<float>(), g.at("top").get<float>(),
                                       g.at("advance").get<float>()});
     }
-    font.atlas = LoadTex(s.root / f.at("atlas").get<std::string>());
+    font.atlas_file = f.at("atlas").get<std::string>();
+    font.atlas = LoadTex(s.root / font.atlas_file, font.atlas_file);
     font.loaded = font.size > 0.0f && !font.glyphs.empty();
     LOG_INFO(Lib_Pad, "jstars hub: game font, {} glyphs, size {}", font.glyphs.size(), font.size);
 }
@@ -217,6 +320,48 @@ void SetImageLoader(ImageLoader loader) {
     g_loader = loader;
 }
 
+void SetPixelUploader(PixelUploader uploader) {
+    g_uploader = uploader;
+}
+
+void SetLauncherArt(bool on) {
+    g_launcher = on;
+}
+
+void Pump(int max_uploads) {
+    if (g_uploader == nullptr) {
+        return;
+    }
+    auto& s = Get();
+    for (auto& d : GetDecoder().Take(static_cast<std::size_t>(std::max(1, max_uploads)))) {
+        if (d.gen != g_gen) {
+            continue;
+        }
+        if (d.rgba.empty()) {
+            LOG_WARNING(Lib_Pad, "jstars hub: art image unreadable: {}", d.file);
+            continue;
+        }
+        const Image img = g_uploader(d.rgba.data(), d.w, d.h);
+        if (img.id == nullptr) {
+            continue;
+        }
+        if (const auto it = s.images.find(d.file); it != s.images.end()) {
+            it->second.own = img;
+        }
+        if (d.file == s.font.atlas_file) {
+            s.font.atlas.own = img;
+        }
+    }
+}
+
+int ImagesPending() {
+    return g_uploader != nullptr ? GetDecoder().Pending() : 0;
+}
+
+bool AllReady(const std::vector<std::string>& names) {
+    return std::all_of(names.begin(), names.end(), [](const std::string& n) { return Ready(n); });
+}
+
 void Load() {
     auto& s = Get();
     if (s.tried) {
@@ -228,6 +373,7 @@ void Load() {
         s.sprites.clear();
         s.images.clear();
         s.font = Font{};
+        ++g_gen;
     }
     s.tried = true;
     s.root = ArtRoot();
@@ -246,23 +392,29 @@ void Load() {
     }
     try {
         const auto j = nlohmann::json::parse(in);
-        for (const auto& [name, v] : j.at("sprites").items()) {
-            SpriteDef d;
-            d.file = v.at("file").get<std::string>();
-            if (v.contains("rect")) {
-                const auto r = v.at("rect");
-                d.rect = std::array<float, 4>{r[0].get<float>(), r[1].get<float>(),
-                                              r[2].get<float>(), r[3].get<float>()};
+        const auto add = [&](const nlohmann::json& list) {
+            for (const auto& [name, v] : list.items()) {
+                SpriteDef d;
+                d.file = v.at("file").get<std::string>();
+                if (v.contains("rect")) {
+                    const auto r = v.at("rect");
+                    d.rect = std::array<float, 4>{r[0].get<float>(), r[1].get<float>(),
+                                                  r[2].get<float>(), r[3].get<float>()};
+                }
+                if (v.contains("nine")) {
+                    const auto n = v.at("nine");
+                    d.nine = {n[0].get<float>(), n[1].get<float>(), n[2].get<float>(),
+                              n[3].get<float>()};
+                }
+                if (!s.images.contains(d.file)) {
+                    s.images.emplace(d.file, LoadTex(s.root / d.file, d.file));
+                }
+                s.sprites.emplace(name, std::move(d));
             }
-            if (v.contains("nine")) {
-                const auto n = v.at("nine");
-                d.nine = {n[0].get<float>(), n[1].get<float>(), n[2].get<float>(),
-                          n[3].get<float>()};
-            }
-            if (!s.images.contains(d.file)) {
-                s.images.emplace(d.file, LoadTex(s.root / d.file));
-            }
-            s.sprites.emplace(name, std::move(d));
+        };
+        add(j.at("sprites"));
+        if (g_launcher && j.contains("launcher")) {
+            add(j.at("launcher").value("sprites", nlohmann::json::object()));
         }
         s.loaded = true;
         LOG_INFO(Lib_Pad, "jstars hub: art manifest {}: {} sprites, {} images", manifest.string(),
