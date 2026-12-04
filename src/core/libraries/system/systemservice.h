@@ -172,6 +172,9 @@ struct OrbisSystemServiceEvent {
 };
 
 bool IsSplashVisible();
+// JStars: how often the game has called sceSystemServiceHideSplashScreen (the autostart waits for the second call,
+// the end of the logo phase, before its boot taps).
+u32 SplashHideCount();
 
 int PS4_SYSV_ABI sceAppMessagingClearEventFlag();
 int PS4_SYSV_ABI sceAppMessagingReceiveMsg();
