@@ -21,6 +21,7 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/pad/pad.h"
 #include "core/tls.h"
+#include "jstars/net/audio_gate.h"
 #include "jstars/net/det_time.h"
 #include "jstars/net/game_link.h"
 #include "jstars/pad_script.h"
@@ -712,6 +713,8 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
             }
         }
     };
+    // Waiting here (network, save / load) is not a stuck main thread: no audio free run (audio_gate.h).
+    const Net::AudioGate::BoundaryScope audio_boundary;
     for (;;) {
         const Driver::Result r = s.driver->Boundary(f, Net::GameLink::LocalInput());
         switch (r.kind) {
@@ -751,6 +754,8 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
             if (reader == 0 || reader == 1) {
                 Net::GameLink::ApplyInput(r.inputs[reader], data, count);
             }
+            // Frame-paced audio for this frame (re-runs: consumed, not heard) and the held pad effects.
+            Net::GameLink::OnResimAudio(r.frame, r.resim, s.phase != Phase::Lockstep, reader);
             if (s.phase != Phase::Lockstep || s.hashed_live != 0) {
                 RecordOwn(s, r.frame, r.inputs);
             }

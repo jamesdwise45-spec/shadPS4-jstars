@@ -690,6 +690,10 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/resim/present_gate.cpp
             src/jstars/resim/present_gate.h
             src/jstars/net/address.h
+            src/jstars/net/audio_gate.cpp
+            src/jstars/net/audio_gate.h
+            src/jstars/net/audio_ring.cpp
+            src/jstars/net/audio_ring.h
             src/jstars/net/det_time.cpp
             src/jstars/net/det_time.h
             src/jstars/net/diverge.cpp
@@ -704,6 +708,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/game_link.h
             src/jstars/net/handshake.cpp
             src/jstars/net/handshake.h
+            src/jstars/net/host_effects.cpp
+            src/jstars/net/host_effects.h
             src/jstars/net/host_loop.cpp
             src/jstars/net/host_loop.h
             src/jstars/net/join_code.cpp

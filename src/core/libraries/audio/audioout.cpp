@@ -3,14 +3,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <stop_token>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 #include <fmt/format.h>
 #include <magic_enum/magic_enum.hpp>
 
@@ -26,7 +31,9 @@
 #include "core/libraries/pad/pad_errors.h"
 #include "core/libraries/system/userservice.h"
 #include "core/user_settings.h"
+#include "jstars/net/audio_gate.h"
 #include "jstars/net/audio_probe.h"
+#include "jstars/net/audio_ring.h"
 #include "jstars/resim/park.h"
 
 namespace Libraries::AudioOut {
@@ -295,11 +302,119 @@ static void ApplyGain(void* buffer, u32 frames, const AudioFormatInfo& format, f
     }
 }
 
+// Port mutex held: post-processes port.output_buffer and hands it to the device.
+static void EmitLocked(PortOut& port) {
+    ApplyChannelBalance(port.output_buffer, port.buffer_frames, port.format_info, port.volume);
+    ApplyMastering(port);
+    if (port.padspk_mixed_to_main) {
+        // PADSPK audio mixed with MAIN is attenuated by the mix level.
+        const float mix_gain = std::clamp(port.mixLevelPadSpk, 0, ORBIS_AUDIO_OUT_MIXLEVEL_PADSPK_0DB) /
+                               static_cast<float>(ORBIS_AUDIO_OUT_MIXLEVEL_PADSPK_0DB);
+        ApplyGain(port.output_buffer, port.buffer_frames, port.format_info, mix_gain);
+    }
+    port.impl->Output(port.output_buffer);
+    port.last_output_time =
+        Kernel::sceKernelGetProcessTime(); // moved from sceAudioOutOutput TOOD recheck
+}
+
+// ---- JStars netplay: frame-paced guest audio (jstars/net/audio_gate.h). Never reached offline: det_ring is only
+//      created by a buffer the gate counted, and the gate is only switched on by the netplay link.
+
+// JSTARS_NETPLAY_AUDIO_DUMP=<folder>: the host output of every frame-paced port as 16-bit WAV (listen check).
+static std::shared_ptr<JStars::Net::AudioRing::WavWriter> DetOpenDump(const PortOut& port) {
+    static const std::string dir = [] {
+        const char* v = std::getenv("JSTARS_NETPLAY_AUDIO_DUMP");
+        return std::string(v != nullptr ? v : "");
+    }();
+    if (dir.empty()) {
+        return nullptr;
+    }
+    const char* np = std::getenv("JSTARS_NETPLAY");
+    const std::string role = np != nullptr && std::string_view(np).starts_with("join") ? "join" : "host";
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+    const std::string path = fmt::format("{}/audio_{}_port{:02}_{}.wav", dir, role, port.det_port, ms);
+    auto w = std::make_shared<JStars::Net::AudioRing::WavWriter>();
+    if (!w->Open(path, port.format_info.num_channels, port.sample_rate)) {
+        LOG_ERROR(Lib_AudioOut, "jstars netplay: cannot write the audio dump {}", path);
+        return nullptr;
+    }
+    LOG_INFO(Lib_AudioOut, "jstars netplay: audio dump of port {} -> {}", port.det_port, path);
+    return w;
+}
+
+// Port mutex held: one device period from the host ring.
+static void DetPlayLocked(PortOut& port, std::vector<float>& scratch) {
+    auto& ring = *port.det_ring;
+    const u32 ch = ring.Channels();
+    if (port.output_ready) {
+        // A buffer the stock path left when the gate engaged: it goes in front of the gated ones.
+        if (port.format_info.is_float) {
+            ring.PushFloat(static_cast<const float*>(port.output_buffer), port.buffer_frames);
+        } else {
+            ring.PushS16(static_cast<const s16*>(port.output_buffer), port.buffer_frames);
+        }
+        port.output_ready = false;
+    }
+    scratch.resize(size_t(port.buffer_frames) * ch);
+    ring.Pop(scratch.data(), port.buffer_frames, JStars::Net::AudioGate::PlaybackRate());
+    if (port.det_dump) {
+        port.det_dump->Write(scratch.data(), port.buffer_frames);
+    }
+    if (port.format_info.is_float) {
+        std::memcpy(port.output_buffer, scratch.data(), scratch.size() * sizeof(float));
+    } else {
+        JStars::Net::AudioRing::FloatToS16(scratch.data(), static_cast<s16*>(port.output_buffer),
+                                           scratch.size());
+    }
+    EmitLocked(port);
+    if (!JStars::Net::AudioGate::Global().Engaged() && ring.Fill() == 0) {
+        // Netplay over and the ring played out: back to the stock path.
+        port.det_ring.reset();
+        if (port.det_dump) {
+            port.det_dump->Close();
+            port.det_dump.reset();
+        }
+    }
+}
+
+// A buffer the gate counted (guest thread, port mutex not held).
+static void DetPush(PortOut& port, const void* ptr, JStars::Net::AudioGate::Take take) {
+    using JStars::Net::AudioGate::Take;
+    if (take != Take::Play && take != Take::PlayJoin) {
+        return; // Mute: a re-run frame's audio is consumed but never heard
+    }
+    std::shared_ptr<JStars::Net::AudioRing::Ring> ring;
+    {
+        std::unique_lock lock{port.mutex};
+        if (!port.det_ring) {
+            const u32 latency = JStars::Net::AudioGate::RingLatency();
+            port.det_ring = std::make_shared<JStars::Net::AudioRing::Ring>(
+                port.format_info.num_channels, latency, std::max<u32>(latency * 5, port.buffer_frames * 8));
+            port.det_dump = DetOpenDump(port);
+            LOG_INFO(Lib_AudioOut,
+                     "jstars netplay: port {} audio is frame-paced (host ring {} frames, {} ch)", port.det_port,
+                     latency, port.format_info.num_channels);
+        }
+        ring = port.det_ring;
+    }
+    if (take == Take::PlayJoin) {
+        ring->Join();
+    }
+    if (port.format_info.is_float) {
+        ring->PushFloat(static_cast<const float*>(ptr), port.buffer_frames);
+    } else {
+        ring->PushS16(static_cast<const s16*>(ptr), port.buffer_frames);
+    }
+}
+
 static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_token& stop) {
     {
         const auto thread_name = fmt::format("shadPS4:AudioOutputThread:{}", fmt::ptr(port.get()));
         Common::SetCurrentThreadName(thread_name.c_str());
     }
+    std::vector<float> det_scratch;
 
     Common::AccurateTimer timer(
         std::chrono::nanoseconds(1000000000ULL * port->buffer_frames / port->sample_rate));
@@ -313,22 +428,12 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                 break;
             }
 
-            if (port->output_ready) {
-                ApplyChannelBalance(port->output_buffer, port->buffer_frames, port->format_info,
-                                    port->volume);
-                ApplyMastering(*port);
-                if (port->padspk_mixed_to_main) {
-                    // PADSPK audio mixed with MAIN is attenuated by the mix level.
-                    const float mix_gain =
-                        std::clamp(port->mixLevelPadSpk, 0, ORBIS_AUDIO_OUT_MIXLEVEL_PADSPK_0DB) /
-                        static_cast<float>(ORBIS_AUDIO_OUT_MIXLEVEL_PADSPK_0DB);
-                    ApplyGain(port->output_buffer, port->buffer_frames, port->format_info,
-                              mix_gain);
-                }
-                port->impl->Output(port->output_buffer);
+            if (port->det_ring) [[unlikely]] {
+                // Netplay frame-paced audio: play from the host ring (silence while it is dry).
+                DetPlayLocked(*port, det_scratch);
+            } else if (port->output_ready) {
+                EmitLocked(*port);
                 port->output_ready = false;
-                port->last_output_time =
-                    Kernel::sceKernelGetProcessTime(); // moved from sceAudioOutOutput TOOD recheck
             }
         }
 
@@ -479,6 +584,7 @@ s32 PS4_SYSV_ABI sceAudioOutOpen(UserService::OrbisUserServiceUserId user_id,
         port->buffer_frames = length;
         port->volume.fill(ORBIS_AUDIO_OUT_VOLUME_0DB);
         port->mixLevelPadSpk = ORBIS_AUDIO_OUT_MIXLEVEL_PADSPK_DEFAULT;
+        port->det_port = port_id;
 
         // Set attributes
         port->is_restricted = is_restricted;
@@ -584,6 +690,7 @@ static s32 ClosePort(s32 handle, bool force) {
         port->output_ready = false;
     }
     port->output_cv.notify_all();
+    JStars::Net::AudioGate::Global().ClosePort(port_id); // a writer parked at the frame budget returns
 
     {
         std::unique_lock write_lock{port_table_mutex};
@@ -796,6 +903,22 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
         return ORBIS_AUDIO_OUT_ERROR_NOT_OPENED;
     }
 
+    if (JStars::Net::AudioGate::On()) [[unlikely]] {
+        // Netplay: the buffer waits for the frame budget instead of the real-time output thread.
+        using JStars::Net::AudioGate::Take;
+        const Take take = JStars::Net::AudioGate::Global().Acquire(port_id, port->buffer_frames, ptr != nullptr);
+        if (take == Take::Closed) {
+            return ORBIS_AUDIO_OUT_ERROR_NOT_OPENED;
+        }
+        if (take != Take::Off) {
+            if (ptr == nullptr) {
+                return 0;
+            }
+            DetPush(*port, ptr, take);
+            return static_cast<s32>(port->buffer_frames);
+        }
+    }
+
     s32 samples_sent = 0;
     {
         std::unique_lock lock{port->mutex};
@@ -901,6 +1024,38 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
                 return ORBIS_AUDIO_OUT_ERROR_INVALID_SIZE;
             }
         }
+    }
+
+    if (JStars::Net::AudioGate::On() && JStars::Net::AudioGate::Global().Engaged()) [[unlikely]] {
+        // Netplay frame-paced audio: each port takes its buffer at its own budget (no port lock held while waiting).
+        using JStars::Net::AudioGate::Take;
+        locks.clear();
+        for (u32 i = 0; i < num; i++) {
+            const Take take = JStars::Net::AudioGate::Global().Acquire(ports[i]->det_port, buffer_frames,
+                                                                       param[i].ptr != nullptr);
+            if (take == Take::Closed) {
+                return ORBIS_AUDIO_OUT_ERROR_NOT_OPENED;
+            }
+            if (take != Take::Off) {
+                if (param[i].ptr != nullptr) {
+                    DetPush(*ports[i], param[i].ptr, take);
+                }
+                continue;
+            }
+            // The gate let go meanwhile: the stock hand-over for this port.
+            std::unique_lock lock{ports[i]->mutex};
+            ports[i]->output_waiters++;
+            ports[i]->output_cv.wait(lock, [&] { return !ports[i]->output_ready || ports[i]->closing; });
+            ports[i]->output_waiters--;
+            if (ports[i]->closing) {
+                return ORBIS_AUDIO_OUT_ERROR_NOT_OPENED;
+            }
+            if (param[i].ptr != nullptr) {
+                std::memcpy(ports[i]->output_buffer, param[i].ptr, ports[i]->BufferSize());
+                ports[i]->output_ready = true;
+            }
+        }
+        return buffer_frames;
     }
 
     // Wait for all ports to be ready

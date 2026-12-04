@@ -21,6 +21,8 @@
 #include "jstars/m0/m0.h"
 #include "jstars/overlay/hub_bridge.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/host_effects.h"
+#include "jstars/resim/present_gate.h"
 #include "jstars/resim/resim_link.h"
 #include "jstars/resim/synctest_glue.h"
 #include "jstars/telemetry.h"
@@ -560,6 +562,14 @@ int PS4_SYSV_ABI scePadResetLightBar(s32 handle) {
         LOG_ERROR(Lib_Pad, "Invalid user colour value {} for controller {}, falling back to blue",
                   colour_index, handle);
     }
+    if (JStars::Resim::InResim()) [[unlikely]] {
+        // Re-run frame (resim netplay): the newest light bar request runs when the next first-run frame starts.
+        auto* c = &controller;
+        JStars::Net::HostEffects::Global().Put(
+            JStars::Net::HostEffects::Key(JStars::Net::HostEffects::Kind::LightBar, handle),
+            [c, colour] { c->SetLightBarRGB(colour); });
+        return ORBIS_OK;
+    }
     controller.SetLightBarRGB(colour);
     return ORBIS_OK;
 }
@@ -648,6 +658,15 @@ int PS4_SYSV_ABI scePadSetLightBar(s32 handle, const OrbisPadLightBarParam* pPar
         }
 
         auto& controllers = *Common::Singleton<GameControllers>::Instance();
+        if (JStars::Resim::InResim()) [[unlikely]] {
+            // Re-run frame (resim netplay): held until the next first-run frame (newest request wins).
+            auto* c = &controller;
+            const u8 r = pParam->r, g = pParam->g, b = pParam->b;
+            JStars::Net::HostEffects::Global().Put(
+                JStars::Net::HostEffects::Key(JStars::Net::HostEffects::Kind::LightBar, handle),
+                [c, r, g, b] { c->SetLightBarRGB(r, g, b); });
+            return ORBIS_OK;
+        }
         controller.SetLightBarRGB(pParam->r, pParam->g, pParam->b);
         return ORBIS_OK;
     }
@@ -726,6 +745,15 @@ int PS4_SYSV_ABI scePadSetVibration(s32 handle, const OrbisPadVibrationParam* pP
     if (pParam != nullptr) {
         LOG_DEBUG(Lib_Pad, "scePadSetVibration called handle = {} data = {} , {}", handle,
                   pParam->smallMotor, pParam->largeMotor);
+        if (JStars::Resim::InResim()) [[unlikely]] {
+            // Re-run frame (resim netplay): no rumble twice; the newest request runs at the next first-run frame.
+            auto* c = &controller;
+            const u8 small = pParam->smallMotor, large = pParam->largeMotor;
+            JStars::Net::HostEffects::Global().Put(
+                JStars::Net::HostEffects::Key(JStars::Net::HostEffects::Kind::Vibration, handle),
+                [c, small, large] { c->SetVibration(small, large); });
+            return ORBIS_OK;
+        }
         controller.SetVibration(pParam->smallMotor, pParam->largeMotor);
         return ORBIS_OK;
     }
