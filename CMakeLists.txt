@@ -1331,6 +1331,7 @@ if (ARCHITECTURE STREQUAL "x86_64")
              src/core/cpu_patches.h
              src/core/cpu_math_det.h
              src/core/cpu_math_det_emit.h
+             src/core/cpu_math_det_sweep.h
              src/core/cpu_math_det_tables.inc
              ${FIBER_LIB})
 endif()

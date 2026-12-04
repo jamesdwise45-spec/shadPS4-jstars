@@ -37,6 +37,7 @@
 #include "core/tls.h"
 #include "core/cpu_math_det.h"
 #include "core/cpu_math_det_emit.h"
+#include "core/cpu_math_det_sweep.h"
 #include "cpu_patches.h"
 
 #ifdef _WIN32
@@ -1400,6 +1401,7 @@ static std::atomic<u64> s_reciprocal_trap_hits{0};
 // control-flow decode missed that PatchMissedReciprocals patched (GetReciprocalStatus).
 static std::atomic<u64> s_reciprocal_sites_left_native{0};
 static std::atomic<u64> s_reciprocal_sites_missed_patched{0};
+static std::atomic<u64> s_reciprocal_sweep_rejected{0};
 
 static bool TryContinueInTrampolineTrap(void* ctx, void* code_address) {
     auto* module = GetContainingModule(code_address);
@@ -2333,54 +2335,76 @@ static void LogRdtscPatchSummary(u64 segment_addr, const RdtscPatchStats& stats)
 /// Applies the CPU patches to every function of the segment. If red_zone_protection is true,
 /// the red-zone accesses of those functions are protected as well. If covered_ranges is not
 /// null, it receives the sorted address ranges of the decoded instructions.
-// Reciprocal estimates the control-flow decode of a function did not reach (code behind a jump table it could not
-// bound). Under JSTARS_CPU_MATH_DET they are found by a linear sweep of the function's code bytes (from its start up
-// to the first rip-relative LEA target inside it, where this toolchain puts switch tables; any byte that does not
-// decode ends the sweep) and sent through a UD2 trap into the usual trampoline. The trap writes below rsp, so this is
-// done only in functions that never address their red zone. Returns the sites seen; those not patched stay native
-// and are counted as left native.
+// Reciprocal estimates the control-flow decode of a function did not reach (code behind a switch table it could not
+// bound). Under JSTARS_CPU_MATH_DET they are found by cpu_math_det_sweep.h: a linear sweep of the function's bytes
+// finds candidates, and only a candidate that a control-flow decode from the function's switch-table entries reaches
+// is code. Accepted sites go through a UD2 trap into the usual trampoline; the trap writes below rsp, so only in
+// functions that never address their red zone. Rejected candidates (bytes that merely decode as a reciprocal) are
+// left untouched and counted; accepted ones not patched stay native and are counted as left native.
 static void PatchMissedReciprocals(PatchModule* module, const DecodedFunction& function,
                                    uintptr_t function_start, uintptr_t function_end,
                                    RedZonePatchResult& result) {
-    uintptr_t data_start = function_end;
-    std::vector<DecodedCodeInstruction> missed;
-    bool red_zone = function.uses_red_zone || function.requires_conservative_red_zone_tracking;
-    for (uintptr_t address = function_start; address < data_start;) {
-        const auto decoded = DecodeCodeInstruction(address, data_start);
-        if (decoded.instruction.length == 0) {
-            break;
+    const auto module_offset = [module](uintptr_t address) {
+        return address - reinterpret_cast<uintptr_t>(module->start);
+    };
+    const auto decode = [](uintptr_t address, uintptr_t limit) {
+        CpuMathDet::SweepInsn in;
+        const auto decoded = DecodeCodeInstruction(address, limit);
+        in.length = decoded.instruction.length;
+        if (in.length == 0) {
+            return in;
         }
-        red_zone |= decoded.has_red_zone_operand || decoded.has_unmodeled_red_zone_operand;
+        in.reciprocal = IsReciprocalMnemonic(decoded.instruction.mnemonic);
+        in.red_zone = decoded.has_red_zone_operand || decoded.has_unmodeled_red_zone_operand;
+        const auto category = decoded.instruction.meta.category;
+        if (category == ZYDIS_CATEGORY_COND_BR) {
+            in.kind = CpuMathDet::SweepInsn::Kind::CondBranch;
+            in.target = GetRelativeTarget(decoded);
+        } else if (category == ZYDIS_CATEGORY_UNCOND_BR) {
+            in.target = GetRelativeTarget(decoded);
+            in.kind = in.target != 0 ? CpuMathDet::SweepInsn::Kind::Jump
+                                     : CpuMathDet::SweepInsn::Kind::IndirectJump;
+        } else if (category == ZYDIS_CATEGORY_RET) {
+            in.kind = CpuMathDet::SweepInsn::Kind::Return;
+        } else if (IsControlFlowTerminator(decoded.instruction)) {
+            in.kind = CpuMathDet::SweepInsn::Kind::Stop;
+        }
         if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_LEA &&
             decoded.operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
             decoded.operands[1].mem.base == ZYDIS_REGISTER_RIP) {
-            const auto target = static_cast<uintptr_t>(
-                static_cast<s64>(address + decoded.instruction.length) + decoded.operands[1].mem.disp.value);
-            if (target > address && target < data_start) {
-                data_start = target;
-            }
+            in.rip_lea_target = static_cast<uintptr_t>(static_cast<s64>(address + in.length) +
+                                                       decoded.operands[1].mem.disp.value);
         }
-        if (IsReciprocalMnemonic(decoded.instruction.mnemonic) &&
-            !function.instructions.contains(address) &&
-            address + decoded.instruction.length <= data_start) {
-            // Not inside any instruction the control-flow decode did find.
-            auto next = function.instructions.lower_bound(address);
-            bool overlaps = next != function.instructions.end() &&
-                            next->first < address + decoded.instruction.length;
-            if (next != function.instructions.begin()) {
-                const auto prev = std::prev(next);
-                overlaps |= prev->first + prev->second.instruction.length > address;
-            }
-            if (!overlaps) {
-                missed.push_back(decoded);
-            }
+        return in;
+    };
+    const auto read_s32 = [](uintptr_t address, s32* value) {
+        std::memcpy(value, reinterpret_cast<const void*>(address), sizeof(s32));
+        return true;
+    };
+    const auto known = [&function](uintptr_t address) { return function.instructions.contains(address); };
+    const auto overlaps = [&function](uintptr_t address, u32 length) {
+        auto next = function.instructions.lower_bound(address);
+        bool cut = next != function.instructions.end() && next->first < address + length;
+        if (next != function.instructions.begin()) {
+            const auto prev = std::prev(next);
+            cut |= prev->first + prev->second.instruction.length > address;
         }
-        address += decoded.instruction.length;
-    }
-    for (const auto& decoded : missed) {
-        if (decoded.address + decoded.instruction.length > data_start) {
-            continue; // past a switch table found later in the sweep
+        return cut;
+    };
+    const auto sweep = CpuMathDet::SweepMissedReciprocals(function_start, function_end, decode, read_s32,
+                                                          known, overlaps);
+    const bool red_zone =
+        sweep.red_zone || function.uses_red_zone || function.requires_conservative_red_zone_tracking;
+    for (const auto& site : sweep.sites) {
+        if (!site.accepted) {
+            ++result.reciprocal_sweep_rejected_count;
+            s_reciprocal_sweep_rejected.fetch_add(1, std::memory_order_relaxed);
+            LOG_INFO(Core, "jstars maths: bytes at module +{:#x} decode as a reciprocal estimate but are not "
+                           "reached as code; left untouched",
+                     module_offset(site.address));
+            continue;
         }
+        const auto decoded = DecodeCodeInstruction(site.address, site.address + site.length);
         const PatchInfo* patch = FindMatchingPatch(decoded);
         if (patch == nullptr) {
             continue;
@@ -2394,7 +2418,7 @@ static void PatchMissedReciprocals(PatchModule* module, const DecodedFunction& f
             s_reciprocal_sites_left_native.fetch_add(1, std::memory_order_relaxed);
             LOG_WARNING(Core, "jstars maths: reciprocal estimate at module +{:#x} left native (unreached by the "
                               "decode{})",
-                        decoded.address - reinterpret_cast<uintptr_t>(module->start),
+                        module_offset(decoded.address),
                         red_zone ? ", function uses its red zone" : "");
             continue;
         }
@@ -2431,6 +2455,8 @@ static void PatchMissedReciprocals(PatchModule* module, const DecodedFunction& f
         ++result.reciprocal_patched_count;
         ++result.reciprocal_trapped_count;
         s_reciprocal_sites_missed_patched.fetch_add(1, std::memory_order_relaxed);
+        LOG_INFO(Core, "jstars maths: reciprocal estimate at module +{:#x} found by the sweep, patched through a trap",
+                 module_offset(decoded.address));
     }
 }
 
@@ -2476,11 +2502,13 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
         if (sweep_missed_reciprocals) {
             PatchMissedReciprocals(module, function, function_start, function_end, result);
         }
-        // The full red-zone pass too (jstars): a short reciprocal site it cannot relocate continues
-        // through a UD2 trap where the red zone is not live, as in the selective pass; otherwise it
-        // would keep the host CPU's estimate (21 sites in the CUSA01593 eboot, run 20261204-115906).
+        // The full red-zone pass too (jstars), under JSTARS_CPU_MATH_DET only (offline unchanged): a short
+        // reciprocal site it cannot relocate continues through a UD2 trap where the red zone is not live, as
+        // in the selective pass; otherwise it keeps the host CPU's estimate (21 sites in the CUSA01593 eboot,
+        // run 20261204-115906).
         const bool reciprocal_traps =
-            (rdtsc_only || red_zone_protection) && SelectiveReciprocalPatching() &&
+            (rdtsc_only || (red_zone_protection && ReciprocalPlan().canonical)) &&
+            SelectiveReciprocalPatching() &&
             std::ranges::any_of(function.instructions, [](const auto& entry) {
                 return IsReciprocalMnemonic(entry.second.instruction.mnemonic);
             });
@@ -3523,6 +3551,7 @@ ReciprocalStatus GetReciprocalStatus() {
     st.path_name = CpuMathDet::PathName(plan.path);
     st.sites_left_native = s_reciprocal_sites_left_native.load(std::memory_order_relaxed);
     st.sites_missed_patched = s_reciprocal_sites_missed_patched.load(std::memory_order_relaxed);
+    st.sweep_rejected = s_reciprocal_sweep_rejected.load(std::memory_order_relaxed);
     return st;
 }
 
