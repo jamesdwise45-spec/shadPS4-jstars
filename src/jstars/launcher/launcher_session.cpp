@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <vector>
 
@@ -235,6 +236,18 @@ NetplayProfile TestNetplayDefaults() {
     p.load_sync = 1;
     p.epoch_s = 1764800000;
     return p;
+}
+
+int WindowOverride(const char* env, int profile_window) {
+    if (env == nullptr || *env == '\0') {
+        return profile_window;
+    }
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env) {
+        return profile_window;
+    }
+    return static_cast<int>(std::clamp<long>(v, 0, 24));
 }
 
 std::vector<std::pair<std::string, std::string>> NetplayEnv(const NetplayProfile& p) {
