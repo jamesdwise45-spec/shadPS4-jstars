@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Generated from tools/assets/hub_layout.json by tools/assets/Test-HubArtCpp.ps1 -UpdateLayout.
+// Do not edit by hand: change hub_layout.json and regenerate.
+
+#pragma once
+
+#include <string_view>
+
+namespace JStars::Assets {
+
+inline constexpr std::string_view kHubLayoutJson =
+    "{\n"
+    " \"version\": 1,\n"
+    " \"comment\": \"J-Stars Online hub layout, in a 1920x1080 design space. Read by the overlay painter (hub_painter.cpp) and by hub_preview.py. Rects are [x, y, w, h]; text y values are the vertical middle of capital letters. Colours are #RRGGBB or #RRGGBBAA. art_scale: the game's menu art is drawn for 1280x720, so 1.5 keeps it at its own pixel size.\",\n"
+    " \"art_scale\": 1.5,\n"
+    " \"anim\": {\n"
+    "  \"fade_in_ms\": 200,\n"
+    "  \"slide_ms\": 180,\n"
+    "  \"slide_px\": 70,\n"
+    "  \"pulse_hz\": 1.3,\n"
+    "  \"pulse_min\": 0.7,\n"
+    "  \"arrow_bob_px\": 7,\n"
+    "  \"dialog_ms\": 160,\n"
+    "  \"spinner_rps\": 0.8,\n"
+    "  \"caret_hz\": 1.0\n"
+    " },\n"
+    " \"styles\": {\n"
+    "  \"title\": {\"size\": 74, \"fill\": \"#FFE419\", \"fill2\": \"#FF8A00\", \"outline\": \"#1C1000\", \"outline_px\": 4.5, \"bold\": 2.5, \"italic\": 0.24, \"shadow\": \"#000000B0\", \"shadow_off\": [4, 5]},\n"
+    "  \"status\": {\"size\": 30, \"fill\": \"#E8E8E8\", \"outline\": \"#000000\", \"outline_px\": 2, \"bold\": 0.5, \"italic\": 0.0},\n"
+    "  \"tab\": {\"size\": 40, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 3, \"bold\": 1.8, \"italic\": 0.22},\n"
+    "  \"tab_on\": {\"size\": 40, \"fill\": \"#141414\", \"outline\": \"#FFFFFF\", \"outline_px\": 2.5, \"bold\": 1.8, \"italic\": 0.22},\n"
+    "  \"tab_off\": {\"size\": 40, \"fill\": \"#7A7A7A\", \"outline\": \"#000000\", \"outline_px\": 3, \"bold\": 1.8, \"italic\": 0.22},\n"
+    "  \"row\": {\"size\": 42, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 3.5, \"bold\": 2.0, \"italic\": 0.22},\n"
+    "  \"row_on\": {\"size\": 42, \"fill\": \"#141414\", \"outline\": \"#FFFFFF\", \"outline_px\": 3, \"bold\": 2.0, \"italic\": 0.22},\n"
+    "  \"row_off\": {\"size\": 42, \"fill\": \"#808080\", \"outline\": \"#000000\", \"outline_px\": 3.5, \"bold\": 2.0, \"italic\": 0.22},\n"
+    "  \"value\": {\"size\": 36, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 2.5, \"bold\": 0.8, \"italic\": 0.0},\n"
+    "  \"value_off\": {\"size\": 36, \"fill\": \"#8C8C8C\", \"outline\": \"#000000\", \"outline_px\": 2.5, \"bold\": 0.8, \"italic\": 0.0},\n"
+    "  \"tile\": {\"size\": 54, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 4, \"bold\": 2.4, \"italic\": 0.22},\n"
+    "  \"tile_on\": {\"size\": 54, \"fill\": \"#141414\", \"outline\": \"#FFFFFF\", \"outline_px\": 3.5, \"bold\": 2.4, \"italic\": 0.22},\n"
+    "  \"tile_off\": {\"size\": 54, \"fill\": \"#7C7C7C\", \"outline\": \"#000000\", \"outline_px\": 4, \"bold\": 2.4, \"italic\": 0.22},\n"
+    "  \"tile_note\": {\"size\": 30, \"fill\": \"#B4B4B4\", \"outline\": \"#000000\", \"outline_px\": 2.5, \"bold\": 0.6, \"italic\": 0.0},\n"
+    "  \"body\": {\"size\": 38, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 2.5, \"bold\": 0.6, \"italic\": 0.0, \"shadow\": \"#00000090\", \"shadow_off\": [2, 3]},\n"
+    "  \"help\": {\"size\": 36, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 2.2, \"bold\": 0.5, \"italic\": 0.0},\n"
+    "  \"notice\": {\"size\": 36, \"fill\": \"#FFE14A\", \"outline\": \"#000000\", \"outline_px\": 2.5, \"bold\": 0.8, \"italic\": 0.0},\n"
+    "  \"guide\": {\"size\": 36, \"fill\": \"#101010\", \"outline\": \"#FFFFFF\", \"outline_px\": 2.5, \"bold\": 1.0, \"italic\": 0.0},\n"
+    "  \"dlg_title\": {\"size\": 46, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 3, \"bold\": 1.6, \"italic\": 0.2},\n"
+    "  \"dlg_body\": {\"size\": 36, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 2, \"bold\": 0.5, \"italic\": 0.0, \"shadow\": \"#00000090\", \"shadow_off\": [2, 3]},\n"
+    "  \"btn\": {\"size\": 38, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 2.5, \"bold\": 0.8, \"italic\": 0.0},\n"
+    "  \"btn_on\": {\"size\": 38, \"fill\": \"#141414\", \"outline\": \"#FFFFFF00\", \"outline_px\": 0, \"bold\": 0.8, \"italic\": 0.0},\n"
+    "  \"key\": {\"size\": 38, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 2.5, \"bold\": 1.0, \"italic\": 0.0},\n"
+    "  \"key_on\": {\"size\": 38, \"fill\": \"#141414\", \"outline\": \"#FFFFFF00\", \"outline_px\": 0, \"bold\": 1.0, \"italic\": 0.0},\n"
+    "  \"key_off\": {\"size\": 38, \"fill\": \"#6A6A6A\", \"outline\": \"#000000\", \"outline_px\": 2.5, \"bold\": 1.0, \"italic\": 0.0},\n"
+    "  \"code\": {\"size\": 84, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 4, \"bold\": 2.0, \"italic\": 0.0, \"shadow\": \"#000000A0\", \"shadow_off\": [3, 4]},\n"
+    "  \"status_line\": {\"size\": 30, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 2.2, \"bold\": 0.6, \"italic\": 0.0},\n"
+    "  \"status_warn\": {\"size\": 30, \"fill\": \"#FFD23A\", \"outline\": \"#000000\", \"outline_px\": 2.2, \"bold\": 0.8, \"italic\": 0.0},\n"
+    "  \"field\": {\"size\": 42, \"fill\": \"#FFFFFF\", \"outline\": \"#000000\", \"outline_px\": 3, \"bold\": 1.0, \"italic\": 0.0}\n"
+    " },\n"
+    " \"background\": {\"map_tint\": \"#8A96B0FF\", \"grid_tint\": \"#FFFFFF38\", \"vignette_tint\": \"#000000D0\", \"vignette_h\": 150},\n"
+    " \"title\": {\"bar\": [0, 38, 980, 122], \"text_x\": 92, \"text_y\": 99, \"status_x\": 1850, \"status_y\": 100},\n"
+    " \"tabs\": {\"y\": 176, \"h\": 70, \"w\": 330, \"overlap\": 30, \"text_dy\": -2, \"l1\": [104, 180, 62, 62], \"r1\": [1754, 180, 62, 62], \"inactive_tint\": \"#FFFFFFE8\"},\n"
+    " \"subtabs\": {\"y\": 258, \"h\": 56, \"w\": 300, \"overlap\": 26, \"text_dy\": -2, \"style_scale\": 0.82},\n"
+    " \"content\": {\"top\": 330, \"top_sub\": 392, \"top_body\": 300},\n"
+    " \"list\": {\"x\": 300, \"w\": 1320, \"row_h\": 60, \"gap\": 10, \"label_x\": 78, \"value_x\": 780, \"arrow\": [-64, 0, 45, 52], \"plate_layers\": 2, \"panel\": \"panel\", \"panel_pad\": [64, 74, 64, 34], \"off_tint\": \"#FFFFFF90\", \"focus_natural\": true},\n"
+    " \"tiles\": {\"x\": 280, \"y\": 316, \"w\": 660, \"h\": 236, \"gap_x\": 40, \"gap_y\": 34, \"label_dy\": 10, \"note_dy\": 58, \"focus_band_h\": 76, \"off_tint\": \"#9A9A9AE0\"},\n"
+    " \"body\": {\"panel\": [300, 300, 1320, 210], \"pad\": 60, \"line\": 1.25, \"rows_gap\": 36},\n"
+    " \"help_band\": {\"rect\": [0, 868, 1920, 90], \"tint\": \"#000000D8\", \"text_x\": 300, \"text_y\": 913},\n"
+    " \"guide\": {\"rect\": [150, 976, 1620, 60], \"x\": 214, \"icon\": 54, \"icon_gap\": 10, \"item_gap\": 44, \"text_dy\": -1,\n"
+    "  \"labels\": {\"confirm\": \"Confirm\", \"back\": \"Back\", \"tab\": \"Change tab\", \"change\": \"Change\", \"help\": \"Help\", \"type\": \"Enter\", \"delete\": \"Delete\", \"space\": \"Space\", \"keys\": \"Change keys\", \"cancel\": \"Cancel\", \"close\": \"Close\", \"copy\": \"Copy code\"}},\n"
+    " \"dialog\": {\"rect\": [360, 290, 1200, 480], \"dim\": \"#000000A0\", \"title_y\": 84, \"body_y\": 168, \"body_w\": 940, \"line\": 1.25, \"halftone\": \"#FFFFFF30\",\n"
+    "  \"buttons_y\": 426, \"button\": [300, 66], \"button_gap\": 40},\n"
+    " \"busy\": {\"rect\": [585, 430, 750, 190], \"spinner\": 96, \"spinner_x\": 122, \"text_x\": 200},\n"
+    " \"netplay\": {\"code_panel\": [360, 330, 1200, 380], \"code_label_y\": 40, \"code_field\": [150, 120, 900, 110], \"detail_y\": 300,\n"
+    "  \"labels\": {\"host_title\": \"Host a Match\", \"join_title\": \"Join a Match\", \"join_prompt\": \"Enter your friend's join code\",\n"
+    "   \"connecting_title\": \"Connecting\", \"failed_title\": \"Couldn't connect\", \"ended_title\": \"Match ended\",\n"
+    "   \"desync_title\": \"Match stopped\", \"code_label\": \"Your join code\", \"copied\": \"Join code copied. Send it to your friend.\",\n"
+    "   \"bundle\": \"A support bundle was saved to:\", \"ms\": \"ms\", \"delay\": \"Delay\"}},\n"
+    " \"status\": {\"rect\": [1330, 20, 570, 54], \"ping\": [44, 7, 80, 40], \"text_x\": 140, \"text_dy\": 0, \"gap\": 26,\n"
+    "  \"ping_slots\": [[12, 16, 5, 10], [19, 14, 5, 12], [26, 12, 5, 14], [33, 10, 5, 16], [40, 6, 4, 20]], \"bar_uv\": [5, 4, 11, 28]},\n"
+    " \"keyboard\": {\"rect\": [210, 192, 1500, 664], \"title_y\": 40, \"field\": [80, 98, 1340, 68], \"field_text_x\": 34, \"count_x\": 1310,\n"
+    "  \"pages_y\": 194, \"page_w\": 250, \"page_h\": 50, \"page_overlap\": 20,\n"
+    "  \"keys_y\": 262, \"key\": [92, 56], \"key_gap\": [8, 8], \"special_w\": 300, \"special_gap\": 16}\n"
+    "}\n";
+
+} // namespace JStars::Assets
