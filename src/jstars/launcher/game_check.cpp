@@ -14,10 +14,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// The v1.02 eboot.bin this build is tested against (SHA-256 of the decrypted, unpacked file).
-constexpr std::array<std::string_view, 1> kKnownEboots{
-};
-
 std::uint32_t U32(std::span<const std::uint8_t> b, size_t o) {
     return static_cast<std::uint32_t>(b[o]) | (static_cast<std::uint32_t>(b[o + 1]) << 8) |
            (static_cast<std::uint32_t>(b[o + 2]) << 16) | (static_cast<std::uint32_t>(b[o + 3]) << 24);
@@ -161,9 +157,6 @@ std::string FileSha256(const fs::path& file) {
 
 GameCheck CheckGame(const fs::path& dir, std::span<const std::string_view> known) {
     GameCheck r;
-    if (known.empty()) {
-        known = kKnownEboots;
-    }
     if (dir.empty() || !Exists(dir)) {
         r.problems.push_back("That folder does not exist.");
         return r;
@@ -226,14 +219,9 @@ GameCheck CheckGame(const fs::path& dir, std::span<const std::string_view> known
     }
     if (Exists(eboot)) {
         r.eboot_sha256 = FileSha256(eboot);
+        // Only the caller's list (none by default): the game is identified by TITLE_ID and APP_VER.
         for (const auto k : known) {
             r.eboot_known = r.eboot_known || r.eboot_sha256 == k;
-        }
-        if (!r.eboot_known) {
-            r.warnings.push_back(
-                "eboot.bin is not the one this build was tested with (a different dump tool or a "
-                "still-encrypted file). It may work; if the game does not start, make a support "
-                "bundle.");
         }
     }
     r.ok = r.problems.empty();

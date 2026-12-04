@@ -348,8 +348,7 @@ DoctorLine CheckGameFiles(const std::string& dir_utf8) {
         }
         d.text = t.empty() ? "The game folder can't be used." : t;
     } else {
-        d.text = c.title_id + " version " + c.app_ver +
-                 (c.eboot_known ? ", eboot.bin matches the known copy." : ", but eboot.bin is not the known copy.");
+        d.text = c.title_id + " version " + c.app_ver + ".";
         for (const auto& w : c.warnings) {
             d.text += " " + w;
         }
