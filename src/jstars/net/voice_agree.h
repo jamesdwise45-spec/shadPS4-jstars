@@ -48,7 +48,7 @@ public:
     void OnFrameUnknown(int64_t frame);
 
     struct Stats {
-        uint64_t ends_seen = 0, ends_released = 0, timeouts = 0, rewinds = 0, masked_reads = 0;
+        uint64_t ends_seen = 0, ends_released = 0, timeouts = 0, rewinds = 0, masked_reads = 0, cancelled = 0;
         int64_t max_wait = 0; // frames between seeing an end and its release (max)
     };
     const Stats& GetStats() const {
@@ -66,6 +66,7 @@ private:
         uint8_t sum_after;
         int64_t seen_frame;
         int64_t released = -1;
+        bool cancelled = false; // taken back (active again before release)
     };
     struct Track {
         bool seen_active = false;

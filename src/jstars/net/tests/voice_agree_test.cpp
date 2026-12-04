@@ -159,5 +159,25 @@ int main(int argc, char** argv) {
         CHECK(at > 100 + Voice::Agree::kTimeoutFrames, "released by the timeout (frame %lld)", (long long)at);
     }
 
+    { // a short gap between two lines that only copy 0's polls catch: taken back, no timeout, later ends agree
+        const uint64_t g = 31, v = 32;
+        Voice::Agree a0, a1;
+        auto r0 = [=](uint64_t id, int64_t f) {
+            if (id == g) return f < 10 ? 0u : (f == 60 ? 3u : 2u); // gap seen on frame 60 only
+            return Line(f, 5, 100);
+        };
+        auto r1 = [=](uint64_t id, int64_t f) {
+            if (id == g) return f < 10 ? 0u : 2u;
+            return Line(f, 5, 101);
+        };
+        const auto r = Run(300, 2, {g, v}, r0, r1, &a0, &a1);
+        CHECK(SameView(r), "gap seen by one copy only: same view on both copies");
+        CHECK(a0.GetStats().timeouts == 0, "no timeout (%llu)", (unsigned long long)a0.GetStats().timeouts);
+        CHECK(a0.GetStats().cancelled == 1, "the gap end was taken back (%llu)",
+              (unsigned long long)a0.GetStats().cancelled);
+        const int64_t at = FirstFrame(r, 0, v, 3);
+        CHECK(at >= 103 && at <= 106, "the next line's end agreed on time (frame %lld)", (long long)at);
+    }
+
     return Check::Finish("voice_agree_test");
 }

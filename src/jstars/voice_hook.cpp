@@ -137,8 +137,8 @@ void LogStats() {
     const auto& st = Global().GetStats();
     LOG_INFO(Lib_Pad,
              "jstars voice: {} line ends seen, {} released by agreement (longest wait {} frames), {} timeouts, "
-             "{} rewinds, {} reads answered with the previous status",
-             st.ends_seen, st.ends_released, st.max_wait, st.timeouts, st.rewinds, st.masked_reads);
+             "{} taken back (active again first), {} rewinds, {} reads answered with the previous status",
+             st.ends_seen, st.ends_released, st.max_wait, st.timeouts, st.cancelled, st.rewinds, st.masked_reads);
 }
 
 } // namespace JStars::Net::Voice

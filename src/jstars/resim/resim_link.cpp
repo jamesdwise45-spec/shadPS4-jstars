@@ -460,11 +460,22 @@ void ScoreOwnFrame(State& s, Netcore::Frame f) {
     if (a.frame != f || b.frame != f + 1) {
         return;
     }
+    // Credited only when the other player gives no input at all (no stick, no button): its own
+    // attacks and dashes then cannot show up as movement under this player's stick. "No stick" is
+    // the baseline with no input from either player.
     const bool h0 = StickHeld(a.inputs[0]), h1 = StickHeld(a.inputs[1]);
-    if (h0 && h1) {
+    const bool idle0 = !h0 && a.inputs[0].buttons == 0, idle1 = !h1 && a.inputs[1].buttons == 0;
+    int p = -1;
+    if (h0 && idle1) {
+        p = 0;
+    } else if (h1 && idle0) {
+        p = 1;
+    } else if (idle0 && idle1) {
+        p = 2;
+    }
+    if (p < 0) {
         return;
     }
-    const int p = h0 ? 0 : (h1 ? 1 : 2);
     ++s.solo_frames[size_t(p)];
     for (int i = 0; i < kFighters; ++i) {
         if ((a.valid & b.valid & (1u << i)) == 0) {

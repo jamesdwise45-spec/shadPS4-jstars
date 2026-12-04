@@ -20,6 +20,21 @@ uint8_t Agree::Hash(uint64_t id, uint32_t status) {
 uint32_t Agree::OnStatus(uint64_t id, uint32_t real) {
     Track& t = track_[id];
     if (!Terminal(real)) {
+        // Active again (the game played a new line). An end of this player that was never released
+        // is taken back out of the running sum: the other PC may never have seen it (a short gap
+        // between two lines that its polls missed), and it would block every later agreement.
+        for (const size_t i : t.ends) {
+            End& e = ends_[i];
+            if (e.released < 0 && !e.cancelled) {
+                const uint8_t h = Hash(e.id, e.status);
+                sum_ = uint8_t(sum_ - h);
+                for (size_t k = i + 1; k < ends_.size(); ++k) {
+                    ends_[k].sum_after = uint8_t(ends_[k].sum_after - h);
+                }
+                e.cancelled = true;
+                ++stats_.cancelled;
+            }
+        }
         t.seen_active = true;
         t.active = real;
         t.ends.clear();
@@ -40,7 +55,7 @@ uint32_t Agree::OnStatus(uint64_t id, uint32_t real) {
     const uint32_t newest = t.ends.empty() ? t.active : ends_[t.ends.back()].status;
     if (real != newest) {
         sum_ = uint8_t(sum_ + Hash(id, real));
-        ends_.push_back({id, real, sum_, frame_, -1});
+        ends_.push_back({id, real, sum_, frame_, -1, false});
         t.ends.push_back(ends_.size() - 1);
         ++stats_.ends_seen;
     }
@@ -85,14 +100,21 @@ void Agree::OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me) {
         // nothing new; else release up to the first unreleased end whose sum is x0 (the first, so a
         // newer end whose sum happens to repeat an older value is not taken early).
         size_t open = first_open_;
-        while (open < ends_.size() && ends_[open].released >= 0) {
+        while (open < ends_.size() && (ends_[open].released >= 0 || ends_[open].cancelled)) {
             ++open;
         }
-        const uint8_t agreed = open == 0 ? 0 : uint8_t(ends_[open - 1].sum_after - base_local_);
+        size_t last_real = open;
+        while (last_real > 0 && ends_[last_real - 1].cancelled) {
+            --last_real;
+        }
+        const uint8_t agreed = last_real == 0 ? 0 : uint8_t(ends_[last_real - 1].sum_after - base_local_);
         if (agreed != x0) {
             for (size_t i = open; i < ends_.size(); ++i) {
-                if (uint8_t(ends_[i].sum_after - base_local_) == x0) {
+                if (!ends_[i].cancelled && uint8_t(ends_[i].sum_after - base_local_) == x0) {
                     for (size_t k = open; k <= i; ++k) {
+                        if (ends_[k].cancelled || ends_[k].released >= 0) {
+                            continue;
+                        }
                         ends_[k].released = frame;
                         ++stats_.ends_released;
                         stats_.max_wait = std::max(stats_.max_wait, frame - ends_[k].seen_frame);
@@ -109,7 +131,7 @@ void Agree::OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me) {
     }
     if (frame - mismatch_since_ >= kTimeoutFrames) {
         for (End& e : ends_) {
-            if (e.released < 0) {
+            if (e.released < 0 && !e.cancelled) {
                 e.released = frame;
                 ++stats_.ends_released;
             }
@@ -125,8 +147,9 @@ void Agree::OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me) {
 
 void Agree::AdvanceOpen() {
     // Ends released more than kKeepFrames ago cannot be un-released by a rewind: skip them.
-    while (first_open_ < ends_.size() && ends_[first_open_].released >= 0 &&
-           ends_[first_open_].released + kKeepFrames < frame_) {
+    while (first_open_ < ends_.size() &&
+           (ends_[first_open_].cancelled ||
+            (ends_[first_open_].released >= 0 && ends_[first_open_].released + kKeepFrames < frame_))) {
         ++first_open_;
     }
 }
