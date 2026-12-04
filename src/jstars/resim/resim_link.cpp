@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -101,6 +102,31 @@ struct Options {
     // has not changed for this many first runs (the fight ended or paused; in 2P the battle object
     // outlives the fight, so the gate items alone never say so), and starts only while it runs.
     u64 clock_stop = 60;
+    // JSTARS_NETPLAY_RESIM_DIRTY=0: every save/load compares the whole region set (no dirty-page hint).
+    bool dirty = true;
+    // JSTARS_NETPLAY_RESIM_VERIFY=<n>: every n-th hinted save/load runs the full detection and counts what
+    // the hint missed (must stay 0). 0 = never.
+    u32 verify = 60;
+    // JSTARS_NETPLAY_RESIM_SETTLE_FAST=0: settled saves always pay the full settle pause.
+    bool settle_fast = true;
+    // JSTARS_NETPLAY_RESIM_SIM_MS / _BUDGET_MS: start value of the re-run frame cost fed to the delay policy
+    // (replaced by the measured one) and the re-run time affordable per 33.3 ms tick.
+    double sim_ms = 8.0;
+    double budget_ms = 18.0;
+};
+
+// Sum / max / count of one cost, reset at every stats line.
+struct Cost {
+    double sum = 0, max = 0;
+    u64 n = 0;
+    void Add(double v) {
+        sum += v;
+        max = std::max(max, v);
+        ++n;
+    }
+    double Avg() const {
+        return n ? sum / double(n) : 0.0;
+    }
 };
 
 struct State {
@@ -150,7 +176,26 @@ struct State {
     int timer_item = -1;
     u64 timer_hash = 0;
     u64 timer_still = ~u64{0};
+
+    // CPU regions: dirty-page hint (write protection through the shared arbiter)
+    std::unique_ptr<Snapshot::RegionDirtyTracker> dirty;
+    // per-frame costs (ms) since the last stats line
+    Cost c_save, c_save_park, c_save_engine, c_load, c_load_park, c_load_engine, c_rerun;
+    u64 full_saves = 0, hinted_pages = 0, hinted_ops = 0, seen_saves = 0, seen_loads = 0;
+    // measured re-run frame cost fed to the delay policy
+    std::chrono::steady_clock::time_point last_run_t{};
+    bool last_run_timed = false;
+    double rerun_ewma = 0;
+    u64 rerun_samples = 0;
+    double cost_sent = 0;
 };
+
+// Guest map / unmap / mprotect count: the dirty tracker re-arms (full save) when it moves.
+u64 MappingGeneration(void*) {
+    const Park::EventCounts e = Park::Events();
+    using K = Park::KEvent;
+    return e.n[size_t(K::Map)] + e.n[size_t(K::Unmap)] + e.n[size_t(K::Protect)];
+}
 
 State& Get() {
     static State s;
@@ -170,6 +215,17 @@ Options ParseOptions() {
     o.settle = !EnvOff("JSTARS_NETPLAY_RESIM_SETTLE");
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_CLOCK_STOP"); v != nullptr && *v != '\0') {
         o.clock_stop = std::strtoull(v, nullptr, 10);
+    }
+    o.dirty = !EnvOff("JSTARS_NETPLAY_RESIM_DIRTY");
+    o.settle_fast = !EnvOff("JSTARS_NETPLAY_RESIM_SETTLE_FAST");
+    if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_VERIFY"); v != nullptr && *v != '\0') {
+        o.verify = static_cast<u32>(std::strtoul(v, nullptr, 10));
+    }
+    if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_SIM_MS"); v != nullptr && *v != '\0') {
+        o.sim_ms = std::clamp(std::strtod(v, nullptr), 0.5, 33.0);
+    }
+    if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_BUDGET_MS"); v != nullptr && *v != '\0') {
+        o.budget_ms = std::clamp(std::strtod(v, nullptr), 1.0, 30.0);
     }
     return o;
 }
@@ -391,6 +447,28 @@ bool Configure(State& s, u64 boundary_rsp) {
         cfg.park_timeout_us = s.opt.park_ms * 1000;
         s.snap.SetBoundaryWorker(Park::SelfId());
     }
+    cfg.settle_fast = s.opt.settle_fast;
+    // Dirty-page hint: needs the guest arbiter (shared with the GPU page manager and the GPU-mapped
+    // journal) and parking (guest mapping changes are counted only then).
+    const char* dirty_off = nullptr;
+    if (!s.opt.dirty) {
+        dirty_off = "off (JSTARS_NETPLAY_RESIM_DIRTY=0)";
+    } else if (!s.opt.park) {
+        dirty_off = "off (needs parking)";
+    } else if (Snapshot::ActiveGuestArbiter() == nullptr) {
+        dirty_off = "off (no guest arbiter)";
+    }
+    if (dirty_off == nullptr) {
+        if (!s.dirty) {
+            s.dirty = std::make_unique<Snapshot::RegionDirtyTracker>(*Snapshot::ActiveGuestArbiter());
+            s.dirty->SetGeneration(&MappingGeneration, nullptr);
+            s.dirty->SetVerifyEvery(s.opt.verify);
+            Snapshot::SetGuestCpuTracker(s.dirty.get());
+        }
+        s.snap.SetDirtyTracker(s.dirty.get());
+    } else {
+        s.snap.SetDirtyTracker(nullptr);
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const Status st = s.snap.Configure(s.regions, cfg);
     if (st != Status::Ok) {
@@ -413,10 +491,13 @@ bool Configure(State& s, u64 boundary_rsp) {
     ++s.configs;
     LOG_INFO(Lib_Pad,
              "jstars resim: configured at boundary {}: {} regions, {} MiB, main stack {:#x}-{:#x}; GPU-mapped {} "
-             "({} ranges, {} MiB, per-frame journal); parking {}; ring {} frames; {:.1f} ms",
+             "({} ranges, {} MiB, per-frame journal); parking {}; ring {} frames; dirty-page hint {} ({} pages, "
+             "verify every {}); settle fast path {}; {:.1f} ms",
              s.boundaries, s.regions.Regions().size(), s.regions.IncludedBytes() >> 20, boundary_rsp,
              rl.main_stack_top, s.opt.gpu ? "rewound" : "NOT rewound", s.gpu_ranges.size(),
              s.gpu_range_bytes >> 20, s.opt.park ? "on" : "OFF", cfg.engine.max_frames,
+             dirty_off != nullptr ? dirty_off : "on", s.dirty ? s.dirty->Stats().tracked_pages : 0, s.opt.verify,
+             s.opt.settle_fast ? "on" : "OFF",
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return true;
 }
@@ -536,6 +617,29 @@ void LogStats(State& s, bool force) {
                  s.settled_saves, s.unsettled_saves, s.stack_copies, s.stack_bytes >> 10, s.stacks_restored,
                  s.gpu_restored, s.gpu_skipped_other,
                  s.gpu_peak, s.gpu_idle_timeouts, s.configs, s.drains, s.reader_fixups);
+        const auto* dt = s.dirty ? &s.dirty->Stats() : nullptr;
+        LOG_INFO(Lib_Pad,
+                 "jstars resim: costs (ms, avg/max): save {:.2f}/{:.2f} ({} saves, {} full; park+settle "
+                 "{:.2f}/{:.2f}, compare+copy {:.2f}/{:.2f}); load {:.2f}/{:.2f} ({} loads; park {:.2f}/{:.2f}, "
+                 "restore {:.2f}/{:.2f}); re-run frame {:.2f}/{:.2f} ({} frames), delay policy uses {:.2f}; settle "
+                 "fast {} / full {}; dirty hint {}: {:.0f} pages per hinted op, {} faults, {} re-arms ({} after "
+                 "mapping changes), {} verified, {} MISSED chunks, {} backing writes",
+                 s.c_save.Avg(), s.c_save.max, s.c_save.n, s.full_saves, s.c_save_park.Avg(), s.c_save_park.max,
+                 s.c_save_engine.Avg(), s.c_save_engine.max, s.c_load.Avg(), s.c_load.max, s.c_load.n,
+                 s.c_load_park.Avg(), s.c_load_park.max, s.c_load_engine.Avg(), s.c_load_engine.max,
+                 s.c_rerun.Avg(), s.c_rerun.max, s.c_rerun.n, s.cost_sent, s.snap.Workers().FastSettles(),
+                 s.snap.Workers().FullSettles(), s.snap.DirtyTracker() ? "on" : "off",
+                 s.hinted_ops ? double(s.hinted_pages) / double(s.hinted_ops) : 0.0,
+                 s.dirty ? s.dirty->Faults() : 0, dt ? dt->arms : 0, dt ? dt->gen_changes : 0,
+                 dt ? dt->verified_ops : 0, dt ? dt->missed_chunks : 0, dt ? dt->marked_backing : 0);
+        if (dt != nullptr && dt->missed_chunks != 0) {
+            LOG_ERROR(Lib_Pad,
+                      "jstars resim: the dirty-page hint missed {} changed chunks (the verified saves caught them); "
+                      "rerun with JSTARS_NETPLAY_RESIM_DIRTY=0 and report this log",
+                      dt->missed_chunks);
+        }
+        s.c_save = s.c_save_park = s.c_save_engine = s.c_load = s.c_load_park = s.c_load_engine = s.c_rerun = {};
+        s.full_saves = s.hinted_pages = s.hinted_ops = 0;
         LOG_INFO(Lib_Pad,
                  "jstars resim: ownership (final frames with one stick held): player 1 alone {} frames moved "
                  "{}; player 2 alone {} frames moved {}; no stick {} frames moved {}",
@@ -609,6 +713,9 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             if (s.gpu) {
                 s.gpu->Disarm();
             }
+            if (s.dirty) {
+                s.dirty->Disarm(); // no saves in lockstep: stop the write faults
+            }
             s.side.clear();
             s.phase = Phase::Lockstep;
             s.next_try = s.boundaries + 60;
@@ -620,6 +727,57 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
     default:
         return;
     }
+}
+
+// The save / load the driver just ran (if any): their cost parts.
+void RecordCosts(State& s) {
+    const auto& c = s.snap.Stats();
+    if (c.saves != s.seen_saves) {
+        s.seen_saves = c.saves;
+        const auto& t = s.snap.LastSaveTiming();
+        s.c_save.Add(t.total_ms);
+        s.c_save_park.Add(t.park_ms);
+        s.c_save_engine.Add(t.prep_ms + t.engine_ms);
+        if (t.full) {
+            ++s.full_saves;
+        } else {
+            ++s.hinted_ops;
+            s.hinted_pages += t.hint_pages;
+        }
+    }
+    if (c.loads != s.seen_loads) {
+        s.seen_loads = c.loads;
+        const auto& t = s.snap.LastLoadTiming();
+        s.c_load.Add(t.total_ms);
+        s.c_load_park.Add(t.park_ms);
+        s.c_load_engine.Add(t.prep_ms + t.engine_ms);
+        if (!t.full) {
+            ++s.hinted_ops;
+            s.hinted_pages += t.hint_pages;
+        }
+    }
+}
+
+// A frame is about to run. The time since the previous Run, when that one was a re-run and nothing
+// waited for the network in between, is one re-run frame's cost on this PC (the guest frame with
+// GPU work, flips and vblank waits skipped, plus the boundary and its save if any). Its average
+// replaces the delay policy's estimate.
+void TimeRun(State& s, bool resim, bool waited) {
+    const auto now = std::chrono::steady_clock::now();
+    if (s.last_run_timed && !waited && s.phase == Phase::Resim) {
+        const double ms = std::chrono::duration<double, std::milli>(now - s.last_run_t).count();
+        if (ms > 0 && ms < 100) {
+            s.c_rerun.Add(ms);
+            s.rerun_ewma = s.rerun_samples == 0 ? ms : s.rerun_ewma + 0.05 * (ms - s.rerun_ewma);
+            ++s.rerun_samples;
+            if (s.rerun_samples >= 20 && std::abs(s.rerun_ewma - s.cost_sent) > 0.5) {
+                s.cost_sent = std::clamp(s.rerun_ewma, 0.5, 33.0);
+                Net::GameLink::SetResimCost(s.cost_sent, 0);
+            }
+        }
+    }
+    s.last_run_t = now;
+    s.last_run_timed = resim;
 }
 
 // Runs after the real pad read, on every read of every thread.
@@ -714,8 +872,10 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
     };
     for (;;) {
         const Driver::Result r = s.driver->Boundary(f, Net::GameLink::LocalInput());
+        RecordCosts(s);
         switch (r.kind) {
         case Driver::Kind::Run: {
+            TimeRun(s, r.resim, waited);
             Net::GameLink::OnResimRun(r.frame, r.resim, s.phase != Phase::Lockstep);
             const bool rewound = r.resim && s.last_run != Netcore::kNoFrame && r.frame <= s.last_run;
             const Netcore::Frame was_at = s.last_run;
@@ -775,6 +935,9 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                             Park::Describe(off), now.call_site, now.rsp);
             }
             LogStats(s, true);
+            if (s.dirty) {
+                s.dirty->Disarm();
+            }
             s.phase = Phase::Off;
             pause_script();
             return;
@@ -813,6 +976,9 @@ void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) 
     }
     const int n = JStars::Resim::RegisterPadImports(sym, fns, &Hook, &s);
     Net::GameLink::AttachResim();
+    // Delay policy inputs until the first re-run frames are measured.
+    s.cost_sent = s.opt.sim_ms;
+    Net::GameLink::SetResimCost(s.opt.sim_ms, s.opt.budget_ms);
     LOG_INFO(Lib_Pad,
              "jstars resim: pad read goes through the boundary thunk ({} imports, window {}); parking {}, GPU-mapped "
              "memory {}, present gate {}",

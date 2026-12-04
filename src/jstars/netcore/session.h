@@ -120,6 +120,15 @@ public:
     // saved and rewound.
     void SetPredictionLimit(int frames);
     int PredictionLimit() const { return limit_; }
+    // Cost of one re-run frame on this PC and the re-run time affordable per tick (ms), for the delay policy;
+    // measured in the game while it runs (values <= 0 keep the current one).
+    void SetResimCost(double sim_ms, double budget_ms) {
+        if (sim_ms > 0)
+            cfg_.sim_ms = sim_ms;
+        if (budget_ms > 0)
+            cfg_.resim_budget_ms = budget_ms;
+    }
+    double ResimSimMs() const { return cfg_.sim_ms; }
     // Leave voluntarily: tells the other PCs, then the session ends.
     void Leave(int64_t now_us);
 

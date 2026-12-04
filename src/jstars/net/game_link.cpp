@@ -96,6 +96,7 @@ struct State {
     std::thread keepalive;
     bool resim_attached = false;
     int pred_limit = -1; // SetPredictionLimit (resim mode); applied when the loop is created
+    double resim_sim_ms = 0, resim_budget_ms = 0; // SetResimCost; applied when the loop is created
     std::unique_ptr<StateSync> sync;
     bool det_time_logged = false;
     // Load sync (load_sync.h): the frame barrier and the per-frame load-progress exchange. Null when off.
@@ -543,6 +544,7 @@ bool Setup(State& s) {
     if (s.pred_limit >= 0) {
         s.loop->SetPredictionLimit(s.pred_limit);
     }
+    s.loop->SetResimCost(s.resim_sim_ms, s.resim_budget_ms);
     // Keeps answering the other PC while this game is not reading the pad (loading, saving),
     // so a long load is not mistaken for a lost connection.
     s.keepalive = std::thread([&s] {
@@ -1227,6 +1229,21 @@ void ApplyInput(const Netcore::Input8& in, OrbisPadData* data, int count) {
     if (data != nullptr && count > 0) {
         Apply(in, data, count);
     }
+}
+
+void SetResimCost(double sim_ms, double budget_ms) {
+    auto& s = Get();
+    if (sim_ms > 0) {
+        s.resim_sim_ms = sim_ms;
+    }
+    if (budget_ms > 0) {
+        s.resim_budget_ms = budget_ms;
+    }
+    if (!s.loop) {
+        return;
+    }
+    std::lock_guard lk(s.loop_mutex);
+    s.loop->SetResimCost(sim_ms, budget_ms);
 }
 
 void SetPredictionLimit(int frames) {

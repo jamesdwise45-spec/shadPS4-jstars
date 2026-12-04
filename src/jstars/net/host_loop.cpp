@@ -230,6 +230,7 @@ void HostLoop::StartSession(int64_t now) {
     session_ = std::make_unique<Session>(sc, *mux_);
     if (limit_ >= 0)
         session_->SetPredictionLimit(limit_);
+    session_->SetResimCost(sim_ms_, budget_ms_);
     phase_ = Phase::Session;
     session_->Poll(now);
     DrainEvents(now);
@@ -559,6 +560,15 @@ void HostLoop::Poll() {
         Resend(now);
         break;
     }
+}
+
+void HostLoop::SetResimCost(double sim_ms, double budget_ms) {
+    if (sim_ms > 0)
+        sim_ms_ = sim_ms;
+    if (budget_ms > 0)
+        budget_ms_ = budget_ms;
+    if (session_)
+        session_->SetResimCost(sim_ms, budget_ms);
 }
 
 void HostLoop::SetPredictionLimit(int frames) {
