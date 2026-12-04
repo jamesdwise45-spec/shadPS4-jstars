@@ -1386,12 +1386,13 @@ bool SetupLink(State& s) {
         // (CpuMathHandshakeValue; patch / trap / sweep counts stay out, they differ between AMD and Intel).
         const auto st = Core::GetReciprocalStatus();
         info.determinism_digest =
-            CpuMathHandshakeValue(&Core::AmdReciprocalEstimate, st.path != 0, st.sites_left_native);
+            CpuMathHandshakeValue(&Core::AmdReciprocalEstimate, st.path != 0,
+                                  st.sites_left_native + st.sweep_rejected);
         LOG_INFO(Lib_Pad,
                  "jstars netplay: CPU maths digest {:016x} (reciprocal estimates via {}, canonical {}, {} sites left "
-                 "native, {} found by the sweep)",
+                 "native, {} found by the sweep, {} look-alikes left alone)",
                  info.determinism_digest, st.path_name ? st.path_name : "?", st.canonical, st.sites_left_native,
-                 st.sites_missed_patched);
+                 st.sites_missed_patched, st.sweep_rejected);
     }
     info.mxcsr = ReadMxcsr();
     info.input_delay = s.opt.window > 0 ? 1 : 2;

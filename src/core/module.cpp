@@ -479,10 +479,11 @@ void Module::LoadModuleToMemory(u32& max_tls_index, bool is_dynamic) {
     if (const auto& total = reciprocal_total; total.reciprocal_site_count != 0) {
         LOG_INFO(Core_Linker,
                  "jstars maths: {} reciprocal estimates set to AMD results in {} via {}: {} patched "
-                 "({} through a trap, {} found by the sweep), {} unsupported",
+                 "({} through a trap, {} found by the sweep), {} unsupported; {} look-alike bytes left alone",
                  total.reciprocal_site_count, name, GetReciprocalStatus().path_name,
                  total.reciprocal_patched_count, total.reciprocal_trapped_count,
-                 total.reciprocal_missed_count, total.reciprocal_unsupported_count);
+                 total.reciprocal_missed_count, total.reciprocal_unsupported_count,
+                 total.reciprocal_sweep_rejected_count);
     }
 #endif
 }

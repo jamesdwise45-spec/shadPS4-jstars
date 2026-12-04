@@ -55,6 +55,8 @@ struct RedZonePatchResult {
     u64 reciprocal_trapped_count{};
     // Of those, sites the control-flow decode missed and a linear sweep found (JSTARS_CPU_MATH_DET only).
     u64 reciprocal_missed_count{};
+    // Bytes the sweep saw decode as a reciprocal estimate but no switch-table entry reaches as code (left untouched).
+    u64 reciprocal_sweep_rejected_count{};
 
     RedZonePatchResult& operator+=(const RedZonePatchResult& other) {
         function_count += other.function_count;
@@ -80,6 +82,7 @@ struct RedZonePatchResult {
         reciprocal_unsupported_count += other.reciprocal_unsupported_count;
         reciprocal_trapped_count += other.reciprocal_trapped_count;
         reciprocal_missed_count += other.reciprocal_missed_count;
+        reciprocal_sweep_rejected_count += other.reciprocal_sweep_rejected_count;
         return *this;
     }
 };
@@ -132,6 +135,8 @@ struct ReciprocalStatus {
     const char* path_name{};
     u64 sites_left_native{};      // unsupported sites (they compute this CPU's native bits)
     u64 sites_missed_patched{};   // sites the control-flow decode missed, patched through a trap
+    u64 sweep_rejected{};         // look-alike bytes the sweep left alone (not reached as code; if one were real
+                                  // code it would keep this CPU's bits, so the handshake counts them too)
 };
 ReciprocalStatus GetReciprocalStatus();
 
