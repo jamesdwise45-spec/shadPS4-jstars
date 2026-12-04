@@ -124,9 +124,20 @@ void OnEbootLoaded(std::uint64_t base, std::uint64_t size) {
     if (!g_state.mounted || g_state.patched) {
         return;
     }
+    // JSTARS_EXTRA_FIGHTERS_PATCH=0: the pack stays mounted, the code is left stock (unit not
+    // offered; checks that the game still loads the rebuilt CPKs).
+    if (const char* v = std::getenv("JSTARS_EXTRA_FIGHTERS_PATCH"); v != nullptr && *v) {
+        if (!ParseBool(v).value_or(true)) {
+            LOG_INFO(Loader, "extra_fighters: pack mounted, code patches off "
+                             "(JSTARS_EXTRA_FIGHTERS_PATCH=0); unit not offered");
+            return;
+        }
+    }
     Options opt;
+    // JSTARS_EXTRA_FIGHTERS_LIST=1: also relocate the list (opt-in; may write the unit's bit into
+    // the save when the unlock-style routines run).
     if (const char* v = std::getenv("JSTARS_EXTRA_FIGHTERS_LIST"); v != nullptr && *v) {
-        opt.relocate_list = ParseBool(v).value_or(true);
+        opt.relocate_list = ParseBool(v).value_or(false);
     }
 #if (defined(ARCH_X86_64) || defined(_M_X64) || defined(__x86_64__)) && defined(_WIN32)
     opt.host_hook = reinterpret_cast<std::uint64_t>(&UnitAvailableHook);
@@ -144,13 +155,14 @@ void OnEbootLoaded(std::uint64_t base, std::uint64_t size) {
     for (const auto& line : DescribeTables(plan)) {
         LOG_INFO(Loader, "extra_fighters: patched {}", line);
     }
-    LOG_INFO(Loader,
-             "extra_fighters: {}; availability reader answers 1 for unit {} ({}), save mask "
-             "untouched",
-             opt.relocate_list ? fmt::format("list relocated ({} entries at {:#x})",
-                                             plan.list.size(), base + kTail)
-                               : std::string("list not relocated (JSTARS_EXTRA_FIGHTERS_LIST=0)"),
-             opt.unit, opt.host_hook ? "host hook, logs the first read" : "guest stub");
+    LOG_INFO(
+        Loader,
+        "extra_fighters: {}; availability reader answers 1 for unit {} ({}), save mask "
+        "untouched",
+        opt.relocate_list
+            ? fmt::format("list relocated ({} entries at {:#x})", plan.list.size(), base + kTail)
+            : std::string("list not relocated (JSTARS_EXTRA_FIGHTERS_LIST=1 to opt in)"),
+        opt.unit, opt.host_hook ? "host hook, logs the first read" : "guest stub");
     g_state.patched = true;
     g_state.list = opt.relocate_list;
 }

@@ -18,8 +18,10 @@
 //   * files: the pack's CPKs are mounted from their own folder (<game>-mods-extra, or
 //     JSTARS_EXTRA_FIGHTERS_DIR) above the -mods overlay, only when the setting is on and the
 //     pack's manifest.json checks out;
-//   * code (eboot v1.02, applied when the eboot is mapped, before its first instruction):
-//       - the "offered units" list (52 x u32 at .text+0x540260; fighters ascending, then 13
+//   * code (unless JSTARS_EXTRA_FIGHTERS_PATCH=0, which mounts the pack only; eboot v1.02, applied
+//   when the eboot is mapped, before its first instruction):
+//       - opt-in (JSTARS_EXTRA_FIGHTERS_LIST=1): the "offered units" list (52 x u32 at
+//       .text+0x540260; fighters ascending, then 13
 //         supports) is copied into the zero tail of the text segment (+0x730100) with the unit
 //         inserted among the fighters, and the three routines that walk it are pointed at the copy
 //         (lea disp32, start counter -39 -> -40, end 0xd0 -> 0xd4);
@@ -75,8 +77,10 @@ inline constexpr int kDefaultUnit = 21;
 
 struct Options {
     int unit = kDefaultUnit;
-    bool relocate_list = true; // the list relocation (unlock-all style routines also set the bit)
-    bool reader_hook = true;   // the availability reader answers 1 for the unit
+    /// The list relocation. Off by default: the routines that walk the list OR every listed unit's
+    /// bit into the save's mask, so with it on the unit's bit can end up in the save file.
+    bool relocate_list = false;
+    bool reader_hook = true; // the availability reader answers 1 for the unit
     /// Host function the stub jumps to for the unit (u32 fn(u64 save, s32 unit), SysV ABI); it
     /// must return 1. 0 = the stub answers 1 itself (no host call).
     std::uint64_t host_hook = 0;

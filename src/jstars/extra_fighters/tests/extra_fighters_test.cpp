@@ -178,8 +178,24 @@ int main(int argc, char** argv) {
         }
     }
 
-    { // the full plan on a stock image
+    { // the default: reader hook only, the list is not relocated
+        const Plan plan = BuildPlan(stock, Options{});
+        CHECK(plan.ok && plan.list.empty() && plan.writes.size() == 2, "default plan: %zu writes",
+              plan.writes.size());
+        Bytes img = stock;
+        ApplyPlan(img, plan);
+        for (const auto& l : kLoops) {
+            bool ended = false;
+            CHECK(RunLoop(img, l, &ended) == ExpectedBits(false) && ended, "default: loops stock");
+        }
+        for (std::uint64_t a = kTail; a < kStub; ++a) {
+            CHECK(img[a] == 0, "default: list slot empty at %#llx", (unsigned long long)a);
+        }
+    }
+
+    { // the full plan on a stock image (list opt-in)
         Options opt;
+        opt.relocate_list = true;
         opt.host_hook = kHook;
         const Plan plan = BuildPlan(stock, opt);
         CHECK(plan.ok, "plan refused: %s", plan.refusal.c_str());
@@ -298,6 +314,7 @@ int main(int argc, char** argv) {
         CHECK(pa.ok && pa.writes.size() == 2 && pa.list.empty(), "reader only: %zu",
               pa.writes.size());
         Options b;
+        b.relocate_list = true;
         b.reader_hook = false;
         const Plan pb = BuildPlan(stock, b);
         CHECK(pb.ok && pb.writes.size() == 10, "list only: %zu", pb.writes.size());
@@ -386,6 +403,7 @@ int main(int argc, char** argv) {
         CHECK(!BuildPlan(stock, o).ok, "unit 42 is not a fighter id");
         o.unit = -1;
         CHECK(!BuildPlan(stock, o).ok, "unit -1");
+        o.relocate_list = true;
         o.unit = 30; // another free slot of the synthetic list works the same way
         const Plan p = BuildPlan(stock, o);
         CHECK(p.ok && p.list.size() == 53 && p.list[28] == 30 && p.list[27] == 29,
