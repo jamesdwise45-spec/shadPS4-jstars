@@ -1,0 +1,101 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// udp_transport.h -- netcore's Transport over one real non-blocking UDP socket (Winsock on Windows, BSD sockets elsewhere).
+//
+// Offline safety (same rule as the fork's game P2P socket): unless online was explicitly switched on, the socket binds
+// 127.0.0.1 (or ::1), so nothing outside this PC can reach it and no firewall prompt appears.
+//
+// Addresses are small slots: slot 0 = host (peer0), slot 1 = joiner (peer1). The joiner fills slot 0 from the join code.
+// The host does not know the joiner's address in advance: a datagram from an unknown sender is handed up with
+// from = kUnknownBase + k, and the netplay layer adopts it into slot 1 (Adopt) only after a handshake packet with the right
+// session nonce. Sends to an unknown index reach that sender (used for one short "wrong session" reply).
+//
+// Nothing here logs. Addresses are never printed anywhere; logs say "peer0" / "peer1" (SlotName).
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+
+#include "address.h"
+#include "jstars/netcore/transport.h"
+
+namespace JStars::Net {
+
+inline constexpr uint16_t kDefaultPort = 31415;
+
+// Implemented by transports that can bind an unknown sender to a peer slot after it proved itself.
+class AddressAdopter {
+public:
+    virtual ~AddressAdopter() = default;
+    virtual bool Adopt(int from, int address) = 0;
+};
+
+struct UdpConfig {
+    uint16_t port = kDefaultPort; // 0 = any free port
+    bool online = false;          // false: bind loopback only (the default until the player clicks Host/Join)
+    bool ipv6 = false;            // IPv6 socket (dual-stack when online)
+    bool allow_fallback = true;   // port busy (second instance on this PC): try the next 16 ports
+};
+
+struct UdpStats {
+    uint64_t sent = 0, received = 0, bytes_sent = 0, bytes_received = 0;
+    uint64_t send_errors = 0, dropped_oversize = 0, dropped_no_slot = 0, unknown_senders = 0;
+};
+
+class UdpTransport final : public Netcore::Transport, public AddressAdopter {
+public:
+    static constexpr int kSlots = 8;
+    static constexpr int kUnknownBase = 1000;
+    static constexpr int kUnknownRing = 8;
+    static constexpr size_t kMaxDatagram = 1500;
+
+    UdpTransport() = default;
+    ~UdpTransport() override;
+    UdpTransport(const UdpTransport&) = delete;
+    UdpTransport& operator=(const UdpTransport&) = delete;
+
+    // Opens and binds. On failure returns false and a plain-language reason in *error.
+    bool Open(const UdpConfig& cfg, std::string* error = nullptr);
+    void Close();
+    bool IsOpen() const { return open_; }
+    uint16_t BoundPort() const { return port_; }
+    bool BoundToLoopback() const { return loopback_; }
+
+    void SetPeer(int address, const NetAddress& addr);
+    void ClearPeer(int address);
+    bool PeerBound(int address) const;
+    bool Adopt(int from, int address) override;
+    const UdpStats& Stats() const { return stats_; }
+
+    // "peer0", "peer1", ... ("unknown" for an unbound sender). The only way a PC is ever named in a log.
+    static const char* SlotName(int address);
+
+    // Netcore::Transport
+    void Send(int to, std::span<const uint8_t> data) override;
+    int Receive(int& from, uint8_t* buf, size_t cap) override;
+
+private:
+    struct Slot {
+        bool bound = false;
+        NetAddress addr;
+    };
+    bool SendTo(const NetAddress& a, const uint8_t* p, size_t n);
+
+    uint64_t sock_ = ~uint64_t(0);
+    bool open_ = false;
+    bool v6_ = false;
+    bool loopback_ = true;
+    bool wsa_ = false;
+    uint16_t port_ = 0;
+    std::array<Slot, kSlots> slots_{};
+    std::array<Slot, kUnknownRing> unknown_{};
+    int unknown_next_ = 0;
+    UdpStats stats_;
+    std::array<uint8_t, 2048> rx_{}; // larger than kMaxDatagram: an oversize datagram is seen whole (or as 2048) and dropped
+};
+
+} // namespace JStars::Net

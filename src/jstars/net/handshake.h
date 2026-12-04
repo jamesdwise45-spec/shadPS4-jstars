@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// handshake.h -- what two PCs compare before a delay-based netplay match may start, and the plain-language reason when a
+// pairing is refused. Runs on the netplay socket before the netcore session starts (packets start with 'J','H'; netcore's
+// start with 'J','N'). The comparison is symmetric, so both players see the same reason.
+//
+// Compared: netplay layer version, netcore protocol version, roles (one host, one joiner), session nonce (from the join
+// code), fork build id, game version, eboot SHA-256 (the hash only), config digest, CPU math digest + MXCSR, input delay.
+//
+// CPU math digest: the game uses approximate reciprocal instructions (rcpps / rsqrtps) whose results differ between CPU
+// vendors. The fork patches GUEST code to compute them with AMD tables; host code is not patched. So the digest must run
+// through the same AMD-table path the guest uses: the glue injects that function (RecipFn). The default
+// (IntrinsicRecip, plain SSE) is for host tests only.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+
+namespace JStars::Net {
+
+inline constexpr uint8_t kNetVersion = 1;    // this layer's packet format
+inline constexpr uint16_t kNetMagic = 0x484A; // bytes 'J','H'
+inline constexpr size_t kMaxBuildLabel = 31;
+
+enum class Role : uint8_t { Host = 0, Join = 1 };
+
+struct HandshakeInfo {
+    Role role = Role::Host;
+    uint8_t core_protocol = 0;          // Netcore::kProtocolVersion
+    uint64_t build_id = 0;              // fork build word
+    std::string build_label;            // shown in the refusal text, e.g. "tb1-1a2b3c4" (<= 31 printable ASCII)
+    uint32_t game_version = 0;          // 102 = v1.02
+    std::array<uint8_t, 32> eboot_sha256{};
+    uint64_t config_digest = 0;         // settings that change the simulation
+    uint64_t determinism_digest = 0;    // DeterminismDigest(...)
+    uint32_t mxcsr = 0;                 // ReadMxcsr() on the gameplay thread
+    uint8_t input_delay = 2;            // starting input delay, frames
+    uint64_t session_nonce = 0;         // from the join code
+};
+
+enum class Refusal : uint8_t {
+    None,
+    NetVersion,  // netplay layer version differs
+    CoreVersion, // netcore protocol differs
+    BothHost,
+    BothJoin,
+    Session,     // the join code is for another (older) session
+    Build,
+    GameVersion,
+    Eboot,
+    Config,
+    CpuMath,     // determinism digest or MXCSR differ
+    Delay,
+    Timeout,     // nobody answered
+};
+
+struct Verdict {
+    Refusal reason = Refusal::None;
+    std::string message; // empty when accepted
+    bool Ok() const { return reason == Refusal::None; }
+};
+
+// Symmetric comparison: Compare(a, b).reason == Compare(b, a).reason.
+Verdict Compare(const HandshakeInfo& local, const HandshakeInfo& remote);
+// The text for a refusal (local/remote fill in builds, delays, versions).
+std::string RefusalText(Refusal r, const HandshakeInfo& local, const HandshakeInfo& remote);
+// Text for refusals known without the other side's details (Timeout, Session, NetVersion with only their version byte).
+std::string RefusalText(Refusal r, uint8_t their_net_version = 0);
+
+// ---- CPU math digest ----
+// in: 4 floats; out: the reciprocal and reciprocal-square-root approximations of each, exactly as the game computes them.
+using RecipFn = void (*)(const float in[4], float rcp_out[4], float rsqrt_out[4]);
+void IntrinsicRecip(const float in[4], float rcp_out[4], float rsqrt_out[4]); // plain rcpps / rsqrtps (tests)
+inline constexpr int kDigestVectors = 65536;
+// Hash of rcp/rsqrt over a fixed set of kDigestVectors vectors (normals across the exponent range, denormals, zeros,
+// infinities, powers of two and their neighbours) together with the MXCSR control bits in force.
+uint64_t DeterminismDigest(RecipFn fn = IntrinsicRecip);
+// MXCSR of the calling thread with the sticky exception flags (bits 0-5) cleared.
+uint32_t ReadMxcsr();
+
+// ---- packets ----
+enum class NetPacket : uint8_t { Hello = 1, WrongSession = 2, End = 3 };
+
+// End of a running match, sent by the PC that ends it (desync, quit).
+enum class EndCode : uint8_t { Desync = 1, Quit = 2, Internal = 3 };
+
+struct NetHeader {
+    uint8_t version = kNetVersion;
+    NetPacket type = NetPacket::Hello;
+    uint64_t nonce = 0;
+};
+
+bool IsNetPacket(const uint8_t* p, size_t n);
+// Header of a netplay-layer packet (any version: magic, version, type and nonce never move).
+bool DecodeNetHeader(std::span<const uint8_t> data, NetHeader& out);
+
+size_t EncodeHello(const HandshakeInfo& info, bool have_yours, uint8_t* buf, size_t cap);
+bool DecodeHello(std::span<const uint8_t> data, HandshakeInfo& out, bool& have_yours);
+// Reply to a sender that used the wrong nonce: echoes their nonce so they know the reply is about them.
+size_t EncodeWrongSession(uint64_t their_nonce, uint8_t* buf, size_t cap);
+size_t EncodeEnd(uint64_t nonce, EndCode code, int32_t frame, uint8_t* buf, size_t cap);
+bool DecodeEnd(std::span<const uint8_t> data, EndCode& code, int32_t& frame);
+
+// ---- state machine (pure: the caller does the sending and the clock) ----
+class Handshake {
+public:
+    enum class State : uint8_t { Pending, Agreed, Refused, TimedOut };
+
+    // timeout_ms <= 0: wait forever (a host waiting for its joiner).
+    Handshake(const HandshakeInfo& local, int timeout_ms);
+    void Start(int64_t now_us);
+    // A decoded Hello from the other PC.
+    void OnHello(const HandshakeInfo& remote, bool remote_has_mine, int64_t now_us);
+    // Their Hello had another netplay version (only the header could be read).
+    void OnVersionMismatch(uint8_t their_version);
+    void OnWrongSession();
+    void Poll(int64_t now_us);
+    // True when a Hello should go out now (resend cadence 100 ms; at once after the first Hello from them).
+    bool WantSend(int64_t now_us);
+    size_t BuildHello(uint8_t* buf, size_t cap) const;
+
+    State GetState() const { return state_; }
+    const Verdict& GetVerdict() const { return verdict_; }
+    bool HaveRemote() const { return have_remote_; }
+    const HandshakeInfo& Remote() const { return remote_; }
+    const HandshakeInfo& Local() const { return local_; }
+
+private:
+    void Refuse(Refusal r, std::string msg);
+    HandshakeInfo local_;
+    HandshakeInfo remote_;
+    int timeout_ms_;
+    State state_ = State::Pending;
+    Verdict verdict_;
+    bool have_remote_ = false;
+    bool remote_has_mine_ = false;
+    bool send_now_ = true;
+    int64_t start_us_ = -1;
+    int64_t last_send_us_ = INT64_MIN / 2;
+};
+
+} // namespace JStars::Net

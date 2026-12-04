@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// host_loop.h -- the delay-based netplay adapter the pad-read boundary calls once per gameplay frame (1v1: host = player 0,
+// joiner = player 1). Pure logic: the clock, the transport and the game-state checksum are injected, so it runs the same
+// in host tests and in the emulator.
+//
+//   Phase 1, handshake (handshake.h): versions, build, game files, settings, CPU math digest, delay, session nonce.
+//   Phase 2, a netcore Session with prediction window 0: a frame runs only once both players' inputs for it are known.
+//
+// Per gameplay frame (on the thread that reads the pads):
+//     r = loop.Tick(local_pad)        // local_pad: this PC's pad, as an 8-byte Netcore::Input8
+//     Run   -> feed r.inputs[0] to pad 1 and r.inputs[1] to pad 2, let the game run exactly one frame
+//     Wait  -> the other player's input for this frame has not arrived: hold the frame, call Tick again (same pad state)
+//              shortly (it keeps the network moving)
+//     Handshaking -> not started yet (show "connecting")
+//     Ended -> End() says why (plain text); stop the match
+// Between frames, in menus and after the end keep calling Poll() (answers the other PC, resends the end notice).
+// Pace frames with RateMultiplier(): the vblank period becomes normal / multiplier (time sync slew, within +-1 %).
+//
+// Checksums: after frame f has run, the next Tick asks the checksum hook for the state "after frame f" and the two PCs
+// compare them. A mismatch ends the match on both PCs with the first differing frame.
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "handshake.h"
+#include "jstars/netcore/session.h"
+#include "jstars/netcore/transport.h"
+#include "jstars/netcore/types.h"
+
+namespace JStars::Net {
+
+class AddressAdopter;
+
+struct ChecksumResult {
+    uint64_t value = 0;
+    int region_count = 0; // <= Netcore::kMaxRegions
+    std::array<uint64_t, Netcore::kMaxRegions> regions{};
+};
+
+struct HostLoopConfig {
+    HandshakeInfo info;             // this PC's handshake data (role, nonce, delay, digests ...)
+    int peer_address = 1;           // transport address of the other PC: 1 on the host (learned), 0 on the joiner
+    uint64_t process_nonce = 0;     // random per process
+    uint64_t region_list_hash = 0;  // hash of the fight-state region list (M0)
+    int min_delay = 1, max_delay = 4;
+    bool adaptive_delay = true;
+    bool time_sync = true;
+    int handshake_timeout_ms = 15000; // <= 0: wait forever (host waiting for a joiner)
+    int interrupt_ms = 500;
+    int disconnect_ms = 3000;
+};
+
+struct HostLoopHooks {
+    std::function<int64_t()> now_us;                                    // required: monotonic microseconds
+    std::function<bool(Netcore::Frame, ChecksumResult&)> checksum;      // optional; state right after `frame` ran
+    AddressAdopter* adopter = nullptr;                                  // the UdpTransport on the host; null otherwise
+};
+
+enum class TickKind : uint8_t { Handshaking, Run, Wait, Ended };
+
+struct TickResult {
+    TickKind kind = TickKind::Handshaking;
+    Netcore::Frame frame = Netcore::kNoFrame; // Run: the frame to simulate now
+    Netcore::InputFrame inputs{};             // Run: inputs[0] = player 1 (host), inputs[1] = player 2 (joiner)
+    double rate = 1.0;                        // suggested vblank-rate multiplier
+    int delay = 0;
+};
+
+enum class EndKind : uint8_t {
+    None,
+    Refused,        // handshake refused (see refusal)
+    Timeout,        // nobody answered
+    Desync,         // the two games differ from `frame` on
+    PeerLeft,
+    ConnectionLost,
+    LocalQuit,
+    Internal,
+};
+
+struct EndInfo {
+    EndKind kind = EndKind::None;
+    Refusal refusal = Refusal::None;
+    Netcore::Frame frame = Netcore::kNoFrame; // Desync: first differing frame
+    bool by_peer = false;                     // the other PC detected it and told us
+    int region = -1;                          // Desync: first differing region (if known)
+    uint64_t local_value = 0, remote_value = 0;
+    std::string message;                      // plain language, ready to show
+};
+
+struct HostLoopStatus {
+    bool running = false;
+    bool interrupted = false;
+    int delay = 0;
+    double ping_ms = 0;
+    Netcore::Frame frame = 0;
+    Netcore::Frame confirmed = Netcore::kNoFrame;
+    double rate = 1.0;
+};
+
+class HostLoop {
+public:
+    HostLoop(const HostLoopConfig& cfg, Netcore::Transport& transport, HostLoopHooks hooks);
+    ~HostLoop();
+    HostLoop(const HostLoop&) = delete;
+    HostLoop& operator=(const HostLoop&) = delete;
+
+    TickResult Tick(const Netcore::Input8& local);
+    void Poll();
+    void Quit(); // the local player leaves: tells the other PC, ends here
+
+    bool Ended() const { return end_.kind != EndKind::None; }
+    const EndInfo& End() const { return end_; }
+    double RateMultiplier() const;
+    HostLoopStatus Status() const;
+    // Overlay line: "Delay-based - delay 2 - 34 ms - sync OK".
+    std::string StatusLine() const;
+    int LocalPlayer() const { return cfg_.info.role == Role::Host ? 0 : 1; }
+    const Netcore::Session* GetSession() const { return session_.get(); }
+    const Handshake& GetHandshake() const { return hs_; }
+
+private:
+    class Mux;
+    friend class Mux;
+    enum class Phase : uint8_t { Handshake, Session, Ended };
+
+    void Pump(int64_t now);                        // handshake phase / after end: drain the socket
+    bool HandleNet(int from, const uint8_t* p, size_t n, int64_t now); // 'J','H' packets; returns true if consumed
+    void HandshakeStep(int64_t now);
+    void StartSession(int64_t now);
+    void DrainEvents(int64_t now);
+    void EndMatch(EndKind kind, Netcore::Frame frame, bool by_peer, std::string msg, int64_t now);
+    void SendEnd(EndCode code, Netcore::Frame frame);
+    void SendHello();
+    void Resend(int64_t now);
+    void ProcessPeerEnd(int64_t now);
+
+    HostLoopConfig cfg_;
+    Netcore::Transport& tr_;
+    HostLoopHooks hooks_;
+    std::unique_ptr<Mux> mux_;
+    Handshake hs_;
+    std::unique_ptr<Netcore::Session> session_;
+    Phase phase_ = Phase::Handshake;
+    bool peer_bound_ = false;
+    int64_t start_us_ = -1;
+    int64_t refused_us_ = 0;
+    int64_t wrong_reply_us_ = INT64_MIN / 2;
+    Netcore::Frame pending_cs_ = Netcore::kNoFrame;
+    bool interrupted_ = false;
+    bool ever_interrupted_ = false;
+    EndInfo end_;
+    int64_t end_us_ = 0;
+    bool send_end_ = false;
+    EndCode end_code_ = EndCode::Quit;
+    int64_t last_end_send_us_ = INT64_MIN / 2;
+    bool peer_end_pending_ = false;
+    EndCode peer_end_code_ = EndCode::Quit;
+    Netcore::Frame peer_end_frame_ = Netcore::kNoFrame;
+    int64_t now_ = 0;
+    std::vector<Netcore::Request> reqs_;
+    std::array<uint8_t, 2048> rx_{};
+    std::array<uint8_t, 256> tx_{};
+};
+
+const char* EndKindName(EndKind k);
+
+} // namespace JStars::Net
