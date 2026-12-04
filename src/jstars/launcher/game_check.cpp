@@ -268,7 +268,7 @@ GameCheck CheckGame(const fs::path& dir, std::span<const std::string_view> known
     }
     const std::string name = Utf8(Trimmed(dir).filename());
     const SfoFacts own = ReadSfoFacts(dir);
-    // The emulator lays <dir>-UPDATE (or -patch) over the folder: used when the folder itself is older.
+    // The emulator lays <dir>-UPDATE (or -patch) over the folder whenever it exists: checked below.
     fs::path update;
     if (!own.present) {
         r.problems.push_back("No sce_sys\\param.sfo in this folder.");
@@ -280,21 +280,39 @@ GameCheck CheckGame(const fs::path& dir, std::span<const std::string_view> known
         if (r.title_id != kTitleId) {
             r.problems.push_back("This is " + r.title_id + ", not " + std::string(kTitleId) +
                                  " (J-Stars Victory VS+ for PS4).");
-        } else if (r.app_ver != kAppVer) {
+        } else {
+            // The emulator lays the sibling update over the folder whenever it exists (fs.cpp Mount), whatever
+            // the folder's own version: check it every time, and use it as the game will.
             const fs::path sib = SiblingUpdateFolder(dir);
             const SfoFacts up = sib.empty() ? SfoFacts{} : ReadSfoFacts(sib);
+            const std::string sib_name = sib.empty() ? std::string() : Utf8(sib.filename());
             if (!sib.empty() && up.title_id == kTitleId && up.app_ver == kAppVer) {
                 update = sib;
                 r.update_dir = sib;
                 r.base_app_ver = r.app_ver;
                 r.app_ver = up.app_ver;
+            } else if (!sib.empty() && r.app_ver == kAppVer && !up.present && !Exists(sib / "eboot.bin")) {
+                // no game files of its own (say an empty folder): it hides nothing, the 1.02 folder plays as is
             } else if (!sib.empty()) {
-                r.problems.push_back(
-                    "This copy of the game is version " + r.app_ver + ", and the folder next to it, " +
-                    Utf8(sib.filename()) + ", is not the 1.02 update" +
-                    (up.app_ver.empty() ? std::string() : " (it is version " + up.app_ver + ")") +
-                    ". This build needs the game with the 1.02 update.");
-            } else {
+                const std::string what =
+                    !up.present || !up.readable ? " (its sce_sys\\param.sfo is missing or can't be read)"
+                    : up.title_id != kTitleId   ? " (it belongs to another game, " + up.title_id + ")"
+                    : up.app_ver.empty()        ? std::string()
+                                                : " (it is version " + up.app_ver + ")";
+                if (r.app_ver == kAppVer) {
+                    r.problems.push_back("The folder next to this game folder, " + sib_name +
+                                         ", is not the 1.02 update" + what +
+                                         ", but the game would use it as the update. Move it somewhere else "
+                                         "or rename it (for example to " + sib_name +
+                                         "-old), then pick this game folder again.");
+                } else {
+                    r.problems.push_back("This copy of the game is version " + r.app_ver +
+                                         ", and the folder next to it, " + sib_name +
+                                         ", is not the 1.02 update" + what +
+                                         ". This build needs the game with the 1.02 update. Put the 1.02 "
+                                         "update there instead, or move that folder away.");
+                }
+            } else if (r.app_ver != kAppVer) {
                 r.problems.push_back(
                     "This copy of the game is version " + r.app_ver +
                     ". This build needs the 1.02 update as well. If you have the update as its own "

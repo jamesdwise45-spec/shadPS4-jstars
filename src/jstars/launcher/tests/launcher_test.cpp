@@ -25,6 +25,7 @@
 #include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
 #include "jstars/netcore/tests/check.h"
+#include "jstars/overlay/launcher_layout.h"
 #include "jstars/overlay/list_fit.h"
 
 using namespace JStars::Launcher;
@@ -113,6 +114,51 @@ int main(int argc, char** argv) {
     Check::Init(argc, argv);
     const fs::path work = argc > 1 ? fs::path(argv[argc - 1]) : fs::temp_directory_path() / "launcher_test";
     fs::create_directories(work);
+
+    // ---- the opening swallows the press that ends it (mashing Cross must not start the game) ----
+    {
+        namespace LL = JStars::Overlay::LauncherLayout;
+        Settings st;
+        st.game_dir = "D:\\g";
+        Model m(st, ModelConfig{});
+        LL::IntroClock clock;
+        CHECK(clock.Start(LL::IntroGate{1920, 1080, true, false, false}, 0.0) && clock.Playing(), "opening plays");
+        int skips = 0;
+        const auto press = [&](Input in) {
+            return FeedPastIntro(m, in, clock.Playing(), [&] {
+                ++skips;
+                clock.Skip();
+            });
+        };
+        CHECK(Focused(m.BuildView()) == RowId::Play, "Play focused under the opening");
+        const auto first = press(Input::Confirm);
+        CHECK(!first && skips == 1 && !clock.Playing(), "the first Cross only ends the opening");
+        CHECK(m.GetDialog() == DialogKind::None && Focused(m.BuildView()) == RowId::Play && m.GetPage() == Page::Main,
+              "the model never saw it");
+        const auto second = press(Input::Confirm);
+        CHECK(second && *second == Action::Play && skips == 1, "the next Cross plays");
+        // a move while it plays: swallowed too, the focus stays
+        Model m2(st, ModelConfig{});
+        LL::IntroClock clock2;
+        clock2.Start(LL::IntroGate{1920, 1080, true, false, false}, 0.0);
+        const auto moved = FeedPastIntro(m2, Input::Down, clock2.Playing(), [&] { clock2.Skip(); });
+        CHECK(!moved && Focused(m2.BuildView()) == RowId::Play, "Down while it plays: no move");
+        // mashing: every press before the opening has ended is swallowed, none plays
+        Model m3(st, ModelConfig{});
+        int played = 0, swallowed = 0;
+        for (int i = 0; i < 10; ++i) {
+            const auto a = FeedPastIntro(m3, Input::Confirm, true, [] {}); // the painter has not caught up yet
+            played += a && *a == Action::Play;
+            swallowed += !a;
+        }
+        CHECK(played == 0 && swallowed == 10, "10 presses during the opening: none plays");
+        // no opening (a piece missing): the press goes straight to the model
+        LL::IntroClock none;
+        none.Start(LL::IntroGate{1920, 1080, false, false, false}, 0.0);
+        Model m4(st, ModelConfig{});
+        const auto direct = FeedPastIntro(m4, Input::Confirm, none.Playing(), [] {});
+        CHECK(direct && *direct == Action::Play, "no opening: Cross plays at once");
+    }
 
     // ---- launcher.json ----------------------------------------------------------------------
     {
@@ -499,6 +545,48 @@ int main(int argc, char** argv) {
         MakeGame(alien / "CUSA01593", "CUSA01593", "01.00");
         MakeGame(alien / "CUSA01593-UPDATE", "CUSA00001", "01.02", false, true, false);
         CHECK(!CheckGame(alien / "CUSA01593").ok, "other title's update");
+
+        // a 1.02 game folder: the emulator still lays a sibling update over it, so it is checked too
+        const fs::path stale = work / "stale";
+        MakeGame(stale / "CUSA01593", "CUSA01593", "01.02");
+        MakeGame(stale / "CUSA01593-UPDATE", "CUSA01593", "01.01", false, true, false);
+        c = CheckGame(stale / "CUSA01593");
+        CHECK(!c.ok && c.problems.size() == 1 && HasText(c.problems, "CUSA01593-UPDATE, is not the 1.02 update (it is version 01.01)") &&
+                  HasText(c.problems, "Move it somewhere else or rename it (for example to CUSA01593-UPDATE-old)"),
+              "1.02 base, stale update beside it: %s", c.problems.empty() ? "" : c.problems[0].c_str());
+        fs::rename(stale / "CUSA01593-UPDATE", stale / "CUSA01593-UPDATE-old");
+        c = CheckGame(stale / "CUSA01593");
+        CHECK(c.ok && c.update_dir.empty() && c.eboot_sha256 == FileSha256(stale / "CUSA01593" / "eboot.bin"),
+              "renamed away: the 1.02 folder plays as is");
+        // another game's update beside a 1.02 base, and a -patch one
+        const fs::path stale2 = work / "stale2";
+        MakeGame(stale2 / "G", "CUSA01593", "01.02");
+        MakeGame(stale2 / "G-patch", "CUSA00001", "01.02", false, true, false);
+        c = CheckGame(stale2 / "G");
+        CHECK(!c.ok && HasText(c.problems, "G-patch, is not the 1.02 update (it belongs to another game, CUSA00001)"),
+              "1.02 base, other game's -patch");
+        // an update with an eboot but no param.sfo would still replace the game's eboot: refused
+        fs::remove_all(stale2 / "G-patch");
+        Put(stale2 / "G-patch" / "eboot.bin", "some eboot");
+        c = CheckGame(stale2 / "G");
+        CHECK(!c.ok && HasText(c.problems, "missing or can't be read"), "1.02 base, update with eboot and no sfo");
+        // an empty sibling folder hides nothing
+        fs::remove_all(stale2 / "G-patch");
+        fs::create_directories(stale2 / "G-patch");
+        CHECK(CheckGame(stale2 / "G").ok, "1.02 base, empty sibling folder");
+        // a good 1.02 update over a 1.02 base: used, and its eboot is the one hashed (the one the game runs)
+        const fs::path both = work / "both";
+        MakeGame(both / "CUSA01593", "CUSA01593", "01.02");
+        update_only(both / "CUSA01593-UPDATE");
+        c = CheckGame(both / "CUSA01593");
+        CHECK(c.ok && c.update_dir == both / "CUSA01593-UPDATE" && c.base_app_ver == "01.02" &&
+                  c.eboot_sha256 == FileSha256(both / "CUSA01593-UPDATE" / "eboot.bin") &&
+                  c.eboot_sha256 != FileSha256(both / "CUSA01593" / "eboot.bin"),
+              "1.02 base + 1.02 update: the update's eboot is hashed");
+        // an update without its own eboot: the base's eboot runs and is hashed
+        fs::remove(both / "CUSA01593-UPDATE" / "eboot.bin");
+        c = CheckGame(both / "CUSA01593");
+        CHECK(c.ok && c.eboot_sha256 == FileSha256(both / "CUSA01593" / "eboot.bin"), "update without eboot: base eboot");
         // the problem lines are plain words for players
         for (const fs::path& d : {two / "CUSA01593-UPDATE", lone, old, wrong / "CUSA01593"}) {
             for (const auto& p : CheckGame(d).problems) {

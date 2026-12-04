@@ -866,7 +866,14 @@ void App::ClosePads() {
 }
 
 void App::Press(Input in, bool repeatable) {
-    Handle(model_->Feed(in));
+    // if (LauncherPainter::IntroPlaying()) { LauncherPainter::SkipIntro(); return; }: the press that ends the
+    // opening does nothing else (no row, no held repeat)
+    const auto a = FeedPastIntro(*model_, in, LauncherPainter::IntroPlaying(), [] { LauncherPainter::SkipIntro(); });
+    if (!a) {
+        held_.in.reset();
+        return;
+    }
+    Handle(*a);
     held_.in = repeatable ? std::optional<Input>(in) : std::nullopt;
     held_.next = Now() + 0.40;
 }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -322,5 +323,17 @@ private:
     DoctorReport doctor_;
     bool doctor_running_ = false;
 };
+
+/// The launcher's opening swallows the press that ends it: while `intro_playing`, only `skip()` runs and the
+/// model never sees the press (nullopt), so mashing Cross through the opening cannot also start the game.
+/// Otherwise the model's action for the press.
+template <class Skip>
+std::optional<Action> FeedPastIntro(Model& m, Input in, bool intro_playing, Skip&& skip) {
+    if (intro_playing) {
+        skip();
+        return std::nullopt;
+    }
+    return m.Feed(in);
+}
 
 } // namespace JStars::Launcher
