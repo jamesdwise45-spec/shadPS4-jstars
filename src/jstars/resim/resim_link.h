@@ -17,8 +17,13 @@ class SymbolsResolver;
 // (JSTARS_SYNCTEST) takes precedence when both are set.
 namespace JStars::Resim::Link {
 
-/// True when netplay is on with a prediction window > 0 and the synctest is off.
+/// True when netplay is on with a prediction window > 0 and the synctest is off, or run-ahead is on.
 bool Enabled();
+
+/// Offline run-ahead (JSTARS_RUNAHEAD=N > 0, Enhanced mode, no netplay, no synctest; run_ahead.h): the pad read goes
+/// through the boundary thunk and, during fights, every displayed frame is computed N frames ahead. Read once.
+/// Also turns on the guest arbiter (page_manager.cpp) for the GPU-mapped journal and the dirty-page hint.
+bool RunAheadEnabled();
 
 /// Registers the pad-read imports through the boundary thunk with the netplay hook (replaces the
 /// plain registrations; call instead of LIB_FUNCTION for scePadRead / ReadState / ReadStateExt).

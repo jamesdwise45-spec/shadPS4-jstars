@@ -23,12 +23,15 @@ namespace JStars::Resim {
 
 /// Defined in resim_driver.cpp: true while the guest runs a re-simulated frame.
 bool InResim();
+/// Defined in resim_driver.cpp: true while the running frame must not be presented (re-runs; run-ahead's real
+/// frames and its speculative frames that were already shown).
+bool PresentHeld();
 
 namespace PresentGate {
 
-/// True while a re-run frame executes: GPU submits, flips and vblank waits take the gated path.
+/// True while a frame that must not be presented executes: GPU submits, flips and vblank waits take the gated path.
 inline bool Active() {
-    return InResim();
+    return PresentHeld();
 }
 
 // ------------------------------------------------------------------------------------------------ command-buffer walk

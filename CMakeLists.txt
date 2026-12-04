@@ -756,6 +756,9 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/resim/fighter_reader.cpp
             src/jstars/resim/fighter_reader.h
             src/jstars/resim/map_epoch.h
+            src/jstars/resim/run_ahead.cpp
+            src/jstars/resim/run_ahead.h
+            src/jstars/resim/run_ahead_effects.h
             src/jstars/resim/present_gate.cpp
             src/jstars/resim/present_gate.h
             src/jstars/net/address.h

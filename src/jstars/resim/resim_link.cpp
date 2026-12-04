@@ -5,6 +5,8 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <functional>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -24,13 +26,16 @@
 #include "core/tls.h"
 #include "jstars/net/audio_gate.h"
 #include "jstars/net/det_time.h"
+#include "jstars/mode/mode.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/host_effects.h"
 #include "jstars/net/netplay_profile.h"
 #include "jstars/pad_script.h"
 #include "jstars/resim/park.h"
 #include "jstars/resim/resim_driver.h"
 #include "jstars/resim/resim_link.h"
 #include "jstars/resim/rewind_common.h"
+#include "jstars/resim/run_ahead.h"
 #include "jstars/resim/synctest_glue.h"
 #include "jstars/resim/synctest_regions.h"
 #include "jstars/snapshot/boundary.h"
@@ -134,8 +139,38 @@ struct Cost {
     }
 };
 
+// Run-ahead (JSTARS_RUNAHEAD=N, offline, Enhanced; run_ahead.h): the same snapshot session, parked hook, GPU-mapped
+// journal and dirty-page hint as resim netplay, driven by RunAhead::Scheduler instead of the netplay session.
+struct RaState {
+    RunAhead::Options opt;
+    RunAhead::Gate gate = RunAhead::Gate::NotSet;
+    bool on = false;          // registered: every pad read goes through RunAheadRead
+    bool engaged = false;     // a Driver + Scheduler run the frames
+    bool session_off = false; // turned off for the rest of the session (budget, refusal)
+    bool paced_audio = false; // the frame-paced audio gate steps every boundary
+    RunAhead::BoundaryRule rule;
+    RunAhead::InputLatch latch;
+    std::unique_ptr<RunAhead::Scheduler> sched;
+    RunAhead::BudgetGuard guard;
+    Netcore::Frame next = 1;  // the frame the next idle boundary runs
+    u64 next_try = 0;
+    Park::EventCounts ev_chain{};
+    // timing: the phase that runs since `run_t`, the start of the newest real frame
+    std::chrono::steady_clock::time_point run_t{}, real_t{};
+    bool have_run = false, have_real = false, run_real = false;
+    Cost c_frame, c_real, c_spec;
+    u64 shown_since_log = 0;
+    // totals over the session
+    u64 engages = 0, stops = 0, loads = 0, commits = 0, frames = 0, shown = 0, refusals = 0;
+    u64 commit_effects = 0, commit_kernel = 0, commit_stop = 0;
+    u64 held_ran = 0, held_dropped = 0, fx_discarded = 0, latched_reads = 0;
+    u64 over_budget = 0;
+    std::string off_reason;
+};
+
 struct State {
     Options opt;
+    RaState ra;
     Phase phase = Phase::Start;
     std::string list_text;
     bool list_ok = false;
@@ -242,6 +277,9 @@ Options ParseOptions() {
 
 bool LoadList(State& s) {
     const char* path = std::getenv("JSTARS_FIGHTSTATE");
+    if ((path == nullptr || *path == '\0') && s.ra.on) {
+        path = "builtin:v102"; // run-ahead: the list in the exe unless JSTARS_FIGHTSTATE names another
+    }
     if (path == nullptr || *path == '\0') {
         LOG_ERROR(Lib_Pad, "jstars resim: JSTARS_FIGHTSTATE (the fight-state region list) is not set; "
                            "the match stays in lockstep (no prediction)");
@@ -451,7 +489,8 @@ bool Configure(State& s, u64 boundary_rsp) {
         return false;
     }
     Snapshot::SessionConfig cfg;
-    cfg.engine.max_frames = static_cast<u32>(Net::GameLink::ResimWindow() + 6);
+    // Run-ahead keeps one saved real frame at a time (a few more slots for the ring's own bookkeeping).
+    cfg.engine.max_frames = static_cast<u32>(s.ra.on ? s.ra.opt.depth + 4 : Net::GameLink::ResimWindow() + 6);
     cfg.engine.hinted_helpers = s.opt.workers;
     if (s.opt.park) {
         cfg.park_timeout_us = s.opt.park_ms * 1000;
@@ -824,6 +863,309 @@ void TimeRun(State& s, bool resim, bool waited) {
     s.last_run_timed = resim;
 }
 
+// ---- run-ahead (offline) -------------------------------------------------------------------------
+
+constexpr size_t kPadStride = sizeof(Libraries::Pad::OrbisPadData);
+constexpr size_t kPadInput = offsetof(Libraries::Pad::OrbisPadData, connected); // buttons .. touch data
+
+u64 ThreadKey() {
+    return static_cast<u64>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+}
+
+// The fight clock item ("timer") on a real frame: first runs since it last changed.
+void RaWatchClock(State& s) {
+    if (s.timer_item < 0) {
+        return;
+    }
+    const std::vector<u64> h = Rewind::FightHashes();
+    if (size_t(s.timer_item) >= h.size()) {
+        return;
+    }
+    const u64 v = h[size_t(s.timer_item)];
+    if (v == 0) {
+        s.timer_still = ~u64{0}; // not resolvable: no fight
+    } else if (v != s.timer_hash) {
+        s.timer_still = 0;
+    } else if (s.timer_still != ~u64{0}) {
+        ++s.timer_still;
+    }
+    s.timer_hash = v;
+}
+
+// The frame clock and the audio budget for a frame about to run (every boundary, run-ahead or not).
+void RaFrameClock(State& s, Netcore::Frame frame, bool mute) {
+    Net::DetTime::OnBoundary(static_cast<u64>(frame) + 1); // no-op unless the frame clock is on
+    if (s.ra.paced_audio) {
+        // Speculative frames consume their sound muted; a step with an earlier frame (after a load) puts the
+        // budget back to that frame's boundary (audio_gate.h).
+        Net::AudioGate::Global().Step(static_cast<int64_t>(frame), mute, 1);
+    }
+}
+
+void RaLogStats(State& s, bool force) {
+    auto& ra = s.ra;
+    if (!force && ra.shown_since_log < u64(ra.opt.log_every)) {
+        return;
+    }
+    ra.shown_since_log = 0;
+    const auto* dt = s.dirty ? &s.dirty->Stats() : nullptr;
+    LOG_INFO(Lib_Pad,
+             "jstars run-ahead: depth {}, {}: {} frames run ({} shown), {} engages, {} stops, {} loads, {} commits "
+             "(host effects {}, kernel objects/mappings {}, stop {}), {} refusals; displayed frame ms avg/max "
+             "{:.2f}/{:.2f} ({} over {:.0f} ms, {} judged); real frame {:.2f}/{:.2f}, speculative frame {:.2f}/{:.2f}, "
+             "save {:.2f}/{:.2f} ({} full), load {:.2f}/{:.2f}; held trophies run {} dropped {}, pad effects "
+             "dropped {}; {} pad reads fed the held input; host effects in chains: {} sequential reads, {} writes, {} "
+             "relative seeks; dirty hint {} MISSED chunks",
+             ra.opt.depth, ra.engaged ? "engaged" : (ra.session_off ? "off for the session" : "waiting"), ra.frames,
+             ra.shown, ra.engages, ra.stops, ra.loads, ra.commits, ra.commit_effects, ra.commit_kernel,
+             ra.commit_stop, ra.refusals, ra.c_frame.Avg(), ra.c_frame.max, ra.guard.Over(), ra.opt.budget_ms,
+             ra.guard.Judged(), ra.c_real.Avg(), ra.c_real.max, ra.c_spec.Avg(), ra.c_spec.max, s.c_save.Avg(),
+             s.c_save.max, s.full_saves, s.c_load.Avg(), s.c_load.max, ra.held_ran, ra.held_dropped,
+             ra.fx_discarded, ra.latched_reads, RunAhead::HostEffectCount(RunAhead::HostEffect::SeqFileRead),
+             RunAhead::HostEffectCount(RunAhead::HostEffect::FileWrite),
+             RunAhead::HostEffectCount(RunAhead::HostEffect::RelativeSeek), dt ? dt->missed_chunks : 0);
+    ra.c_frame = ra.c_real = ra.c_spec = {};
+    s.c_save = s.c_save_park = s.c_save_engine = s.c_load = s.c_load_park = s.c_load_engine = {};
+    s.full_saves = s.hinted_pages = s.hinted_ops = 0;
+}
+
+void RaClearFlags() {
+    RunAhead::CloseChain();
+    SetPresentHeld(false);
+    RunAhead::SetSpeculative(false);
+}
+
+// Back to normal play; `next` is the frame the next boundary runs.
+void RaDisengage(State& s, Netcore::Frame next, const std::string& why) {
+    auto& ra = s.ra;
+    RaClearFlags();
+    ra.engaged = false;
+    ra.next = next;
+    ra.next_try = s.boundaries + 60;
+    ra.have_run = ra.have_real = false;
+    if (s.gpu) {
+        s.gpu->Disarm();
+    }
+    if (s.dirty) {
+        s.dirty->Disarm(); // no saves until the next engage: stop the write faults
+    }
+    s.side.clear();
+    s.driver.reset();
+    ra.sched.reset();
+    LOG_INFO(Lib_Pad, "jstars run-ahead: off at boundary {} ({}); normal play from frame {}", s.boundaries, why, next);
+    RaLogStats(s, true);
+}
+
+bool RaEngage(State& s, Snapshot::BoundaryFrame* f, Netcore::Frame frame) {
+    auto& ra = s.ra;
+    if (!Configure(s, f->ctx.rsp)) {
+        return false;
+    }
+    ra.sched = std::make_unique<RunAhead::Scheduler>(ra.opt.depth);
+    ra.sched->Start(frame);
+    s.driver = std::make_unique<Driver>(s.snap, *ra.sched);
+    ra.guard.Restart();
+    ra.engaged = true;
+    ra.have_run = ra.have_real = false;
+    ++ra.engages;
+    LOG_INFO(Lib_Pad, "jstars run-ahead: engaged at boundary {} (frame {}), {} frame(s) ahead", s.boundaries, frame,
+             ra.opt.depth);
+    return true;
+}
+
+// Host state or guest kernel state a load could not put back changed during the chain: keep the chain.
+bool RaChainHazard(State& s) {
+    auto& ra = s.ra;
+    const u32 mask = RunAhead::CloseChain();
+    u32 bad = mask & ~(1u << u32(RunAhead::HostEffect::SeqFileRead));
+    if (!ra.opt.rewind_file_reads) {
+        bad = mask;
+    }
+    if (bad != 0) {
+        ++ra.commit_effects;
+        return true;
+    }
+    if (s.opt.park) {
+        const Park::EventCounts now = Park::Events();
+        using K = Park::KEvent;
+        for (K k : {K::ObjectCreate, K::ObjectDestroy, K::Map, K::Unmap, K::Protect, K::ThreadCreate}) {
+            if (now.n[size_t(k)] != ra.ev_chain.n[size_t(k)]) {
+                ++ra.commit_kernel;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void RaTime(State& s, bool real_frame) {
+    auto& ra = s.ra;
+    const auto now = std::chrono::steady_clock::now();
+    if (ra.have_run) {
+        const double ms = std::chrono::duration<double, std::milli>(now - ra.run_t).count();
+        (ra.run_real ? ra.c_real : ra.c_spec).Add(ms);
+    }
+    ra.run_t = now;
+    ra.have_run = true;
+    ra.run_real = real_frame;
+    if (!real_frame) {
+        return;
+    }
+    if (ra.have_real) {
+        const double ms = std::chrono::duration<double, std::milli>(now - ra.real_t).count();
+        ra.c_frame.Add(ms);
+        if (ra.guard.Add(ms)) {
+            LOG_WARNING(Lib_Pad, "jstars run-ahead: over the frame budget ({}); off for this session",
+                        ra.guard.Why());
+        }
+    }
+    ra.real_t = now;
+    ra.have_real = true;
+}
+
+// Every pad read of every thread while run-ahead is registered (after the real read).
+void RunAheadRead(State& s, Snapshot::BoundaryFrame* f) {
+    auto& ra = s.ra;
+    const s32 handle = static_cast<s32>(f->args[0]);
+    auto* data = reinterpret_cast<u8*>(Snapshot::BoundaryPadData(f));
+    const int count = Snapshot::BoundaryPadSamples(f);
+    if (!ra.rule.OnRead(ThreadKey(), handle)) {
+        // A read inside the running frame (another pad, another thread): speculative frames see the held input.
+        if (RunAhead::Speculative()) {
+            if (ra.latch.Apply(handle, data, count, kPadStride)) {
+                ++ra.latched_reads;
+            }
+        } else {
+            ra.latch.Record(handle, data, count, kPadStride, kPadInput);
+        }
+        return;
+    }
+    ++s.boundaries;
+    const Net::AudioGate::BoundaryScope audio_boundary; // waiting here is not a stuck main thread
+    if (!ra.engaged) {
+        const Netcore::Frame frame = ra.next;
+        bool engage = false;
+        if (!ra.session_off && s.list_ok && s.boundaries >= ra.next_try) {
+            ra.next_try = s.boundaries + u64(ra.opt.retry_frames);
+            // Only while the fight clock runs (the battle objects outlive the fight in 2P).
+            engage = s.timer_item < 0 || s.timer_still < 4;
+        }
+        if (!engage || !RaEngage(s, f, frame)) {
+            ra.next = frame + 1;
+            ++ra.frames;
+            RaFrameClock(s, frame, false);
+            ra.latch.Record(handle, data, count, kPadStride, kPadInput);
+            if (s.list_ok) {
+                RaWatchClock(s);
+            }
+            return;
+        }
+    }
+
+    // ---- engaged: the driver runs the scheduler's requests at this boundary
+    auto& sched = *ra.sched;
+    s.snap.Prewake();
+    if (s.snap.Fp().CheckCurrent() != Status::Ok) {
+        s.driver->Fail(Driver::RefusalText(Status::FpControlMismatch));
+    }
+    s.snap.SettleNextSave(s.opt.park && s.opt.settle);
+    if (!sched.Stopping()) {
+        std::string why;
+        bool commit = true;
+        if (ra.guard.Tripped()) {
+            why = "over the frame budget: " + ra.guard.Why();
+            ra.session_off = true;
+            ra.off_reason = why;
+        } else if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
+            why = "guest mappings changed (" + Park::EventDiff(s.ev_config, Park::Events(), false) + ")";
+        } else if (ra.opt.clock_still != 0 && FightClockStopped(s, ra.opt.clock_still)) {
+            why = fmt::format("fight clock still for {} frames", s.timer_still);
+            commit = false; // the fight is over: catch up so every frame's sound plays
+        } else if (s.boundaries % u64(ra.opt.retry_frames) == 0) {
+            std::string note;
+            if (!Rewind::RequirementsMet(s.list_text, &note)) {
+                why = "fight state gone (" + note + ")";
+            }
+        }
+        if (!why.empty()) {
+            sched.RequestStop(commit ? RunAhead::Scheduler::StopKind::Commit
+                                     : RunAhead::Scheduler::StopKind::CatchUp);
+            LOG_INFO(Lib_Pad, "jstars run-ahead: boundary {}: {}; leaving run-ahead ({})", s.boundaries, why,
+                     commit ? "keep the frames ahead" : "catch up");
+        }
+    }
+    if (sched.AtChainEnd() && RaChainHazard(s)) {
+        sched.CommitChain(); // a stop with a catch-up becomes a commit too: loading back is not safe
+    }
+    const Driver::Result r = s.driver->Boundary(f, Netcore::Input8{});
+    RecordCosts(s);
+    if (r.kind != Driver::Kind::Run) {
+        // A refused save or load (or an internal error): the guest goes on from where it is, as normal play.
+        const std::string why = r.kind == Driver::Kind::Ended ? s.driver->EndText() : "the schedule waited";
+        ++ra.refusals;
+        ra.session_off = true;
+        ra.off_reason = why;
+        LOG_WARNING(Lib_Pad, "jstars run-ahead: {}; off for this session", why);
+        if (const int off = s.snap.LastOffender(); off >= 0 && s.opt.park) {
+            LOG_WARNING(Lib_Pad, "jstars run-ahead: the thread that refused: {}", Park::Describe(off));
+        }
+        Netcore::Frame g = s.driver->GuestFrame();
+        if (g == Netcore::kNoFrame) {
+            g = ra.next;
+        }
+        RaClearFlags();
+        ra.held_ran += RunAhead::RunHeld(); // the frames ahead are kept: what they held happens now
+        Net::HostEffects::Global().Flush();
+        RaDisengage(s, g + 1, why);
+        RaFrameClock(s, g, false);
+        return;
+    }
+    const RunAhead::FramePhase phase = sched.LastPhase();
+    const RunAhead::PhaseFlags fl = RunAhead::Flags(phase);
+    // The driver set InResim() from the request (no sound / rumble when !effects); the picture is decided here.
+    SetPresentHeld(!fl.present);
+    RunAhead::SetSpeculative(fl.speculative);
+    ++ra.frames;
+    if (phase == RunAhead::FramePhase::Shown || phase == RunAhead::FramePhase::Live) {
+        ++ra.shown;
+        ++ra.shown_since_log;
+    }
+    if (sched.LastLoaded()) {
+        ++ra.loads;
+        ra.held_dropped += RunAhead::DropHeld();             // the real frame asks again
+        ra.fx_discarded += Net::HostEffects::Global().Discard(); // rumble / light bar of the frames ahead
+    }
+    if (sched.LastCommitted()) {
+        ++ra.commits;
+        if (sched.Stopping()) {
+            ++ra.commit_stop;
+        }
+        ra.held_ran += RunAhead::RunHeld();
+        Net::HostEffects::Global().Flush();
+    }
+    if (sched.LastSaved()) {
+        ra.ev_chain = Park::Events();
+        RunAhead::OpenChain();
+    }
+    RaFrameClock(s, r.frame, !fl.effects);
+    auto* buf = reinterpret_cast<u8*>(Snapshot::BoundaryPadData(f));
+    const int n = Snapshot::BoundaryPadSamples(f);
+    if (fl.speculative) {
+        if (ra.latch.Apply(handle, buf, n, kPadStride)) {
+            ++ra.latched_reads;
+        }
+    } else {
+        ra.latch.Record(handle, buf, n, kPadStride, kPadInput);
+        RaWatchClock(s);
+    }
+    RaTime(s, !fl.speculative);
+    if (sched.Done()) {
+        RaDisengage(s, r.frame + 1, ra.session_off ? ra.off_reason : "run-ahead stopped");
+        return;
+    }
+    RaLogStats(s, false);
+}
+
 // Runs after the real pad read, on every read of every thread.
 void Hook(Snapshot::BoundaryFrame* f, void* user) {
     auto& s = *static_cast<State*>(user);
@@ -832,6 +1174,10 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
     Core::g_guest_caller_address = f->ctx.rip;
     f->result = Snapshot::CallBoundaryPassthrough(f); // this entry's import (Read or ReadState)
     Core::g_guest_caller_address = previous;
+    if (s.ra.on) {
+        RunAheadRead(s, f);
+        return;
+    }
 
     int player = -1;
     if (!Net::GameLink::TakeBoundary(&player) || s.phase == Phase::Off) {
@@ -1006,10 +1352,72 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
     }
 }
 
+// Run-ahead's switches and whether it may run in this session (read once).
+const RaState& RaDecision() {
+    static const RaState* d = [] {
+        auto* r = new RaState();
+        r->opt = RunAhead::ParseOptions(std::getenv("JSTARS_RUNAHEAD"), std::getenv("JSTARS_RUNAHEAD_DETTIME"),
+                                        std::getenv("JSTARS_RUNAHEAD_AUDIO"), std::getenv("JSTARS_RUNAHEAD_FILEREADS"),
+                                        std::getenv("JSTARS_RUNAHEAD_BUDGET_MS"));
+        if (r->opt.depth <= 0) {
+            r->gate = RunAhead::Gate::NotSet; // the default (and Base): nothing else is read or logged
+            return r;
+        }
+        const char* np = std::getenv("JSTARS_NETPLAY");
+        const char* st = std::getenv("JSTARS_SYNCTEST");
+        const bool netplay = np != nullptr && *np != '\0' && !(np[0] == '0' && np[1] == '\0');
+        const bool synctest = st != nullptr && *st != '\0';
+        r->gate = RunAhead::Decide(r->opt, Mode::Allows(Mode::Feature::RunAhead), netplay, synctest, true);
+        LOG_INFO(Lib_Pad, "jstars run-ahead: JSTARS_RUNAHEAD={}: {}", r->opt.depth, RunAhead::GateText(r->gate));
+        return r;
+    }();
+    return *d;
+}
+
+// Offline run-ahead: the pad read goes through the same boundary thunk and parking as resim netplay.
+void RegisterRunAhead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns, State& s) {
+    auto& ra = s.ra;
+    const RaState& d = RaDecision();
+    ra.opt = d.opt;
+    ra.gate = d.gate;
+    ra.on = true;
+    ra.guard = RunAhead::BudgetGuard(ra.opt);
+    s.list_ok = LoadList(s);
+    s.timer_item = Rewind::FightItemIndex("timer");
+    if (s.timer_item < 0) {
+        ra.opt.clock_still = 0;
+    }
+    if (ra.opt.det_time) {
+        // The main thread reads time from the frame count (as under netplay), so a frame and its later real run see
+        // the same times; the clock goes back with every load (parked hook).
+        Net::DetTime::Configure(true, Net::DetTime::kDefaultPeriodUs, Net::DetTime::kDefaultBaseUs);
+    }
+    if (!ra.opt.free_audio) {
+        // Guest audio on the frame clock (audio_gate.h): speculative frames are muted, a load puts the budget back.
+        Net::AudioGate::Configure(true, Net::AudioGate::Config{});
+        ra.paced_audio = true;
+    }
+    const int n = JStars::Resim::RegisterPadImports(sym, fns, &Hook, &s);
+    LOG_INFO(Lib_Pad,
+             "jstars run-ahead: pad read goes through the boundary thunk ({} imports); {} frame(s) ahead once the "
+             "fight clock runs; fight-state list {}; frame clock {}; audio {}; sequential file reads in a chain {}; "
+             "budget {:.0f} ms per displayed frame; parking {}, GPU-mapped memory {}, dirty-page hint {}",
+             n, ra.opt.depth, s.list_ok ? "loaded" : "NOT loaded (run-ahead never engages)",
+             ra.opt.det_time ? "on" : "OFF (JSTARS_RUNAHEAD_DETTIME=0)",
+             ra.paced_audio ? "frame-paced" : "FREE (JSTARS_RUNAHEAD_AUDIO=free: sound repeats; latency tests only)",
+             ra.opt.rewind_file_reads ? "rewound" : "keep the chain", ra.opt.budget_ms, s.opt.park ? "on" : "OFF",
+             s.opt.gpu ? "rewound" : "NOT rewound", s.opt.dirty ? "on" : "off");
+}
+
 } // namespace
 
 bool Enabled() {
-    return !JStars::Resim::Enabled() && Net::GameLink::Enabled() && Net::GameLink::ResimWindow() > 0;
+    return (!JStars::Resim::Enabled() && Net::GameLink::Enabled() && Net::GameLink::ResimWindow() > 0) ||
+           RunAheadEnabled();
+}
+
+bool RunAheadEnabled() {
+    return RaDecision().gate == RunAhead::Gate::On;
 }
 
 void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) {
@@ -1021,6 +1429,10 @@ void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) 
         // Before any guest thread starts: every one registers itself for parking.
         s.snap.Workers().EnableGate(true);
         Park::Bind(&s.snap.Workers());
+    }
+    if (RunAheadEnabled()) {
+        RegisterRunAhead(sym, fns, s);
+        return;
     }
     const int n = JStars::Resim::RegisterPadImports(sym, fns, &Hook, &s);
     Net::GameLink::AttachResim();

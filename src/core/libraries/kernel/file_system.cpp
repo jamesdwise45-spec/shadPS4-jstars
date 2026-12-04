@@ -57,6 +57,7 @@
 #endif
 #include "jstars/m0/m0.h"
 #include "jstars/net/load_hooks.h"
+#include "jstars/resim/run_ahead_effects.h"
 
 namespace D = Core::Devices;
 namespace fs = std::filesystem;
@@ -686,6 +687,7 @@ s64 PS4_SYSV_ABI write(s32 fd, const void* buf, u64 nbytes) {
         *__Error() = POSIX_EIO;
         return -1;
     }
+    JStars::Resim::RunAhead::NoteHostEffect(JStars::Resim::RunAhead::HostEffect::FileWrite); // run-ahead: no-op unless a chain is open
 
     return file->Write(buf, nbytes);
 }
@@ -767,6 +769,7 @@ s64 PS4_SYSV_ABI readv(s32 fd, const OrbisKernelIovec* iov, s32 iovcnt) {
         return -1;
     }
 
+    JStars::Resim::RunAhead::NoteHostEffect(JStars::Resim::RunAhead::HostEffect::SeqFileRead);
     s64 total_read = 0;
     for (s32 i = 0; i < iovcnt; i++) {
         if (iov[i].iov_len == 0) {
@@ -841,6 +844,7 @@ s64 PS4_SYSV_ABI writev(s32 fd, const OrbisKernelIovec* iov, s32 iovcnt) {
         *__Error() = POSIX_EIO;
         return -1;
     }
+    JStars::Resim::RunAhead::NoteHostEffect(JStars::Resim::RunAhead::HostEffect::FileWrite); // run-ahead: no-op unless a chain is open
 
     s64 total_written = 0;
     for (s32 i = 0; i < iovcnt; i++) {
@@ -905,8 +909,10 @@ s64 PS4_SYSV_ABI posix_lseek(s32 fd, s64 offset, s32 whence) {
     if (whence == 0) {
         origin = Common::FS::SeekOrigin::SetOrigin;
     } else if (whence == 1) {
+        JStars::Resim::RunAhead::NoteHostEffect(JStars::Resim::RunAhead::HostEffect::RelativeSeek);
         origin = Common::FS::SeekOrigin::CurrentPosition;
     } else if (whence == 2) {
+        JStars::Resim::RunAhead::NoteHostEffect(JStars::Resim::RunAhead::HostEffect::RelativeSeek);
         origin = Common::FS::SeekOrigin::End;
     } else if (whence == 3 || whence == 4) {
         // SEEK_DATA / SEEK_HOLE not supported by the backend
@@ -984,6 +990,7 @@ s64 PS4_SYSV_ABI read(s32 fd, void* buf, u64 nbytes) {
         return -1;
     }
 
+    JStars::Resim::RunAhead::NoteHostEffect(JStars::Resim::RunAhead::HostEffect::SeqFileRead); // pread is positioned: not noted
     return ReadFile(file, buf, nbytes);
 }
 
@@ -2531,6 +2538,7 @@ s64 PS4_SYSV_ABI posix_pwritev(s32 fd, const OrbisKernelIovec* iov, s32 iovcnt, 
     SCOPE_EXIT {
         file->Seek(pos);
     };
+    JStars::Resim::RunAhead::NoteHostEffect(JStars::Resim::RunAhead::HostEffect::FileWrite);
     // With O_APPEND the offset is ignored, as on FreeBSD.
     if (!file->Seek(offset) || !SeekToEndIfAppend(file)) {
         *__Error() = POSIX_EIO;

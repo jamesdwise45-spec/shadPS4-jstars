@@ -29,15 +29,19 @@ public:
     void Put(uint64_t key, std::function<void()> fn);
     // Runs the newest request of every key (outside the lock), in key order. Returns how many ran.
     size_t Flush();
+    // Forgets every pending request without running it (run-ahead: the speculative frames that asked were loaded
+    // away; the real frame asks again). Returns how many were dropped.
+    size_t Discard();
     size_t Pending() const;
     uint64_t Held() const;    // requests taken by Put
     uint64_t Replaced() const; // ... that a newer request for the same key replaced (never ran)
     uint64_t Ran() const;     // requests run by Flush
+    uint64_t Discarded() const; // requests dropped by Discard
 
 private:
     mutable std::mutex m_;
     std::map<uint64_t, std::function<void()>> pending_;
-    uint64_t held_ = 0, replaced_ = 0, ran_ = 0;
+    uint64_t held_ = 0, replaced_ = 0, ran_ = 0, discarded_ = 0;
 };
 
 Deferred& Global();

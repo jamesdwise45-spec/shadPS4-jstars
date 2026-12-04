@@ -44,12 +44,15 @@
 using namespace JStars::Resim;
 namespace PG = JStars::Resim::PresentGate;
 
-// The walk and the totals do not read InResim(); Active() does. The emulator links the driver's definition.
+// The walk and the totals do not read InResim() / PresentHeld(); Active() reads PresentHeld(). The emulator links the driver's definition.
 namespace {
 bool g_in_resim = false;
 }
 bool JStars::Resim::InResim() {
     return g_in_resim;
+}
+bool JStars::Resim::PresentHeld() {
+    return g_in_resim; // the driver sets both together for a re-run
 }
 
 namespace {

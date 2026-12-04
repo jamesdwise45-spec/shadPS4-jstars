@@ -14,6 +14,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
 #include "core/signals.h"
+#include "jstars/resim/resim_link.h"
 #include "jstars/snapshot/dirty_hint.h"
 #include "jstars/snapshot/gpu_cow.h"
 #include "video_core/page_manager.h"
@@ -432,7 +433,7 @@ struct SignalImpl : public PageManager::Impl {
         // J-Stars synctest gpu=1: GPU-mapped memory is also write-protected by the snapshot
         // journal; both clients' protections go through one arbiter (see gpu_cow.h). Off
         // otherwise: Protect() below calls the OS exactly as stock.
-        if (JStars::Snapshot::GuestArbiterRequested()) {
+        if (JStars::Snapshot::GuestArbiterRequested() || JStars::Resim::Link::RunAheadEnabled()) {
             JStars::Snapshot::EnableGuestArbiter(&ArbiterOsProtect);
             LOG_INFO(Render, "jstars: GPU page protection goes through the snapshot arbiter");
         }

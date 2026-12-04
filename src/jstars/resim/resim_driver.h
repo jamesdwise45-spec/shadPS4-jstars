@@ -45,6 +45,12 @@ namespace JStars::Resim {
 /// True while the guest runs a re-simulated frame (video-out flips, GPU submits and sound starts must be skipped).
 /// Any thread may read it.
 bool InResim();
+/// True while the running frame must not reach the screen (PresentGate::Active: GPU submits walked for their
+/// completion signals only, flips completed at once, vblank waits return at once). The driver sets it together with
+/// InResim() (a re-run is neither heard nor shown); run-ahead (run_ahead.h) sets it on its own after each Run: its real
+/// frames are heard but not shown, its newest speculative frame is shown but not heard.
+bool PresentHeld();
+void SetPresentHeld(bool on);
 /// Whether re-run frames take the present gate (InResim() reports them; default true). False: re-run frames submit
 /// GPU work and flips like first runs (a diagnostic switch, JSTARS_NETPLAY_RESIM_GATE=0).
 void SetPresentGateEnabled(bool on);

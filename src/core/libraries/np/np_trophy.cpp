@@ -19,6 +19,7 @@
 #include "core/libraries/np/trophy_ui.h"
 #include "core/libraries/system/userservice.h"
 #include "core/memory/kernel.h"
+#include "jstars/resim/run_ahead_effects.h"
 
 namespace Libraries::Np::NpTrophy {
 
@@ -1077,6 +1078,17 @@ int PS4_SYSV_ABI sceNpTrophyUnlockTrophy(OrbisNpTrophyContext context, OrbisNpTr
 
     if (platinumId == nullptr)
         return ORBIS_NP_TROPHY_ERROR_INVALID_ARGUMENT;
+
+    if (JStars::Resim::RunAhead::Speculative()) [[unlikely]] {
+        // Run-ahead frame (thrown away at the next load): held; it runs if the frame is kept, else the real frame
+        // asks again when it gets there.
+        JStars::Resim::RunAhead::HoldEffect([context, handle, trophyId] {
+            OrbisNpTrophyId platinum = ORBIS_NP_TROPHY_INVALID_TROPHY_ID;
+            sceNpTrophyUnlockTrophy(context, handle, trophyId, &platinum);
+        });
+        *platinumId = ORBIS_NP_TROPHY_INVALID_TROPHY_ID;
+        return ORBIS_OK;
+    }
 
     Common::SlotId contextId;
     contextId.index = context - 1;
