@@ -598,8 +598,11 @@ inline void Flow::reply(int id, const Reply& r)
         if (screen_ != Screen::RoomList) return;
         if (!r.ok()) { if (!list_loaded_) error(r, AfterOk::Stay); return; }
         list_ = r.rooms;
-        // only same-mode, same-release rooms are ever shown (the Worker filters too; a lax answer never reaches the player)
-        list_.erase(std::remove_if(list_.begin(), list_.end(), [this](const Room& x) { return x.mode != cfg_.who.mode || x.build != cfg_.who.build; }), list_.end());
+        // only same-mode, same-release rooms are ever shown (the Worker filters too and sends "build" with each room; a
+        // room without it is judged on its mode alone, BRANCH_REVIEW 7)
+        list_.erase(std::remove_if(list_.begin(), list_.end(), [this](const Room& x) {
+                        return x.mode != cfg_.who.mode || (!x.build.empty() && x.build != cfg_.who.build);
+                    }), list_.end());
         list_loaded_ = true;
         focus_ = std::min(focus_, std::max(0, static_cast<int>(list_.size()) - 1));
         return;

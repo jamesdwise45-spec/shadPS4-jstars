@@ -142,6 +142,12 @@ int main()
         CHECK(parse_handoff(handoff_json(ret), kLaunch, kNow, &rb).empty() && rb.rematch && rb.host);
         CHECK(env_of(handoff_env(rb), kEnvLobbyRematchHost) == "1");
         ret.host = false;
+        // BRANCH_REVIEW 5: Rematch only after the post-match menu; a mid-fight leave is "the other player left"
+        CHECK(normal_match_end(false, true, true, false, false));    // this side saw the post-match menu
+        CHECK(normal_match_end(false, true, false, true, true));     // the other's goodbye while on that menu
+        CHECK(!normal_match_end(false, true, false, true, false));   // the other left mid-fight
+        CHECK(!normal_match_end(false, false, false, true, true));   // no fight played
+        CHECK(!normal_match_end(true, true, true, false, true));     // this side left
         // B2 / B8: a lobby player never gets join-code, port, input-delay or relay advice
         {
             const std::string fw = lobby_words("Could not reach the other player. Check the join code. Over the internet the host must "

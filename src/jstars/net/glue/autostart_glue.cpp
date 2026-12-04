@@ -460,9 +460,13 @@ void OnLinkEnded(int end_kind, bool by_local_leave, const std::string& end_line,
     }
     const auto kind = static_cast<EndKind>(end_kind);
     std::string reason;
-    // after a played fight, the other side leaving is the match's normal end (both PCs leave at the post-match menu;
-    // one says goodbye first): not "the other player left", and Rematch is offered
-    const bool normal_end = !s.leaving.load() && s.fight_seen && (s.post_match_left || kind == EndKind::PeerLeft);
+    // a normal end is decided from the post-match state only (BRANCH_REVIEW 5): this side saw the main menu after a
+    // fight (post_match_left), or the other side's goodbye came while this side is on that menu already (both PCs reach
+    // it on the same frame; one says goodbye first). A leave in the middle of a fight is "the other player left".
+    const bool peer_left = kind == EndKind::PeerLeft;
+    const bool on_menu = s.fight_seen && peer_left && ReadProbe().screen == MenuProbe::Screen::Menu;
+    const bool normal_end =
+        JStars::Online::Lobby::normal_match_end(s.leaving.load(), s.fight_seen, s.post_match_left, peer_left, on_menu);
     // TEST ONLY: the lobby autopilot's planned leave on the other PC is its normal end too (it rematches by itself)
     const bool ap_end = s.ap_leave_s > 0 && kind == EndKind::PeerLeft && !s.leaving.load();
     if (normal_end || ap_end || by_local_leave || s.post_match_left || s.leaving.load()) {

@@ -973,6 +973,18 @@ int main()
         pump(l);
         for (const auto& row : l.flow.view().rows) CHECK(row.value.find("Base") == std::string::npos);
         g_srv.lax_mode = false;
+        // BRANCH_REVIEW 7: a room without "build" is kept (mode alone); another build or mode is dropped
+        Client nb(cfg("5a5a00005a5a00005a5a00005a5acccc", "Shanks"));
+        g_srv.inject.push_back({200, R"({"rooms":[)"
+                                     R"({"id":"r1","name":"NoBuild","mode":"enhanced","privacy":"open","state":"open","slots":[{"name":"X"},null]},)"
+                                     R"({"id":"r2","name":"OtherBuild","mode":"enhanced","build":"b9","privacy":"open","state":"open","slots":[{"name":"Y"},null]},)"
+                                     R"({"id":"r3","name":"BaseRoom","mode":"base","build":"b1","privacy":"open","state":"open","slots":[{"name":"Z"},null]},)"
+                                     R"({"id":"r4","name":"SameBuild","mode":"enhanced","build":"b1","privacy":"open","state":"open","slots":[{"name":"W"},null]}]})"});
+        nb.flow.open(Entry::RoomList);
+        pump(nb);
+        const FlowView nv = nb.flow.view();
+        CHECK(nv.rows.size() == 2 && nv.rows[0].label == "NoBuild" && nv.rows[1].label == "SameBuild");
+        g_srv.inject.clear();
     }
 
     std::printf("lobby_flow_test: %d checks, %d failed\n", checks, fails);

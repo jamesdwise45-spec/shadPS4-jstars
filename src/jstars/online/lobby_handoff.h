@@ -213,6 +213,15 @@ inline bool req_bye(const Handoff& link, Request* out, const std::string& reason
     return true;
 }
 
+// A linked match's normal end, from the post-match state only (BRANCH_REVIEW 5): a fight was played and this side saw the
+// post-match main menu, or the other side's goodbye came while this side is on that menu (both PCs reach it on the same
+// frame; one says goodbye first). This side leaving, or the other side leaving in the middle of a fight, is not one:
+// then the lobby says "The other player left the match." and offers no Rematch.
+inline bool normal_match_end(bool leaving, bool fight_seen, bool post_match_left, bool peer_left, bool on_menu)
+{
+    return !leaving && fight_seen && (post_match_left || (peer_left && on_menu));
+}
+
 // The words a lobby player sees after a linked match ended or failed (UX review B2, B8): no join-code, port-forwarding,
 // input-delay or relay advice (none of it is a lobby player's to act on, and this build has no relay); anything else as is.
 inline std::string lobby_words(const std::string& why)
