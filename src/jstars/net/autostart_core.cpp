@@ -132,6 +132,13 @@ void Route::Press(uint64_t b, uint16_t buttons, Output& out, const char* why) {
     out.event = std::string("press ") + why + " on " + MenuProbe::ScreenName(screen_);
 }
 
+bool Route::FramesPassed(const Observation& obs, uint64_t since_b, uint64_t since_f, int frames) const {
+    if (obs.flips > 0 && since_f > 0) {
+        return obs.flips - since_f >= static_cast<uint64_t>(frames);
+    }
+    return obs.boundary - since_b >= 2 * static_cast<uint64_t>(frames); // 2 boundaries per frame (2P netplay)
+}
+
 void Route::Fail(const std::string& why, Output& out) {
     phase_ = Phase::Failed;
     fail_ = why;
@@ -186,6 +193,8 @@ Output Route::StepProbe(const Observation& obs) {
         }
         screen_ = s;
         screen_since_ = b;
+        screen_flips_ = obs.flips;
+        save_lefts_ = 0;
         ready_run_ = 0;
         press_until_ = 0; // a press never carries over to the next screen
         last_press_.reset();
@@ -294,12 +303,20 @@ Output Route::StepProbe(const Observation& obs) {
         break;
     case Screen::Save:
         // "Save data loaded successfully" (OK only: Left does nothing) or, with no save, "create save data?" whose
-        // cursor starts on No (tests/pad/boot_to_menu.txt: LEFT, then CROSS). Left before every Cross, so a Left
-        // lost while the dialog was still coming up is made again before the repeat.
-        if (last_was_move_ && last_press_) {
-            confirm();
-        } else {
-            move(kLeft);
+        // cursor starts on No (tests/pad/boot_to_menu.txt: LEFT, then CROSS). The probe cannot read that dialog's
+        // cursor (press/save +0x60 is all it knows), so timing stands in: the Left only once the screen has been up
+        // save_yes_frames game frames, a second Left save_yes_frames later (a first one the dialog was not taking yet), the
+        // Cross save_yes_frames after that; the same again before a repeat.
+        if (save_lefts_ == 0 ? FramesPassed(obs, screen_since_, screen_flips_, t_.save_yes_frames)
+                             : FramesPassed(obs, left_at_, left_flips_, t_.save_yes_frames)) {
+            if (save_lefts_ < 2) {
+                ++save_lefts_;
+                left_at_ = b, left_flips_ = obs.flips;
+                move(kLeft);
+            } else {
+                save_lefts_ = 0;
+                confirm();
+            }
         }
         break;
     case Screen::Menu:

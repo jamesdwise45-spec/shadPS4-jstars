@@ -4,6 +4,10 @@
 #include "jstars/launcher/firewall.h"
 
 #include <cstdint>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -14,6 +18,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <netfw.h>
 #include <shellapi.h>
 #endif
 
@@ -134,6 +141,93 @@ bool RuleExists() {
     return code == 0; // netsh exits 1 when no rule matches
 }
 
+std::filesystem::path SelfExe() {
+    std::wstring buf(32768, wchar_t{0});
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    buf.resize(n);
+    return std::filesystem::path(buf);
+}
+
+/// What Windows Firewall says about this program. Reading needs no admin rights; nothing is changed.
+Status Query(const std::filesystem::path& exe) {
+    Status st;
+    const HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninit = SUCCEEDED(ci);
+    INetFwPolicy2* pol = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER,
+                                   __uuidof(INetFwPolicy2), reinterpret_cast<void**>(&pol))) &&
+        pol != nullptr) {
+        long types = 0;
+        pol->get_CurrentProfileTypes(&types);
+        bool any_on = false, any_notify = false;
+        for (const NET_FW_PROFILE_TYPE2 p :
+             {NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC}) {
+            if ((types & p) == 0) {
+                continue;
+            }
+            VARIANT_BOOL on = VARIANT_FALSE, off = VARIANT_TRUE;
+            if (SUCCEEDED(pol->get_FirewallEnabled(p, &on)) && on == VARIANT_TRUE) {
+                any_on = true;
+                if (SUCCEEDED(pol->get_NotificationsDisabled(p, &off)) && off == VARIANT_FALSE) {
+                    any_notify = true;
+                }
+            }
+        }
+        st.enabled = any_on;
+        st.notifications = any_notify;
+        std::error_code ec;
+        const std::wstring want = std::filesystem::weakly_canonical(exe, ec).wstring();
+        INetFwRules* rules = nullptr;
+        if (SUCCEEDED(pol->get_Rules(&rules)) && rules != nullptr) {
+            IUnknown* unk = nullptr;
+            if (SUCCEEDED(rules->get__NewEnum(&unk)) && unk != nullptr) {
+                IEnumVARIANT* en = nullptr;
+                if (SUCCEEDED(unk->QueryInterface(__uuidof(IEnumVARIANT), reinterpret_cast<void**>(&en))) &&
+                    en != nullptr) {
+                    st.known = true;
+                    VARIANT v;
+                    VariantInit(&v);
+                    ULONG got = 0;
+                    while (en->Next(1, &v, &got) == S_OK && got == 1) {
+                        if (v.vt == VT_DISPATCH && v.pdispVal != nullptr) {
+                            INetFwRule* r = nullptr;
+                            if (SUCCEEDED(v.pdispVal->QueryInterface(__uuidof(INetFwRule),
+                                                                     reinterpret_cast<void**>(&r))) &&
+                                r != nullptr) {
+                                BSTR app = nullptr;
+                                if (SUCCEEDED(r->get_ApplicationName(&app)) && app != nullptr) {
+                                    if (_wcsicmp(app, want.c_str()) == 0) {
+                                        st.rule = true;
+                                        VARIANT_BOOL on = VARIANT_FALSE;
+                                        NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_OUT;
+                                        NET_FW_ACTION act = NET_FW_ACTION_ALLOW;
+                                        if (SUCCEEDED(r->get_Enabled(&on)) && on == VARIANT_TRUE &&
+                                            SUCCEEDED(r->get_Direction(&dir)) && dir == NET_FW_RULE_DIR_IN &&
+                                            SUCCEEDED(r->get_Action(&act)) && act == NET_FW_ACTION_BLOCK) {
+                                            st.blocked = true;
+                                        }
+                                    }
+                                    SysFreeString(app);
+                                }
+                                r->Release();
+                            }
+                        }
+                        VariantClear(&v);
+                    }
+                    en->Release();
+                }
+                unk->Release();
+            }
+            rules->Release();
+        }
+        pol->Release();
+    }
+    if (uninit) {
+        CoUninitialize();
+    }
+    return st;
+}
+
 bool AddRule(const std::string& exe_utf8) {
     const std::wstring exe = SystemExe(L"WindowsPowerShell\\v1.0\\powershell.exe");
     const std::wstring args = L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " +
@@ -158,6 +252,18 @@ bool AddRule(const std::string& exe_utf8) {
 
 #else
 
+std::filesystem::path SelfExe() {
+    std::error_code ec;
+    return std::filesystem::read_symlink("/proc/self/exe", ec);
+}
+
+Status Query(const std::filesystem::path&) {
+    Status st; // no firewall prompt outside Windows
+    st.known = true;
+    st.enabled = false;
+    return st;
+}
+
 bool RuleExists() {
     return true; // nothing to ask elsewhere
 }
@@ -167,5 +273,29 @@ bool AddRule(const std::string&) {
 }
 
 #endif
+
+// One query at a time: a call while one runs shares it (the COM walk over every rule can take seconds). The thread
+// holds only its own copies (the promise, the path), so nothing waits for it and nothing it uses goes away under it;
+// at most one runs past a caller's timeout, and the next call takes its answer instead of starting another.
+std::shared_future<Status> QueryAsync(const std::filesystem::path& exe) {
+    static std::mutex m;
+    static std::shared_future<Status> running;
+    std::scoped_lock lock{m};
+    if (running.valid() && running.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        return running;
+    }
+    auto promise = std::make_shared<std::promise<Status>>();
+    running = promise->get_future().share();
+    std::thread([promise, exe] { promise->set_value(Query(exe)); }).detach();
+    return running;
+}
+
+Status QueryWithin(const std::filesystem::path& exe, int ms) {
+    const std::shared_future<Status> f = QueryAsync(exe);
+    if (f.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
+        return f.get();
+    }
+    return Status{}; // unknown: Decide asks nothing and blocks nothing
+}
 
 } // namespace JStars::Launcher::Firewall

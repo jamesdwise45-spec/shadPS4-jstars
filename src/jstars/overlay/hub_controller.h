@@ -10,8 +10,9 @@
 #include "jstars/overlay/hub_bridge.h"
 
 // Connects the hub's page model to its backends: the profile store, the saved online settings and
-// the server reachability check. Lives on the render thread (the overlay's Draw); the reachability
-// check runs on its own thread and reports back through Poll().
+// the firewall question (status read and the elevated helper, each on its own thread, answered through
+// Poll()). Lives on the render thread (the overlay's Draw). Online is always on (owner 2026-12-04);
+// nothing here contacts a server.
 namespace JStars::Overlay::HubController {
 
 /// The folder holding profiles, bindings and online.json (<user dir>/jstars).
@@ -29,9 +30,8 @@ void OpenLobbyRematch();
 /// The model's current view.
 Online::Hub::View View();
 
-/// Saved online settings (online.json). Fresh installs: offline, no server.
+/// Saved online settings (online.json; an older file's "online" key is ignored: always on).
 struct Saved {
-    bool online = false;
     Online::Hub::Settings settings;
 };
 Saved LoadSaved(const std::filesystem::path& file);

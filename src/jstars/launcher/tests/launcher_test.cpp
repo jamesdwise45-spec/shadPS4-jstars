@@ -301,9 +301,8 @@ int main(int argc, char** argv) {
         CHECK(t.find("Allow") != std::string::npos && t.find("ollback") == std::string::npos, "prompt text");
     }
 
-    // Online lives only in the game (owner 2026-12-04): no launcher row turns it on or off, opens the lobby or Host /
-    // Join, and no launcher page or help line mentions online, the lobby, hosting or joining. The game's switch
-    // (online.json) reaches the model through SetOnline (the app reads it before every start and hand-off).
+    // Online lives only in the game and is always on (owner 2026-12-04): no launcher row turns it on or off, opens the
+    // lobby or Host / Join, and no launcher page or help line mentions online, the lobby, hosting or joining.
     {
         Settings st;
         st.game_dir = "D:\\g";
@@ -351,16 +350,12 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // the game's switch reaches the model without a dialog; a setup-check build ignores it
+        // a fresh install counts as online (launcher.json says off, or nothing); a setup-check build has none
         Model m(st, ModelConfig{true, false, "tb1-test"});
-        CHECK(!m.GetSettings().online, "fresh: off");
-        m.SetOnline(true);
-        CHECK(m.GetSettings().online && m.GetDialog() == DialogKind::None, "on from the game, nothing asked");
-        m.SetOnline(false);
-        CHECK(!m.GetSettings().online, "off from the game");
-        Model t0(st, ModelConfig{false, false, "tb0-x"});
-        t0.SetOnline(true);
-        CHECK(!t0.GetSettings().online, "tb0: stays off");
+        CHECK(m.GetSettings().online && m.GetDialog() == DialogKind::None, "fresh install: online, nothing asked");
+        Settings on = st;
+        on.online = true;
+        CHECK(!Model(on, ModelConfig{false, false, "tb0-x"}).GetSettings().online, "tb0: none");
     }
 
     // ---- the game folder check ----------------------------------------------------------------

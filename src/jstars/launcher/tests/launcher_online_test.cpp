@@ -233,22 +233,16 @@ int main(int argc, char** argv) {
         CHECK(Contains(JoinCheck("UUUU", nullptr), "never use"), "bad character");
     }
 
-    // ---- Host: online asks first, addresses, Start hosting, the code, Stop --------------------------
+    // ---- Host: addresses, Start hosting, the code, Stop (online is always on: no question) -----------------
     {
         Model m(Ready(), Config());
         View v = m.BuildView();
-        CHECK(!m.GetSettings().online, "fresh install: online off");
+        CHECK(m.GetSettings().online, "fresh install: online (always on)");
         // no main-page row any more (owner 2026-12-04): the test / command-line opener
         CHECK(RowIndex(v, RowId::HostMatch) < 0 && RowIndex(v, RowId::JoinMatch) < 0, "no Host / Join rows on Main");
-        CHECK(m.OpenHostJoin(Page::Host) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline,
-              "Host asks to turn online on");
-        CHECK(m.BuildView().buttons.size() == 2 && m.BuildView().buttons[1].focused, "Cancel focused");
-        CHECK(m.Feed(Input::Confirm) == Action::None && !m.GetSettings().online && m.GetPage() == Page::Main,
-              "Cancel: still off, still Main");
-        m.OpenHostJoin(Page::Host);
-        m.Feed(Input::Left);
-        CHECK(m.Feed(Input::Confirm) == Action::SaveSettings && m.GetSettings().online && m.GetPage() == Page::Host,
-              "Turn on: online saved and the Host page opens");
+        CHECK(m.OpenHostJoin(Page::Host) == Action::None && m.GetDialog() == DialogKind::None &&
+                  m.GetPage() == Page::Host,
+              "the Host page opens with nothing asked");
         CHECK(m.WantsAddresses(), "Host page asks for the addresses");
         v = m.BuildView();
         CHECK(Row(v, RowId::HostAddress) && Row(v, RowId::HostAddress)->value == "Looking...", "looking");
@@ -410,9 +404,8 @@ int main(int argc, char** argv) {
         Model m(Ready(), Config());
         const View mv = m.BuildView();
         CHECK(RowIndex(mv, RowId::JoinMatch) < 0 && m.OpenHostJoin(Page::Join) == Action::None &&
-                  m.GetDialog() == DialogKind::ConfirmOnline,
-              "Join (test opener) asks first");
-        CHECK(m.ClickButton(0) == Action::SaveSettings && m.GetPage() == Page::Join, "click Turn on: Join page");
+                  m.GetDialog() == DialogKind::None && m.GetPage() == Page::Join,
+              "Join (test opener) opens with nothing asked");
     }
 
     // ---- Check this PC ----------------------------------------------------------------------------

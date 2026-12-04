@@ -15,20 +15,11 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/scm_rev.h"
+#include "jstars/launcher/firewall.h"
 #include "jstars/overlay/hub_controller.h"
 #include "jstars/overlay/lobby_controller.h"
 #include "jstars/profile/profile_store.h"
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
 
 namespace JStars::Overlay::HubController {
 
@@ -39,12 +30,16 @@ namespace fs = std::filesystem;
 
 constexpr const char* kSavedFile = "online.json";
 constexpr int kSavedVersion = 1;
-constexpr int kConnectTimeoutMs = 3000;
 
-// The reachability check's answer, written by its thread and read by Poll().
-struct Reach {
+// Windows Firewall (launcher/firewall.h): the status read when the hub first opens, and the elevated helper after Allow.
+// Both run on detached threads holding only shared copies; Poll() picks the answers up on the render thread.
+struct FwCheck {
     std::mutex m;
-    std::optional<std::string> error; // set when done; empty string = reachable
+    bool done = false, due = false, blocked = false;
+};
+struct FwAdd {
+    std::mutex m;
+    bool done = false, ok = false;
 };
 
 struct State {
@@ -52,7 +47,9 @@ struct State {
     std::unique_ptr<Profile::Store> store;
     std::unique_ptr<Hub::Model> model;
     Saved saved;
-    std::shared_ptr<Reach> reach;
+    std::shared_ptr<FwCheck> fw_check;
+    std::shared_ptr<FwAdd> fw_add;
+    int fw_lobby = -1; // the lobby entry to open once the firewall helper is done
 };
 
 State& Get() {
@@ -136,88 +133,6 @@ Hub::Relay RelayFrom(const std::string& s) {
     return Hub::Relay::Auto;
 }
 
-// Tries a TCP connection to "host:port" within the timeout. Empty string on success.
-std::string TryConnect(const std::string& server) {
-    const auto colon = server.rfind(':');
-    if (colon == std::string::npos || colon == 0) {
-        return "No server is set.";
-    }
-    const std::string host = server.substr(0, colon), port = server.substr(colon + 1);
-#ifdef _WIN32
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        return "Networking is not available.";
-    }
-#endif
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    std::string error = "The server's address could not be found.";
-    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) == 0) {
-        error = "The server did not answer.";
-        for (addrinfo* a = res; a != nullptr; a = a->ai_next) {
-#ifdef _WIN32
-            SOCKET s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-            if (s == INVALID_SOCKET) {
-                continue;
-            }
-            u_long nb = 1;
-            ioctlsocket(s, FIONBIO, &nb);
-            connect(s, a->ai_addr, static_cast<int>(a->ai_addrlen));
-            fd_set wr, ex;
-            FD_ZERO(&wr);
-            FD_ZERO(&ex);
-            FD_SET(s, &wr);
-            FD_SET(s, &ex);
-            timeval tv{kConnectTimeoutMs / 1000, (kConnectTimeoutMs % 1000) * 1000};
-            const bool ok = select(0, nullptr, &wr, &ex, &tv) > 0 && FD_ISSET(s, &wr);
-            closesocket(s);
-#else
-            int s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-            if (s < 0) {
-                continue;
-            }
-            fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
-            connect(s, a->ai_addr, a->ai_addrlen);
-            pollfd p{s, POLLOUT, 0};
-            int soerr = 1;
-            socklen_t len = sizeof(soerr);
-            const bool ok = poll(&p, 1, kConnectTimeoutMs) > 0 &&
-                            getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &len) == 0 && soerr == 0;
-            close(s);
-#endif
-            if (ok) {
-                error.clear();
-                break;
-            }
-        }
-        freeaddrinfo(res);
-    }
-#ifdef _WIN32
-    WSACleanup();
-#endif
-    return error;
-}
-
-void StartReachCheck(const std::string& server) {
-    auto& s = Get();
-    auto reach = std::make_shared<Reach>();
-    s.reach = reach;
-    std::thread([reach, server] {
-        std::string error = TryConnect(server);
-        std::scoped_lock lock{reach->m};
-        reach->error = std::move(error);
-    }).detach();
-}
-
-void Persist() {
-    auto& s = Get();
-    if (!WriteSaved(Root() / kSavedFile, s.saved)) {
-        LOG_ERROR(Lib_Pad, "jstars hub: could not write {}", (Root() / kSavedFile).string());
-    }
-}
-
 // The lobby's player: the profile bound to controller 1 (its name), else "Player".
 LobbyController::Player LobbyPlayer() {
     auto& s = Get();
@@ -237,27 +152,23 @@ void Handle(const Hub::Action& a) {
     case Hub::ActionKind::None:
     case Hub::ActionKind::Close:
         break;
-    case Hub::ActionKind::EnableOnline:
-        if (a.settings.server.empty()) {
-            // the lobby service (no hub server of its own): the player's Yes turns online on. online.json is the one
-            // online switch (owner 2026-12-04: online lives only in the game); the launcher reads it before every
-            // start and hand-off (it asks the firewall question there, before a linked match, when one is due).
-            s.saved.online = true;
-            Persist();
-            s.model->set_online(true);
-            LOG_INFO(Lib_Pad, "jstars hub: online on (lobby service)");
-            break;
-        }
-        LOG_INFO(Lib_Pad, "jstars hub: checking server {}", a.settings.server);
-        StartReachCheck(a.settings.server);
+    case Hub::ActionKind::AllowFirewall: {
+        // the game's own question (owner 2026-12-04): one UAC prompt from this process, never silent; only the
+        // J-Stars allow rule is added or replaced, block rules are never touched (Firewall::RuleScript)
+        LOG_INFO(Lib_Pad, "jstars hub: firewall: Allow (the Windows prompt follows)");
+        auto add = std::make_shared<FwAdd>();
+        s.fw_add = add;
+        s.fw_lobby = a.lobby;
+        const auto exe8 = Launcher::Firewall::SelfExe().u8string();
+        const std::string exe(exe8.begin(), exe8.end());
+        std::thread([add, exe] {
+            const bool ok = Launcher::Firewall::AddRule(exe);
+            std::scoped_lock lock{add->m};
+            add->ok = ok;
+            add->done = true;
+        }).detach();
         break;
-    case Hub::ActionKind::DisableOnline:
-        LobbyController::Shutdown(); // leave a room / give a search back first
-        s.saved.online = false;
-        Persist();
-        s.model->set_online(false);
-        LOG_INFO(Lib_Pad, "jstars hub: online off");
-        break;
+    }
     case Hub::ActionKind::SaveSettings: {
         Saved next = s.saved;
         next.settings = a.settings;
@@ -316,7 +227,6 @@ Saved LoadSaved(const fs::path& file) {
         if (j.value("version", 0) > kSavedVersion) {
             return out; // newer build's file: read nothing, write nothing over it until saved
         }
-        out.online = j.value("online", false);
         auto& st = out.settings;
         st.server = j.value("server", std::string{});
         st.relay = RelayFrom(j.value("relay", std::string{"auto"}));
@@ -336,7 +246,7 @@ Saved LoadSaved(const fs::path& file) {
 bool WriteSaved(const fs::path& file, const Saved& saved) {
     const auto& st = saved.settings;
     const nlohmann::json j = {
-        {"version", kSavedVersion}, {"online", saved.online},
+        {"version", kSavedVersion},
         {"server", st.server},      {"relay", RelayName(st.relay)},
         {"udp_port", st.udp_port},  {"upnp", st.upnp},
         {"input_delay", st.input_delay}, {"default_profile", st.default_profile},
@@ -355,8 +265,7 @@ void Init() {
     s.store = std::make_unique<Profile::Store>(Root());
     s.saved = LoadSaved(Root() / kSavedFile);
 
-    Hub::Config c;
-    c.online = s.saved.online;
+    Hub::Config c; // online is always on (owner 2026-12-04): the hub opens straight into the lobby home
     c.saved = s.saved.settings;
     c.profiles = ProfileList(*s.store);
     c.bindings = s.store->Bindings();
@@ -376,8 +285,21 @@ void Init() {
     c.lobby_quick_in_base = LobbyController::QuickInBase();
     c.lobby_launcher = LobbyController::Launcher();
     s.model = std::make_unique<Hub::Model>(std::move(c));
-    LOG_INFO(Lib_Pad, "jstars hub: {} profiles, online {}", ProfileList(*s.store).size(),
-             s.saved.online ? "on" : "off");
+    LOG_INFO(Lib_Pad, "jstars hub: {} profiles", ProfileList(*s.store).size());
+    // the firewall question's status: read once, on its own thread (COM walks every rule; netsh); local only, nothing
+    // is sent anywhere. The hub asks when it is due (Hub::Model::set_firewall).
+    auto check = std::make_shared<FwCheck>();
+    s.fw_check = check;
+    std::thread([check] {
+        namespace FW = Launcher::Firewall;
+        const FW::Status st = FW::QueryWithin(FW::SelfExe(), 20000);
+        const bool rule = FW::RuleExists(); // the J-Stars allow rule
+        std::scoped_lock lock{check->m};
+        check->blocked = st.known && st.enabled && st.blocked;
+        // due: no allow rule yet and Windows would stop the traffic (unknown status: ask, as the launcher did)
+        check->due = !rule && !check->blocked && !(st.known && (st.rule || !st.enabled));
+        check->done = true;
+    }).detach();
 }
 
 bool Feed(Bridge::Input input) {
@@ -393,26 +315,30 @@ bool Feed(Bridge::Input input) {
 
 void Poll() {
     auto& s = Get();
-    if (!s.reach) {
-        return;
+    if (s.fw_check) {
+        std::scoped_lock lock{s.fw_check->m};
+        if (s.fw_check->done) {
+            LOG_INFO(Lib_Pad, "jstars hub: firewall: question {}{}", s.fw_check->due ? "due" : "not due",
+                     s.fw_check->blocked ? " (a block rule names the game)" : "");
+            s.model->set_firewall(s.fw_check->due, s.fw_check->blocked);
+            s.fw_check.reset();
+        }
     }
-    std::optional<std::string> error;
-    {
-        std::scoped_lock lock{s.reach->m};
-        error = s.reach->error;
-    }
-    if (!error) {
-        return;
-    }
-    s.reach.reset();
-    if (error->empty()) {
-        s.saved.online = true;
-        Persist();
-        s.model->set_online(true);
-        LOG_INFO(Lib_Pad, "jstars hub: online on");
-    } else {
-        s.model->server_unreachable(*error);
-        LOG_INFO(Lib_Pad, "jstars hub: server unreachable: {}", *error);
+    if (s.fw_add) {
+        bool done = false, ok = false;
+        {
+            std::scoped_lock lock{s.fw_add->m};
+            done = s.fw_add->done, ok = s.fw_add->ok;
+        }
+        if (done) {
+            s.fw_add.reset();
+            LOG_INFO(Lib_Pad, "jstars hub: firewall rule {}", ok ? "added" : "not added (no at the prompt, or failed)");
+            s.model->firewall_result(ok);
+            if (s.fw_lobby >= 0) {
+                LobbyController::Open(s.fw_lobby, LobbyPlayer());
+                s.fw_lobby = -1;
+            }
+        }
     }
 }
 

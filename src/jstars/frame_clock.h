@@ -29,6 +29,9 @@ void OnFlipSubmit();
 bool OnPadRead(s32 handle);
 /// Boundaries seen so far (the current frame number). 0 before the first boundary.
 u64 Frame();
+/// Flips submitted so far (game frames shown; under netplay a frame spans more than one boundary). 0 while the clock
+/// is off.
+u64 Flips();
 /// Writes "# mark <name> <frame>" into the frame log.
 void OnMark(const char* name);
 

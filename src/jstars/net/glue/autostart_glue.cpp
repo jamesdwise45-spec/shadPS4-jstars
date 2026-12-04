@@ -342,6 +342,7 @@ void OnPadRead(int pad_index, bool boundary, Libraries::Pad::OrbisPadData* data,
         if (!s.route->Finished() && !s.leaving.load()) {
             Autostart::Observation ob;
             ob.boundary = b;
+            ob.flips = JStars::FrameClock::Flips();
             ob.file_reads = JStars::M0::g_file_reads.load(std::memory_order_relaxed);
             ob.reading = ReadProbe();
             s.last = s.route->Step(ob);
@@ -399,7 +400,18 @@ Cover GetCover() {
     }
     auto& s = Get();
     c.show = s.cover.load();
-    if (!c.show) {
+    // TEST ONLY (JSTARS_TEST_AUTOSTART_NOCOVER=1): the cover is not drawn, so the menus under it can be screenshot.
+    // Everything else is as before (pads masked, the cap, the Circle hold).
+    static const bool hidden = [] {
+        const char* v = std::getenv("JSTARS_TEST_AUTOSTART_NOCOVER");
+        const bool on = v != nullptr && v[0] == '1';
+        if (on) {
+            LOG_WARNING(Lib_Pad, "jstars autostart: TEST ONLY: the Connecting cover is not drawn (JSTARS_TEST_AUTOSTART_NOCOVER)");
+        }
+        return on;
+    }();
+    if (!c.show || hidden) {
+        c.show = false;
         return c;
     }
     c.step = s.step.load();

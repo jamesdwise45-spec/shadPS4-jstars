@@ -229,11 +229,6 @@ public:
     Action OpenHostJoin(Page target) {
         return target == Page::Host || target == Page::Join ? OpenOnline(target) : Action::None;
     }
-    /// The in-game online switch (the game's online.json, read by the app before each start and hand-off): no dialog,
-    /// nothing asked. Ignored when this build has no online play.
-    void SetOnline(bool on) {
-        s_.online = on && c_.online_available;
-    }
     /// The online session's game closed: back to Main; `text` (if any) in a dialog.
     void NetplayEnded(const std::string& text, bool stopped_by_player);
     /// The game's connection status file (traversal/status.h) and the seconds since the game started.

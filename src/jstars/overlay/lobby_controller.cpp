@@ -118,16 +118,27 @@ private:
             a.id = job.id;
             if (cli->is_valid()) {
                 const httplib::Headers headers{{"User-Agent", "jstars-lobby/1"}};
-                auto res = job.req.method == "GET"
-                               ? cli->Get(job.req.path, headers)
-                               : cli->Post(job.req.path, headers, job.req.body, "application/json");
-                if (res) {
-                    // capped: a longer answer is not parsed at all (PRERELEASE S10)
-                    a.reply = res->body.size() > L::kMaxAnswerBytes ? L::parse(res->status, "")
-                                                                    : L::parse(res->status, res->body);
-                    if (res->body.size() > L::kMaxAnswerBytes) {
-                        a.reply.err = L::Err::BadAnswer;
+                // capped while reading (FIX_REVIEW 5): past kMaxAnswerBytes the read stops, nothing more is held, and
+                // the answer is not parsed at all (PRERELEASE S10)
+                std::string body;
+                bool too_big = false;
+                const auto receive = [&body, &too_big](const char* data, size_t n) {
+                    if (n > L::kMaxAnswerBytes - body.size()) {
+                        too_big = true;
+                        return false;
                     }
+                    body.append(data, n);
+                    return true;
+                };
+                auto res = job.req.method == "GET"
+                               ? cli->Get(job.req.path, headers, receive)
+                               : cli->Post(job.req.path, headers, job.req.body, "application/json", receive);
+                if (too_big) {
+                    cli.reset(); // the rest of that answer is still on the connection
+                    a.reply = L::parse(res ? res->status : 0, "");
+                    a.reply.err = L::Err::BadAnswer;
+                } else if (res) {
+                    a.reply = L::parse(res->status, body);
                 } else {
                     cli.reset(); // a fresh connection next time
                     a.reply = L::parse(0, "");

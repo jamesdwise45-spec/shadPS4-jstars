@@ -90,6 +90,7 @@ struct State {
     // 1212, 4412). The game reads the pad once per iteration.
     bool per_read = false;
     std::atomic<u64> frame{0};
+    std::atomic<u64> flips_total{0};
 };
 
 bool EnvSet(const char* name) {
@@ -149,6 +150,7 @@ void OnFlipSubmit() {
     if (auto* s = Get()) {
         std::scoped_lock lock{s->mutex};
         ++s->flips;
+        s->flips_total.fetch_add(1, std::memory_order_relaxed);
         s->last_flip_tid = ThisThreadId();
     }
 }
@@ -199,6 +201,11 @@ bool OnPadRead(s32 handle) {
 u64 Frame() {
     auto* s = Get();
     return s != nullptr ? s->frame.load(std::memory_order_relaxed) : 0;
+}
+
+u64 Flips() {
+    auto* s = Get();
+    return s != nullptr ? s->flips_total.load(std::memory_order_relaxed) : 0;
 }
 
 void OnMark(const char* name) {

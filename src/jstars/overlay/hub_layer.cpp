@@ -38,7 +38,7 @@ private:
     void PaintMenuHint();
     std::deque<std::string> recent_;
     bool was_open_ = false;
-    // the main menu's "Online lobby" hint (hub closed, online on or off): the menu probe is read twice a second
+    // the main menu's "Online lobby" hint (hub closed): the menu probe is read twice a second
     bool on_menu_ = false;
     double menu_checked_at_ = -1.0;
     bool cover_up_ = false;
@@ -123,8 +123,8 @@ bool HubLayer::PaintCover() {
     return true;
 }
 
-// The hub closed, the game's main menu up and taking input: one line says how to open the online lobby, online on or
-// off (online lives only in the game: with it off, this is the way in; the hub then offers to turn it on). Never in a linked match's game (its autostart owns the menus).
+// The hub closed, the game's main menu up and taking input: one line says how to open the online lobby (always: online
+// is always on and lives only in the game, owner 2026-12-04). Never in a linked match's game (its autostart owns the menus).
 void HubLayer::PaintMenuHint() {
     if (Net::AutostartGlue::Enabled() || HubPainter::StatusVisible()) {
         return;
@@ -237,8 +237,7 @@ void HubLayer::Draw() {
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav |
                                    ImGuiWindowFlags_AlwaysAutoResize;
     if (ImGui::Begin("##jstars_hub", nullptr, flags)) {
-        ImGui::Text("%s  [%s]%s", H::text(v.title), v.online ? "online" : "offline",
-                    v.busy ? "  (please wait)" : "");
+        ImGui::Text("%s%s", H::text(v.title), v.busy ? "  (please wait)" : "");
         std::string tabs;
         for (const auto& t : v.tabs) {
             tabs += t.active ? std::string("[") + H::text(t.label) + "] "
