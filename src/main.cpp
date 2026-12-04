@@ -26,6 +26,7 @@
 #include "emulator.h"
 #include "imgui/big_picture/big_picture.h"
 #include "jstars/crash_report.h"
+#include "jstars/launcher/firewall.h"
 #include "jstars/launcher/launcher.h"
 #include "jstars/mode/mode.h"
 #include "jstars/net/game_link.h"
@@ -38,6 +39,10 @@
 #endif
 
 int main(int argc, char* argv[]) {
+    // the elevated firewall helper (the game's own UAC prompt): adds or replaces only the J-Stars rule, then exits
+    if (argc == 2 && std::string_view(argv[1]) == JStars::Launcher::Firewall::kHelperArg) {
+        return JStars::Launcher::Firewall::RunHelper();
+    }
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif

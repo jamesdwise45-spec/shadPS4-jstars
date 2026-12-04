@@ -139,7 +139,7 @@ namespace JStars::Online::Hub {
     X(BtnTryAnyway, "Try anyway")                                                                                                      \
     X(BtnBack, "Back")                                                                                                                 \
     X(MsgFirewallNotChanged, "Windows Firewall was not changed. The match may still connect.")                                         \
-    X(MsgFirewallAsking, "Windows will ask once to let J-Stars play online.")                                                          \
+    X(MsgFirewallAsking, "Windows will ask once: choose Yes (mouse, or Left then Enter).")                                             \
     X(DlgNotSavedTitle, "Not saved")                                                                                                   \
     X(DlgNotSavedBody, "Your settings could not be saved.")                                                                            \
     X(BtnRetry, "Retry")                                                                                                               \
@@ -180,6 +180,7 @@ namespace JStars::Online::Hub {
     X(HelpHub, "L1 / R1: change tab. Cross: select. Circle: leave J-Stars Online. Options: close this card.")                         \
     X(HelpSoon, "This tab is coming soon. L1 / R1: change tab. Circle: leave.")                                                       \
     X(HelpSettings, "L1 / R1: change tab. Left / Right: change a value. Cross: edit. Circle: save and leave.")                         \
+    X(HelpAbout, "L1 / R1: change tab. Circle: back to Play.")                                                                        \
     X(HelpKeyboard, "Cross: type. Square: delete. Triangle: space. L1 / R1: change keys. Circle: cancel.")                            \
     X(HelpWhos, "Left / Right: choose a profile for a controller. Cross: next profile. Circle: done.")
 
@@ -287,6 +288,9 @@ struct Config {
     bool lobby_server = true;
     bool lobby_quick_in_base = false;
     bool lobby_launcher = true;   // the launcher started the game (it carries out the linked relaunch, LOBBY_REVIEW F9)
+    // The prerelease view (UX review A7): only Play and About; the tabs and settings that do nothing yet (Profile, Watch,
+    // Ghosts; Server, Relay, UDP port, UPnP, Input delay, the netcode label) are kept in code, out of view.
+    bool prerelease = false;
 };
 
 // ---- the view the renderer reads -------------------------------------------------------------------------------------------------
@@ -449,7 +453,7 @@ public:
         : hooks_(std::move(c.hooks)), soon_focusable_(c.soon_focusable), saved_(c.saved), work_(c.saved),
           profiles_(std::move(c.profiles)), bindings_(c.bindings), pads_(c.pads_connected), build_(std::move(c.build)),
           status_(std::move(c.server_status)), lobby_enhanced_(c.lobby_enhanced), lobby_server_(c.lobby_server),
-          lobby_quick_base_(c.lobby_quick_in_base), lobby_launcher_(c.lobby_launcher)
+          lobby_quick_base_(c.lobby_quick_in_base), lobby_launcher_(c.lobby_launcher), prerelease_(c.prerelease)
     {
         page_ = Page::Play;
         page_focus_.fill(ItemId::None);
@@ -493,7 +497,11 @@ private:
 
     static int idx(Page p) { return static_cast<int>(p); }
     static bool is_top(Page p) { return p == Page::Play || p == Page::Profile || p == Page::Watch || p == Page::Ghosts; }
-    bool tab_ok(Page p) const { return p == Page::Play || p == Page::Profile || p == Page::Settings || soon_focusable_; }
+    bool tab_ok(Page p) const
+    {
+        if (prerelease_) return p == Page::Play || p == Page::Settings;   // Settings shows as About
+        return p == Page::Play || p == Page::Profile || p == Page::Settings || soon_focusable_;
+    }
     bool focusable(const Item& it) const { return it.enabled || (it.soon && soon_focusable_); }
     bool pad_on(int pad) const { return (pads_ >> (pad - 1)) & 1; }
     std::string profile_name(const std::string& id) const
@@ -547,6 +555,7 @@ private:
 
     Hooks hooks_;
     bool soon_focusable_ = false;
+    bool prerelease_ = false;   // Config::prerelease
     Settings saved_, work_;
     std::vector<ProfileEntry> profiles_;
     std::array<std::string, kPads> bindings_{};
@@ -747,7 +756,7 @@ inline void Model::enter_settings(SetTab t, Page ret, ItemId focus_item)
 {
     if (page_ != Page::Settings) { settings_ret_ = ret; work_ = saved_; }
     page_ = Page::Settings;
-    set_tab_ = t;
+    set_tab_ = prerelease_ ? SetTab::About : t;
     if (focus_item != ItemId::None) focus_ref() = focus_item;
 }
 
@@ -783,6 +792,7 @@ inline Action Model::settings_input(Input in, ItemId f)
     switch (in) {
     case Input::L1:
     case Input::R1: {
+        if (prerelease_) { page_ = Page::Play; return a; }   // two tabs: About -> Play
         const int n = static_cast<int>(SetTab::Count);
         set_tab_ = static_cast<SetTab>((static_cast<int>(set_tab_) + (in == Input::L1 ? n - 1 : 1)) % n);
         return a;
@@ -1127,9 +1137,14 @@ inline View Model::view() const
     if (hub_tabs) {
         const std::pair<Page, Text> t[] = {{Page::Play, Text::TabPlay}, {Page::Profile, Text::TabProfile}, {Page::Watch, Text::TabWatch},
                                            {Page::Ghosts, Text::TabGhosts}, {Page::Settings, Text::TabSettings}};
-        for (const auto& [p, l] : t) v.tabs.push_back(TabView{l, tab_ok(p), p == page_});
+        for (const auto& [p, l] : t) {
+            if (prerelease_ && !tab_ok(p)) continue;   // out of view, not greyed
+            v.tabs.push_back(TabView{prerelease_ && p == Page::Settings ? Text::SetTabAbout : l, tab_ok(p), p == page_});
+        }
     }
-    if (page_ == Page::Settings) {
+    if (page_ == Page::Settings && prerelease_) {
+        v.title = Text::SetTabAbout, v.status = Text::None, v.help_text = kb_.open ? Text::HelpKeyboard : Text::HelpAbout;
+    } else if (page_ == Page::Settings) {
         const Text t[] = {Text::SetTabConnection, Text::SetTabNetcode, Text::SetTabProfile, Text::SetTabAbout};
         for (int k = 0; k < 4; k++) v.sub_tabs.push_back(TabView{t[k], true, k == static_cast<int>(set_tab_)});
     }

@@ -228,7 +228,98 @@ Status Query(const std::filesystem::path& exe) {
     return st;
 }
 
+namespace {
+
+// Elevated: our own exe with kHelperArg. -1: could not start (not the player's "No"); 0: the player said no;
+// otherwise 1 + the helper's exit code.
+int RunOwnHelper() {
+    const std::wstring self = SelfExe().wstring();
+    const std::wstring arg = Wide(kHelperArg);
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof sei;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NO_CONSOLE;
+    sei.lpVerb = L"runas"; // the UAC prompt, naming this program
+    sei.lpFile = self.c_str();
+    sei.lpParameters = arg.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei) || sei.hProcess == nullptr) {
+        return GetLastError() == ERROR_CANCELLED ? 0 : -1;
+    }
+    DWORD code = 1;
+    if (WaitForSingleObject(sei.hProcess, 60000) == WAIT_OBJECT_0) {
+        GetExitCodeProcess(sei.hProcess, &code);
+    }
+    CloseHandle(sei.hProcess);
+    return 1 + static_cast<int>(code);
+}
+
+// The rule itself, through the firewall's own COM API (elevated only): every rule named kRuleName goes, then one
+// inbound UDP allow rule for `exe`, private and public networks. Other rules, block rules included, are never touched.
+bool WriteRule(const std::wstring& exe) {
+    const HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninit = SUCCEEDED(ci);
+    bool ok = false;
+    INetFwPolicy2* pol = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2),
+                                   reinterpret_cast<void**>(&pol))) &&
+        pol != nullptr) {
+        INetFwRules* rules = nullptr;
+        if (SUCCEEDED(pol->get_Rules(&rules)) && rules != nullptr) {
+            BSTR name = SysAllocString(Wide(kRuleName).c_str());
+            for (int i = 0; i < 64; ++i) { // Remove takes one rule of that name per call
+                INetFwRule* old = nullptr;
+                if (FAILED(rules->Item(name, &old)) || old == nullptr) {
+                    break;
+                }
+                old->Release();
+                if (FAILED(rules->Remove(name))) {
+                    break;
+                }
+            }
+            INetFwRule* r = nullptr;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwRule),
+                                           reinterpret_cast<void**>(&r))) &&
+                r != nullptr) {
+                BSTR app = SysAllocString(exe.c_str());
+                const bool set = SUCCEEDED(r->put_Name(name)) && SUCCEEDED(r->put_ApplicationName(app)) &&
+                                 SUCCEEDED(r->put_Protocol(17)) && // UDP
+                                 SUCCEEDED(r->put_Direction(NET_FW_RULE_DIR_IN)) &&
+                                 SUCCEEDED(r->put_Action(NET_FW_ACTION_ALLOW)) &&
+                                 SUCCEEDED(r->put_Profiles(NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC)) &&
+                                 SUCCEEDED(r->put_Enabled(VARIANT_TRUE));
+                ok = set && SUCCEEDED(rules->Add(r));
+                SysFreeString(app);
+                r->Release();
+            }
+            SysFreeString(name);
+            rules->Release();
+        }
+        pol->Release();
+    }
+    if (uninit) {
+        CoUninitialize();
+    }
+    return ok;
+}
+
+} // namespace
+
+int RunHelper() {
+    return WriteRule(SelfExe().wstring()) ? 0 : 2;
+}
+
 bool AddRule(const std::string& exe_utf8) {
+    std::error_code ec;
+    if (std::filesystem::equivalent(SelfExe(), std::filesystem::path(Wide(exe_utf8)), ec)) {
+        const int own = RunOwnHelper();
+        if (own == 0) {
+            return false; // "No" at the prompt: nothing more (never a second prompt)
+        }
+        if (own == 1) {
+            return RuleExists(); // the helper finished with 0
+        }
+        // could not start, or the helper failed: the PowerShell script below is the fallback
+    }
     const std::wstring exe = SystemExe(L"WindowsPowerShell\\v1.0\\powershell.exe");
     const std::wstring args = L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " +
                               Wide(EncodeCommand(RuleScript(exe_utf8)));
@@ -270,6 +361,10 @@ bool RuleExists() {
 
 bool AddRule(const std::string&) {
     return false;
+}
+
+int RunHelper() {
+    return 3;
 }
 
 #endif

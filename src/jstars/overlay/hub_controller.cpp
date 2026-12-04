@@ -287,6 +287,8 @@ void Init() {
     c.hooks.name_max = Profile::kNameMaxChars;
     c.lobby_enhanced = LobbyController::Enhanced();
     c.lobby_server = LobbyController::ServerSet();
+    c.server_status = c.lobby_server ? "Set by this build" : "Not set in this build";
+    c.prerelease = true; // UX review A7: only Play and About until the other tabs do something
     c.lobby_quick_in_base = LobbyController::QuickInBase();
     c.lobby_launcher = LobbyController::Launcher();
     s.model = std::make_unique<Hub::Model>(std::move(c));
@@ -298,11 +300,13 @@ void Init() {
     std::thread([check] {
         namespace FW = Launcher::Firewall;
         const FW::Status st = FW::QueryWithin(FW::SelfExe(), 20000);
-        const bool rule = FW::RuleExists(); // the J-Stars allow rule
+        // a rule must name this exe's own path (Query matches it): a new build in a new folder is due again (A11);
+        // only when the query could not run, the rule's name stands in
+        const bool rule = st.known ? st.rule : FW::RuleExists();
         std::scoped_lock lock{check->m};
         check->blocked = st.known && st.enabled && st.blocked;
-        // due: no allow rule yet and Windows would stop the traffic (unknown status: ask, as the launcher did)
-        check->due = !rule && !check->blocked && !(st.known && (st.rule || !st.enabled));
+        // due: no rule names this exe yet and Windows would stop the traffic
+        check->due = !rule && !check->blocked && !(st.known && !st.enabled);
         check->done = true;
     }).detach();
 }

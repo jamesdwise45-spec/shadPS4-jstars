@@ -9,10 +9,9 @@
 
 #include "jstars/launcher/firewall_prime.h"
 
-// Windows Firewall for online play: one inbound "allow UDP" rule for the game's own exe, added only after the player
-// picked Allow in "Allow J-Stars through Windows Firewall?" (the game's hub since 2026-12-04: online lives only in the
-// game; the launcher's own dialog is left for the command-line Host / Join pages); Windows then shows its own UAC
-// prompt once, never silent. Block rules are never touched. Nothing here runs by itself.
+// Windows Firewall for online play: one inbound "allow UDP" rule for the game's own exe. The game's hub asks for it
+// when due (always allow, owner 2026-12-04): Windows' own UAC prompt, naming this program, is the only question, never
+// silent. Block rules are never touched. Nothing here runs by itself.
 namespace JStars::Launcher::Firewall {
 
 inline constexpr const char* kRuleName = "J-Stars VS+ online";
@@ -38,8 +37,17 @@ Status QueryWithin(const std::filesystem::path& exe, int ms);
 /// This process's exe (the launcher and the game are the same shadps4.exe).
 std::filesystem::path SelfExe();
 
-/// Runs the script elevated (UAC prompt) and waits for it. True when it finished with exit code 0; false when the
-/// player said no at the prompt or it failed. Blocking: call it off the UI thread.
+/// Adds the rule elevated (one UAC prompt) and waits. For this process's own exe the elevated program is this same exe
+/// with kHelperArg (so UAC names J-Stars, not Windows PowerShell); the PowerShell script is the fallback when that
+/// cannot run (never after a "No"). True when the rule is in place; false when the player said no or it failed.
+/// Blocking: call it off the UI thread.
 bool AddRule(const std::string& exe_utf8);
+
+/// The elevated helper's only argument: `shadps4.exe --jstars-firewall-rule` adds or replaces the J-Stars rule for
+/// that same exe (its own path, never one from the command line), touches nothing else, and exits.
+inline constexpr const char* kHelperArg = "--jstars-firewall-rule";
+/// The helper's whole run (main() calls it first when argv is exactly {exe, kHelperArg}). Exit code: 0 done, 2 the
+/// firewall could not be changed (not elevated, no COM), 3 not Windows.
+int RunHelper();
 
 } // namespace JStars::Launcher::Firewall

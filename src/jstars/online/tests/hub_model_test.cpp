@@ -153,7 +153,7 @@ int main(int, char**)
         CHECK(a.kind == ActionKind::AllowFirewall && a.lobby == -1);
         View v = m.view();
         CHECK(v.dialog.kind == Dialog::None && !v.busy && !m.busy() && v.message == Text::MsgFirewallAsking);
-        CHECK(text(Text::MsgFirewallAsking) == std::string("Windows will ask once to let J-Stars play online."));
+        CHECK(text(Text::MsgFirewallAsking) == std::string("Windows will ask once: choose Yes (mouse, or Left then Enter)."));
         CHECK(m.set_firewall(true, false).kind == ActionKind::None);   // a second status read while the prompt is up: nothing more
         CHECK(m.input(Input::Down).kind == ActionKind::None && m.input(Input::Up).kind == ActionKind::None);   // the hub stays usable
         a = m.input(Input::Cross);   // a lobby entry while the prompt is up: it just opens
@@ -211,6 +211,45 @@ int main(int, char**)
         CHECK(b.input(Input::Cross).kind == ActionKind::None && b.view().dialog.kind == Dialog::None);   // Back
         b.input(Input::Cross);
         CHECK(b.input(Input::Circle).kind == ActionKind::None && b.view().dialog.kind == Dialog::None);   // Circle = Back
+    }
+
+    // ---- the prerelease view (UX review A7): only Play and About; nothing that does nothing is in view --------------------------
+    {
+        Config c;
+        c.saved.server = "lobby.example.org:3657";
+        c.build = "tb1 abc123";
+        c.server_status = "Set by this build";
+        c.prerelease = true;
+        Model m(c);
+        View v = m.view();
+        CHECK(v.page == Page::Play && v.tabs.size() == 2 && v.tabs[0].label == Text::TabPlay && v.tabs[1].label == Text::SetTabAbout);
+        CHECK(v.tabs[0].active && v.tabs[1].enabled);
+        m.input(Input::R1);
+        v = m.view();
+        CHECK(m.page() == Page::Settings && v.tabs[1].active && v.sub_tabs.empty() && v.title == Text::SetTabAbout);
+        CHECK(v.help_text == Text::HelpAbout && v.items.size() == 2 && v.items[0].id == ItemId::Build && v.items[0].value == "tb1 abc123" &&
+              v.items[1].id == ItemId::ServerStatus && v.items[1].value == "Set by this build");
+        for (const auto& it : v.items)
+            for (ItemId gone : {ItemId::Server, ItemId::Relay, ItemId::UdpPort, ItemId::Upnp, ItemId::InputDelay, ItemId::NetcodeLabel})
+                CHECK(it.id != gone);
+        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.input(Input::Left).kind == ActionKind::None);
+        m.input(Input::R1);   // About -> Play (two tabs)
+        CHECK(m.page() == Page::Play);
+        m.input(Input::L1);
+        CHECK(m.page() == Page::Settings);
+        CHECK(m.input(Input::Circle).kind == ActionKind::None && m.page() == Page::Play);   // nothing changed: no save, back to Play
+        // a full random walk never reaches a hidden page or setting row
+        uint32_t r = 7;
+        for (int step = 0; step < 5000; step++) {
+            r = r * 1664525u + 1013904223u;
+            const Input in = static_cast<Input>((r >> 8) % static_cast<int>(Input::Count));
+            if (in == Input::Circle && m.page() == Page::Play) continue;
+            const Action a = m.input(in);
+            CHECK(a.kind != ActionKind::SaveSettings);
+            CHECK(m.page() == Page::Play || m.page() == Page::Settings || m.page() == Page::WhosPlaying || m.page() == Page::CreateProfile);
+            if (m.page() == Page::Settings) for (const auto& it : m.view().items) CHECK(it.id == ItemId::Build || it.id == ItemId::ServerStatus);
+            if (a.kind == ActionKind::AllowFirewall) m.firewall_result(false);
+        }
     }
 
     // ---- tabs: wrap, disabled tabs skipped; Settings opens and returns ------------------------------------------------------------
