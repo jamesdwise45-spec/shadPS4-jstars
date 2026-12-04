@@ -249,6 +249,14 @@ inline Request req_rematch(const std::string& sid, const Who& w)
     b.set("sid", Json::Value::string(sid));
     return {"POST", "/v1/rematch", Json::dump(b)};
 }
+// Has the other player of session `sid` asked for a rematch already? (UX review A2; a Worker without the route answers
+// not_found: the lobby then simply offers Rematch.) Answer: {"offered": bool, "name": the other player's name}.
+inline Request req_rematch_peek(const std::string& sid, const Who& w)
+{
+    Json::Value b = detail::who_body(w);
+    b.set("sid", Json::Value::string(sid));
+    return {"POST", "/v1/rematch/peek", Json::dump(b)};
+}
 inline Request req_quick(const Who& w) { return {"POST", "/v1/quick", Json::dump(detail::who_body(w))}; }
 inline Request req_quick_poll(const std::string& ticket, const std::string& token)
 {
@@ -290,6 +298,8 @@ struct Reply {
     bool quick_waiting = false;   // quick: state "waiting"
     std::string ticket;
     bool closed_today = false;    // the Worker's own "closed_today" (v1.3: from any endpoint, Room ones too), not a guess
+    bool rematch_offered = false; // rematch peek: the other player already asked
+    std::string rematch_name;     // rematch peek: the other player's name
     bool has_room_mode = false;   // an "incompatible" answer that names the room's mode ("room_mode"; a Worker that sends it)
     Mode room_mode = Mode::Base;
     bool ok() const { return err == Err::None; }
@@ -366,6 +376,8 @@ inline Reply parse(int status, const std::string& body)
     r.token = j.get_str("token");
     r.ticket = j.get_str("ticket");
     r.quick_waiting = j.get_str("state") == "waiting";
+    r.rematch_offered = j.get_bool("offered");
+    r.rematch_name = j.get_str("name");
     if (const Json::Value* room = j.find("room")) {
         if (!parse_room(*room, r.room)) { r.err = Err::BadAnswer; return r; }
         r.has_room = true;

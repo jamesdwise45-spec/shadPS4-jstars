@@ -42,6 +42,7 @@ inline constexpr const char* kEnvLobbyRoom = "JSTARS_LOBBY_ROOM";
 inline constexpr const char* kEnvLobbyOpen = "JSTARS_LOBBY_OPEN";
 inline constexpr const char* kEnvLobbyReason = "JSTARS_LOBBY_REASON";
 inline constexpr const char* kEnvLobbyRematch = "JSTARS_LOBBY_REMATCH";   // the sid of the session to rematch
+inline constexpr const char* kEnvLobbyRematchHost = "JSTARS_LOBBY_REMATCH_HOST";   // "1": this side hosted it (makes the room)
 inline constexpr const char* kEnvLaunchId = "JSTARS_LAUNCH_ID";
 inline constexpr const char* kEnvSessionDir = "JSTARS_SESSION_DIR";
 
@@ -57,7 +58,7 @@ struct Handoff {
     Mode mode = Mode::Base;
     std::string build;
     std::string reason;      // return: plain words ("" = the player left)
-    bool rematch = false;    // return: offer the same opponent again (sid names the session)
+    bool rematch = false;    // return: offer the same opponent again (sid names the session; host: this side hosted it)
 };
 
 inline bool is_hex(const std::string& s, size_t n)
@@ -96,6 +97,7 @@ inline std::string handoff_json(const Handoff& h)
         if (h.rematch && is_hex(h.sid, 32)) {
             j.set("rematch", Json::Value::boolean(true));
             j.set("sid", Json::Value::string(h.sid));
+            j.set("role", Json::Value::string(h.host ? "host" : "join"));
         }
     }
     return Json::dump(j) + "\n";
@@ -139,7 +141,7 @@ inline std::string parse_handoff(const std::string& text, const std::string& exp
     } else {
         h.reason = utf8_cut(j.get_str("reason"), 200);
         h.rematch = j.get_bool("rematch") && is_hex(j.get_str("sid"), 32);
-        if (h.rematch) h.sid = j.get_str("sid");
+        if (h.rematch) h.sid = j.get_str("sid"), h.host = j.get_str("role") == "host";
     }
     *out = h;
     return {};
@@ -173,6 +175,7 @@ inline std::vector<std::pair<std::string, std::string>> handoff_env(const Handof
     e.emplace_back(kEnvLobbyOpen, link ? std::string() : "1");
     e.emplace_back(kEnvLobbyReason, link ? std::string() : h.reason);
     e.emplace_back(kEnvLobbyRematch, (!link && h.rematch) ? h.sid : std::string());
+    e.emplace_back(kEnvLobbyRematchHost, (!link && h.rematch && h.host) ? "1" : std::string());
     e.emplace_back("JSTARS_MODE", mode_key(h.mode));
     e.emplace_back("JSTARS_HUB", "1");
     return e;

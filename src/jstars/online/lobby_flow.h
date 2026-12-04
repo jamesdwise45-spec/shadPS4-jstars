@@ -31,7 +31,7 @@ namespace JStars::Online::Lobby {
 
 enum class In : uint8_t { Up, Down, Left, Right, Cross, Circle, Square, Triangle, L1, R1, Options };
 enum class Entry : uint8_t { QuickMatch, CreateRoom, RoomList, JoinCode, Recent };
-enum class Screen : uint8_t { Closed, RoomList, JoinCode, Room, Quick, Recent, Connecting };
+enum class Screen : uint8_t { Closed, RoomList, JoinCode, Room, Quick, Recent, Connecting, Rematch };
 
 inline const char* entry_label(Entry e)
 {
@@ -101,6 +101,8 @@ inline constexpr int64_t kHeartbeatFullMs = 6000;   // LOBBY_REVIEW F7: not on t
 inline constexpr int64_t kHeartbeatPushedMs = 20000;   // pushed updates: keep-alive only (the server drops at 30 s)
 inline constexpr int64_t kQuickPollMs = 3000;
 inline constexpr int64_t kListRefreshMs = 15000;
+inline constexpr int64_t kRematchPeekMs = 3000;       // the Rematch offer asks whether the other player asked already
+inline constexpr int64_t kRematchJoinDelayMs = 1500;  // the previous joiner asks this much later: the host's room first
 inline constexpr int kHeartbeatMisses = 3;   // network failures in a row before "lost contact" (the server drops at 30 s)
 inline constexpr int kRoomNameMax = 24;      // characters
 inline constexpr int kNameMax = 16;          // characters of a player name on screen
@@ -184,7 +186,12 @@ public:
     // Opens the flow at a home item. Ignored (with a Close) when the item is not available.
     void open(Entry e);
     // After a "return" relaunch whose session may be played again (LOBBY_REVIEW F11): back into a room with the same player.
-    void open_rematch(const std::string& sid);
+    // host: this side hosted the session: it asks at once and so makes the room; the joiner asks kRematchJoinDelayMs later
+    // and joins it (two requests at once could each make a room). Not host and the other already asked: at once.
+    void open_rematch(const std::string& sid, bool host = true);
+    // The match ended normally (UX review A2): "The online match ended" with Rematch (focused) / Back to the lobby. While it
+    // is up it asks the Worker whether the other player asked already; then "<name> wants a rematch" with Accept.
+    void open_rematch_offer(const std::string& sid, bool host);
     void input(In in);
     // Join by Code with a whole code at once (the code page's Done with `code` typed). Ignored off that page or while busy.
     void submit_code(const std::string& code);
@@ -220,7 +227,8 @@ public:
     bool unavailable() const { return unavailable_; }
 
 private:
-    enum class Purpose : uint8_t { List, Create, Join, JoinCode, Heartbeat, Ready, Leave, Quick, QuickPoll, QuickCancel, Rematch, Bye };
+    enum class Purpose : uint8_t { List, Create, Join, JoinCode, Heartbeat, Ready, Leave, Quick, QuickPoll, QuickCancel, Rematch, Bye,
+                                   RematchPeek };
     enum class Dlg : uint8_t { None, Error, ConfirmLeave, Privacy };
     enum class AfterOk : uint8_t { Stay, Close };
 
@@ -372,6 +380,10 @@ private:
     Dlg dlg_ = Dlg::None;
     int dlg_btn_ = 0;
     AfterOk after_ok_ = AfterOk::Stay;
+    std::string rm_sid_;             // the session a rematch is about
+    bool rm_host_ = false, rm_offered_ = false, rm_peek_ok_ = true;
+    std::string rm_other_;           // the other player's name (peek)
+    int64_t rm_next_peek_ = 0, rm_send_at_ = 0;   // rm_send_at_: the joiner's delayed rematch request (0 = none)
     bool join_mode_known_ = false;   // the listed room being joined: its mode (for an "incompatible" answer)
     Mode join_mode_ = Mode::Base;
     std::string dlg_title_, dlg_text_;
@@ -466,7 +478,24 @@ inline void Flow::open(Entry e)
     }
 }
 
-inline void Flow::open_rematch(const std::string& sid)
+inline void Flow::open_rematch_offer(const std::string& sid, bool host)
+{
+    out_.clear();
+    dlg_ = Dlg::None;
+    focus_ = 0;
+    if (!available(Entry::CreateRoom, cfg_.who.mode, !cfg_.signal_url.empty(), cfg_.quick_in_base, cfg_.launcher).ok ||
+        !is_hex(sid, 32)) {
+        close();
+        return;
+    }
+    log("rematch_offer", {{"role", host ? "host" : "join"}});
+    screen_ = Screen::Rematch;
+    rm_sid_ = sid, rm_host_ = host, rm_offered_ = false, rm_peek_ok_ = true, rm_other_.clear();
+    rm_next_peek_ = 0;
+    tick(now_);
+}
+
+inline void Flow::open_rematch(const std::string& sid, bool host)
 {
     out_.clear();
     dlg_ = Dlg::None;
@@ -481,7 +510,9 @@ inline void Flow::open_rematch(const std::string& sid)
     room_ = Room{};
     token_.clear();
     busy_ = "Getting back into a room with the same player...";
-    send(Purpose::Rematch, req_rematch(sid, cfg_.who));
+    rm_sid_ = sid, rm_host_ = host;
+    if (host || rm_offered_) send(Purpose::Rematch, req_rematch(sid, cfg_.who));
+    else rm_send_at_ = now_ + kRematchJoinDelayMs;   // the host's room first
 }
 
 inline void Flow::shutdown()
@@ -505,6 +536,14 @@ inline void Flow::push_room(const std::string& body)
 inline void Flow::tick(int64_t now_ms)
 {
     now_ = now_ms;
+    if (rm_send_at_ != 0 && now_ >= rm_send_at_ && screen_ == Screen::Room && !in_room()) {
+        rm_send_at_ = 0;
+        send(Purpose::Rematch, req_rematch(rm_sid_, cfg_.who));
+    }
+    if (screen_ == Screen::Rematch && rm_peek_ok_ && !rm_offered_ && now_ >= rm_next_peek_ && !waiting(Purpose::RematchPeek)) {
+        rm_next_peek_ = now_ + kRematchPeekMs;
+        send(Purpose::RematchPeek, req_rematch_peek(rm_sid_, cfg_.who));
+    }
     if (screen_ == Screen::Room && in_room() && ready_retry_at_ != 0 && now_ >= ready_retry_at_ &&
         !waiting(Purpose::Ready) && dlg_ == Dlg::None) {
         ready_retry_at_ = 0;
@@ -681,6 +720,19 @@ inline void Flow::reply(int id, const Reply& r)
         if (!r.token.empty()) token_ = r.token;
         next_poll_ = now_ + kQuickPollMs;
         return;
+    case Purpose::RematchPeek:
+        if (screen_ != Screen::Rematch) return;
+        if (r.err == Err::NotFound || r.err == Err::BadRequest || r.err == Err::Unknown || r.err == Err::Expired) {
+            rm_peek_ok_ = false;   // a Worker without the route, or the session is gone: just offer Rematch
+            return;
+        }
+        if (r.ok() && r.rematch_offered) {
+            rm_offered_ = true;
+            rm_other_ = r.rematch_name;
+            focus_ = 0;   // Accept
+            log("rematch_offered");
+        }
+        return;
     case Purpose::Leave:
     case Purpose::QuickCancel:
     case Purpose::Bye:
@@ -837,6 +889,15 @@ inline void Flow::input(In in)
     case Screen::Recent:
         if (in == In::Circle || in == In::Cross) close();
         return;
+    case Screen::Rematch:
+        if (in == In::Left || in == In::Right || in == In::Up || in == In::Down) { focus_ = 1 - focus_; return; }
+        if (in == In::Circle || (in == In::Cross && focus_ == 1)) { log("rematch_declined"); close(); return; }
+        if (in == In::Cross) {
+            const bool offered = rm_offered_;
+            open_rematch(rm_sid_, rm_host_);
+            log("rematch_yes", {{"offered", offered ? "1" : "0"}});
+        }
+        return;
     default: return;
     }
 }
@@ -914,6 +975,17 @@ inline FlowView Flow::view() const
         if (busy_.empty()) v.busy = "Looking for a player on your version...";
         v.help = "Circle: stop looking.";
         break;
+    case Screen::Rematch: {
+        v.key = "lobby_rematch";
+        v.title = "J-Stars Online";
+        v.dialog = true;
+        const std::string other = display_name(rm_other_, kNameMax, "The other player");
+        v.dialog_title = rm_offered_ ? other + " wants a rematch" : "The online match ended";
+        v.dialog_text = {rm_offered_ ? std::string("Play again with the same player?") : std::string("Play the same player again?")};
+        v.buttons = {Button{rm_offered_ ? "Accept" : "Rematch", focus_ == 0}, Button{"Back to the lobby", focus_ == 1}};
+        v.help = "Cross: choose.  Circle: back to the lobby.";
+        break;
+    }
     case Screen::Recent:
         v.key = "lobby_recent";
         v.title = "Recent Players";

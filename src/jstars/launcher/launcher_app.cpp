@@ -1539,6 +1539,7 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
                               JStars::Online::Lobby::kEnvAutostart, JStars::Online::Lobby::kEnvLobbySession,
                               JStars::Online::Lobby::kEnvLobbyRoom, JStars::Online::Lobby::kEnvLobbyOpen,
                               JStars::Online::Lobby::kEnvLobbyReason, JStars::Online::Lobby::kEnvLobbyRematch,
+                              JStars::Online::Lobby::kEnvLobbyRematchHost,
                               "JSTARS_LOBBY_PEER"}) {
             netplay_env.emplace_back(k, std::string());
         }

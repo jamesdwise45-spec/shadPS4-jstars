@@ -137,6 +137,11 @@ int main()
         CHECK(parse_handoff(handoff_json(ret), kLaunch, kNow, &rb).empty() && rb.rematch && rb.sid == kSid);
         renv = handoff_env(rb);
         CHECK(env_of(renv, kEnvLobbyRematch) == kSid && env_of(renv, kEnvSid).empty());
+        CHECK(env_of(renv, kEnvLobbyRematchHost).empty());   // the joiner's side
+        ret.host = true;   // the previous host makes the rematch room
+        CHECK(parse_handoff(handoff_json(ret), kLaunch, kNow, &rb).empty() && rb.rematch && rb.host);
+        CHECK(env_of(handoff_env(rb), kEnvLobbyRematchHost) == "1");
+        ret.host = false;
         ret.sid = "nope";   // a rematch needs a real session id
         CHECK(parse_handoff(handoff_json(ret), kLaunch, kNow, &rb).empty() && !rb.rematch);
 

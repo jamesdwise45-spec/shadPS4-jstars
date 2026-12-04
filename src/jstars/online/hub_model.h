@@ -555,13 +555,13 @@ private:
 
     Hooks hooks_;
     bool soon_focusable_ = false;
-    bool prerelease_ = false;   // Config::prerelease
     Settings saved_, work_;
     std::vector<ProfileEntry> profiles_;
     std::array<std::string, kPads> bindings_{};
     uint8_t pads_ = 1;
     std::string build_, status_;
     bool lobby_enhanced_ = true, lobby_server_ = true, lobby_quick_base_ = false, lobby_launcher_ = true;
+    bool prerelease_ = false;   // Config::prerelease
 
     bool fw_due_ = false, fw_blocked_ = false, fw_running_ = false;   // fw_running_: the helper (UAC prompt) is up
     int fw_tries_ = 0;                                                // helper runs asked for (at most 2)

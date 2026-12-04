@@ -812,6 +812,95 @@ int main()
         CHECK(std::string(entry_desc(e)).find("ollback") == std::string::npos);
     }
 
+    // ---- Rematch after a normal end (UX review A2 + the 2026-12-04 regression: each side made its own room) ----
+    {
+        // one finished session: P hosts, Q joins
+        const auto session = [](FlowConfig cp, FlowConfig cq, std::string& sid) {
+            Client p(cp), q(cq);
+            p.flow.open(Entry::CreateRoom);
+            pump(p);
+            press(p, In::Down);
+            press(p, In::Cross);   // code only
+            q.flow.open(Entry::JoinCode);
+            pump(q);
+            type_code(q, p.flow.room().code);
+            press(q, In::Cross);
+            press(p, In::Cross);
+            press(q, In::Cross);
+            advance({&p, &q}, 7000);
+            const bool ok = p.handoffs.size() == 1 && q.handoffs.size() == 1 && p.handoffs[0].host && !q.handoffs[0].host;
+            sid = ok ? p.handoffs[0].sid : std::string();
+            return ok;
+        };
+        FlowConfig cp = cfg("5656000056560000565600005656aaaa", "Ace"), cq = cfg("7878000078780000787800007878bbbb", "Sabo");
+        std::string sid;
+        CHECK(session(cp, cq, sid));
+        // both come back at once and both press Rematch in the same moment: one room, the previous host's
+        {
+            Client p(cp), q(cq);
+            p.flow.open_rematch_offer(sid, true);
+            q.flow.open_rematch_offer(sid, false);
+            pump(p), pump(q);
+            FlowView pv = p.flow.view(), qv = q.flow.view();
+            CHECK(p.flow.screen() == Screen::Rematch && pv.dialog && pv.dialog_title == "The online match ended");
+            CHECK(pv.buttons.size() == 2 && pv.buttons[0].label == "Rematch" && pv.buttons[0].focused && pv.buttons[1].label == "Back to the lobby");
+            press(q, In::Cross);   // the joiner first, by a hair
+            press(p, In::Cross);
+            CHECK(p.flow.in_room() && p.flow.room().you == 0);   // the host's room
+            advance({&p, &q}, 2500);
+            CHECK(q.flow.in_room() && q.flow.room().id == p.flow.room().id && q.flow.room().you == 1);
+            advance({&p, &q}, 12000);
+            CHECK(p.flow.room().players() == 2 && q.flow.room().players() == 2);
+            for (const auto& l : q.logs) CHECK(l.find("left") == std::string::npos || l.find("\"rematch") != std::string::npos);
+        }
+        // the host asks first: the joiner's offer turns into "<host> wants a rematch" with Accept, which joins at once
+        CHECK(session(cp, cq, sid));
+        {
+            Client p(cp), q(cq);
+            p.flow.open_rematch_offer(sid, true);
+            q.flow.open_rematch_offer(sid, false);
+            pump(p), pump(q);
+            press(p, In::Cross);
+            CHECK(p.flow.in_room());
+            advance({&q}, 3500);
+            FlowView qv = q.flow.view();
+            CHECK(qv.dialog_title == "Ace wants a rematch" && qv.buttons[0].label == "Accept" && qv.buttons[0].focused);
+            const int calls = g_srv.calls;
+            press(q, In::Cross);   // Accept: no wait
+            CHECK(g_srv.calls > calls && q.flow.in_room() && q.flow.room().id == p.flow.room().id);
+        }
+        // the joiner asks first (the host is slow): the joiner's room after its short wait, the host's offer turns to Accept
+        CHECK(session(cp, cq, sid));
+        {
+            Client p(cp), q(cq);
+            p.flow.open_rematch_offer(sid, true);
+            q.flow.open_rematch_offer(sid, false);
+            pump(p), pump(q);
+            press(q, In::Cross);
+            CHECK(!q.flow.in_room() && !q.flow.view().busy.empty());
+            advance({&p, &q}, 2000);
+            CHECK(q.flow.in_room() && q.flow.room().you == 0);
+            advance({&p}, 3500);
+            CHECK(p.flow.view().dialog_title == "Sabo wants a rematch");
+            press(p, In::Cross);
+            CHECK(p.flow.in_room() && p.flow.room().id == q.flow.room().id);
+        }
+        // Back to the lobby closes; an older Worker (no peek route) still offers Rematch, quietly
+        CHECK(session(cp, cq, sid));
+        {
+            g_srv.rematch_peek = false;
+            Client p(cp);
+            p.flow.open_rematch_offer(sid, true);
+            pump(p);
+            advance({&p}, 10000);
+            CHECK(p.flow.screen() == Screen::Rematch && p.flow.view().dialog_title == "The online match ended");
+            press(p, In::Right);
+            press(p, In::Cross);
+            CHECK(p.flow.screen() == Screen::Closed && p.closes == 1);
+            g_srv.rematch_peek = true;
+        }
+    }
+
     // ---- mode mismatch (owner 2026-12-04: Base and Enhanced never play each other): caught in the lobby, before any relaunch
     {
         Client h(cfg("abab0000abab0000abab0000abab0000", "Robin")), j(cfg("cdcd0000cdcd0000cdcd0000cdcd0000", "Usopp", Mode::Base));

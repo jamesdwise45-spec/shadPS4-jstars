@@ -142,10 +142,18 @@ std::string HandoffPath() {
 }
 
 // The "return" hand-off (online/lobby_handoff.h): bound to this launch (JSTARS_LAUNCH_ID) and fresh (steady clock).
-std::string ReturnText(const std::string& reason) {
+// rematch: a normal end after a played fight: the lobby offers Rematch with the same player (the session's sid; the
+// previous host makes the room, UX review A2).
+std::string ReturnText(const std::string& reason, bool rematch) {
     using namespace JStars::Online::Lobby;
     Handoff h;
     h.kind = HandoffKind::Return;
+    if (const char* sid = Env(kEnvSid); rematch && sid != nullptr && is_hex(sid, 32)) {
+        h.rematch = true;
+        h.sid = sid;
+        const char* np = Env("JSTARS_NETPLAY");
+        h.host = np != nullptr && std::string(np).rfind("host", 0) == 0;
+    }
     if (const char* m = Env("JSTARS_MODE")) {
         mode_from(m, &h.mode);
     }
@@ -158,7 +166,7 @@ std::string ReturnText(const std::string& reason) {
 }
 
 // Once per process: the return hand-off (lobby sessions only), then the game closes itself.
-void ReturnToLobby(const std::string& reason, int close_after_s) {
+void ReturnToLobby(const std::string& reason, int close_after_s, bool rematch = false) {
     auto& s = Get();
     if (s.returned.exchange(true)) {
         return;
@@ -173,7 +181,7 @@ void ReturnToLobby(const std::string& reason, int close_after_s) {
             std::ofstream f(std::filesystem::path(std::u8string(tmp.begin(), tmp.end())),
                             std::ios::out | std::ios::trunc | std::ios::binary);
             if (f) {
-                f << ReturnText(reason);
+                f << ReturnText(reason, rematch);
                 ok = static_cast<bool>(f);
             }
         }
@@ -372,7 +380,7 @@ void OnPadRead(int pad_index, bool boundary, Libraries::Pad::OrbisPadData* data,
                 s.post_match_left = true;
                 LOG_INFO(Lib_Pad, "jstars autostart: main menu after the match: the session ends");
                 if (!JStars::Net::GameLink::Leave()) {
-                    ReturnToLobby("", 2);
+                    ReturnToLobby("", 2, true); // a normal end: Rematch offered
                 }
             }
         }
@@ -452,14 +460,19 @@ void OnLinkEnded(int end_kind, bool by_local_leave, const std::string& end_line,
     }
     const auto kind = static_cast<EndKind>(end_kind);
     std::string reason;
-    if (by_local_leave || s.post_match_left || s.leaving.load()) {
+    // after a played fight, the other side leaving is the match's normal end (both PCs leave at the post-match menu;
+    // one says goodbye first): not "the other player left", and Rematch is offered
+    const bool normal_end = !s.leaving.load() && s.fight_seen && (s.post_match_left || kind == EndKind::PeerLeft);
+    // TEST ONLY: the lobby autopilot's planned leave on the other PC is its normal end too (it rematches by itself)
+    const bool ap_end = s.ap_leave_s > 0 && kind == EndKind::PeerLeft && !s.leaving.load();
+    if (normal_end || ap_end || by_local_leave || s.post_match_left || s.leaving.load()) {
         reason = ""; // a normal leave
     } else if (kind == EndKind::PeerLeft) {
         reason = "The other player left the match.";
     } else {
         reason = end_line;
     }
-    ReturnToLobby(reason, end_exit_s > 0 ? std::min(end_exit_s, 5) : 4);
+    ReturnToLobby(reason, end_exit_s > 0 ? std::min(end_exit_s, 5) : 4, normal_end);
 }
 
 void OnLinkFailed(const std::string& why, int end_exit_s) {

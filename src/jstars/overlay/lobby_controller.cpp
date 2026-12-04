@@ -685,7 +685,9 @@ void OpenRematch(const Player& player) {
     s.rematch_tried = true;
     Open(static_cast<int>(L::Entry::Recent), player);   // builds the flow; Recent sends nothing
     if (s.flow != nullptr) {
-        s.flow->open_rematch(sid);
+        // "The online match ended" with Rematch (UX review A2); the previous host makes the room
+        const char* host = Env(L::kEnvLobbyRematchHost);
+        s.flow->open_rematch_offer(sid, host != nullptr && host[0] == '1');
         Poll();
     }
 }
@@ -741,7 +743,8 @@ void AutopilotTick() {
         s.rematch_tried = true; // the hub's own JSTARS_LOBBY_REMATCH path stays out of the way
         Open(static_cast<int>(L::Entry::Recent), player);
         if (s.flow != nullptr) {
-            s.flow->open_rematch(s.ap->config().sid);
+            // the previous host asks first and makes the room; the joiner joins it (two at once made two rooms)
+            s.flow->open_rematch(s.ap->config().sid, s.ap->config().role == L::ApRole::Host);
             Poll();
         }
         break;
