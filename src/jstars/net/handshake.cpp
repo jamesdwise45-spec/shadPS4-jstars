@@ -65,7 +65,7 @@ static std::string ConfigLabel(const std::string& key) {
         {"layout", "memory layout"},      {"movie", "movie clock"},     {"max_delay", "input delay limit"},
         {"state_sync", "start-state sync"}, {"sync_every", "sync check"}, {"profile", "netplay profile"},
         {"voice", "voice-line agreement"}, {"audio", "frame-paced audio"}, {"cri", "CRI frame clock"},
-        {"free_ms", "audio free-run limit"},
+        {"free_ms", "audio free-run limit"}, {"auto", "menu autostart"},
     };
     for (const auto& [k, v] : kLabels)
         if (key == k)

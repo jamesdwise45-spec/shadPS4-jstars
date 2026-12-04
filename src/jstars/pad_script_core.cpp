@@ -36,7 +36,7 @@ bool ParseInt(const std::string& text, long long* out) {
 }
 
 bool KnownType(const std::string& t) {
-    return t == "u8" || t == "u16" || t == "u32" || t == "s32" || t == "f32";
+    return t == "u8" || t == "u16" || t == "u32" || t == "s32" || t == "f32" || t == "eoff";
 }
 
 bool KnownOp(const std::string& op) {
@@ -95,9 +95,22 @@ bool ParseGate(const std::vector<std::string>& words_in, Gate* out, std::string*
         out->value = 1;
         return true;
     }
+    if (k == "screen") {
+        // "screen <name>": the menu probe (net/menu_probe.h) reads that screen and it takes input.
+        if (words.size() != 2 || words[1].empty()) {
+            *error = "screen needs a name (title press save menu fb charsel)";
+            return false;
+        }
+        out->kind = GateKind::When;
+        out->spec = std::string(kScreenSpecPrefix) + words[1];
+        out->type = "u8";
+        out->op = "==";
+        out->value = 1;
+        return true;
+    }
     if (k == "when") {
         if (words.size() != 5 || !KnownType(words[2]) || !KnownOp(words[3])) {
-            *error = "when needs <spec> <u8|u16|u32|s32|f32> <op> <value>";
+            *error = "when needs <spec> <u8|u16|u32|s32|f32|eoff> <op> <value>";
             return false;
         }
         try {
@@ -116,7 +129,7 @@ bool ParseGate(const std::vector<std::string>& words_in, Gate* out, std::string*
         out->op = words[3];
         return true;
     }
-    *error = "unknown gate '" + k + "' (now | quiet <N> | when ... | fight [max <N>])";
+    *error = "unknown gate '" + k + "' (now | quiet <N> | when ... | fight | screen <name> [max <N>])";
     return false;
 }
 
