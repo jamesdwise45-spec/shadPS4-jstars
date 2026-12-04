@@ -10,6 +10,9 @@
 //
 // A frame boundary is the first pad read on the game's main thread (the first thread that reads
 // the pad) after a flip was submitted. Netplay will inject inputs, hash and snapshot state there.
+// Under JSTARS_NETPLAY every main-thread pad read is a boundary instead (the flip comes from a
+// render thread, so the flip rule depends on thread timing); JSTARS_NETPLAY_BOUNDARY=flip keeps
+// the flip rule.
 // One CSV row per boundary:
 //   frame, wall_ms, flips, pad_reads, other_thread_reads, main_cpu_ms, flip_thread
 // flips and pad_reads count events since the previous boundary; a healthy fight shows flips == 1

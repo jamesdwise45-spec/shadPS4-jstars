@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
+#include <string_view>
 
 #include <fmt/format.h>
 
@@ -82,6 +83,11 @@ struct State {
     u32 flips = 0;
     u32 pad_reads = 0;
     u32 other_reads = 0;
+    // Netplay: every main-thread pad read is a boundary. The game flips on a render thread, so
+    // "first read after a flip" merges two game iterations into one frame whenever that thread is
+    // late, and the copies then count frames differently (pair run 20261204-015812: frames 7,
+    // 1212, 4412). The game reads the pad once per iteration.
+    bool per_read = false;
     std::atomic<u64> frame{0};
 };
 
@@ -100,6 +106,12 @@ State* Load() {
         return nullptr;
     }
     auto* s = new State();
+    if (EnvSet("JSTARS_NETPLAY")) {
+        const char* b = std::getenv("JSTARS_NETPLAY_BOUNDARY");
+        s->per_read = b == nullptr || std::string_view(b) != "flip";
+        LOG_INFO(Lib_Pad, "jstars frame clock: netplay boundary = {}",
+                 s->per_read ? "every main-thread pad read" : "first read after a flip");
+    }
     if (!log) {
         LOG_INFO(Lib_Pad, "jstars frame clock: on (no CSV)");
         return s;
@@ -156,7 +168,7 @@ bool OnPadRead(s32 handle) {
         return false;
     }
     ++s->pad_reads;
-    if (s->flips == 0) {
+    if (s->flips == 0 && !s->per_read) {
         return false; // extra read inside the same frame
     }
     const double cpu = ThisThreadCpuMs();
