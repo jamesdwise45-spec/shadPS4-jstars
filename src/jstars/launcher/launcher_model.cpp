@@ -892,7 +892,7 @@ View Model::BuildView() const {
         if (c_.ladder) {
             v.body = "Starts the game and makes a join code for your friend. The game finds the way to connect "
                      "by itself: the same home network, a VPN app, IPv6, a router port it opens automatically" +
-                     std::string(s_.signal_url.empty() ? "." : ", a direct route through both routers, or a relay server.");
+                     std::string(s_.signal_url.empty() ? "." : ", or a direct route through both routers.");
             break;
         }
         v.body = "Your friend connects to this PC. Choose the address they can reach: your "
@@ -1019,8 +1019,7 @@ View Model::BuildView() const {
             r.value = c_.online_available ? OnOff(s_.online) : "Not in this build";
             r.enabled = true;
             r.desc = !c_.online_available ? "Online play comes in a later test build."
-                     : s_.online ? "On: play online from the Online lobby. In the game, hold the touchpad (or press "
-                                   "F2) for the lobby."
+                     : s_.online ? "On: play online from the Online lobby."
                                  : "Off: the game opens no network ports. Online lobby turns it on.";
             break;
         case RowId::Enhanced:
