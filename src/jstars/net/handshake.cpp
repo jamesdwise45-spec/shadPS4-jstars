@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <utility>
+#include <vector>
 
 #include "jstars/netcore/hash.h"
 #include "jstars/netcore/wire.h"
@@ -35,6 +37,71 @@ static std::string Label(const HandshakeInfo& i) {
     char b[24];
     std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(i.build_id));
     return b;
+}
+
+// "k=v k=v" -> pairs in order (words without '=' are ignored).
+static std::vector<std::pair<std::string, std::string>> ConfigWords(const std::string& text) {
+    std::vector<std::pair<std::string, std::string>> out;
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && text[i] == ' ')
+            ++i;
+        size_t j = i;
+        while (j < text.size() && text[j] != ' ')
+            ++j;
+        const std::string w = text.substr(i, j - i);
+        const size_t eq = w.find('=');
+        if (eq != std::string::npos && eq > 0)
+            out.emplace_back(w.substr(0, eq), w.substr(eq + 1));
+        i = j;
+    }
+    return out;
+}
+
+static std::string ConfigLabel(const std::string& key) {
+    static const std::pair<const char*, const char*> kLabels[] = {
+        {"window", "prediction window"},  {"det_time", "frame clock"},  {"det_us", "frame length"},
+        {"load_sync", "load sync"},       {"epoch", "in-game date"},    {"wall", "wall clock"},
+        {"layout", "memory layout"},      {"movie", "movie clock"},     {"max_delay", "input delay limit"},
+        {"state_sync", "start-state sync"}, {"sync_every", "sync check"}, {"profile", "netplay profile"},
+    };
+    for (const auto& [k, v] : kLabels)
+        if (key == k)
+            return v;
+    return key;
+}
+
+std::string ConfigDifferenceText(const std::string& local_text, const std::string& remote_text) {
+    if (local_text.empty() || remote_text.empty())
+        return {};
+    const auto mine = ConfigWords(local_text), theirs = ConfigWords(remote_text);
+    const auto find = [](const std::vector<std::pair<std::string, std::string>>& v, const std::string& k) {
+        for (const auto& kv : v)
+            if (kv.first == k)
+                return kv.second;
+        return std::string("(not set)");
+    };
+    std::vector<std::string> keys;
+    for (const auto& kv : mine)
+        keys.push_back(kv.first);
+    for (const auto& kv : theirs)
+        if (std::find(keys.begin(), keys.end(), kv.first) == keys.end())
+            keys.push_back(kv.first);
+    for (const std::string& k : keys) {
+        const std::string a = find(mine, k), b = find(theirs, k);
+        if (a == b)
+            continue;
+        const std::string both = " (theirs " + b + ", yours " + a + ").";
+        if (k == "mode")
+            return "the game mode differs" + both + " Both players need the same mode (Base or Enhanced) in the launcher.";
+        if (k == "build")
+            return "the build differs" + both + " Both players need the same release.";
+        if (k == "fightstate")
+            return "the fight-state list differs" + both + " Both players need the same release, unzipped whole.";
+        return "the " + ConfigLabel(k) + " setting differs" + both +
+               " Start the match from the launcher on both PCs (no custom netplay switches).";
+    }
+    return {};
 }
 
 std::string RefusalText(Refusal r, uint8_t their_net_version) {
@@ -73,8 +140,12 @@ std::string RefusalText(Refusal r, const HandshakeInfo& local, const HandshakeIn
                GameVersionName(local.game_version) + "). Both players need the same game version.";
     case Refusal::Eboot:
         return "Game version differs: the two game dumps are not identical. Both players need the same game files.";
-    case Refusal::Config:
+    case Refusal::Config: {
+        const std::string why = ConfigDifferenceText(local.config_text, remote.config_text);
+        if (!why.empty())
+            return "Match settings differ between the two PCs: " + why;
         return "Match settings differ between the two PCs. Both players need the same netplay settings.";
+    }
     case Refusal::CpuMath: return "CPU math check differs: this pairing can't play yet.";
     case Refusal::Delay:
         return "Input delay setting differs (theirs " + std::to_string(remote.input_delay) + ", yours " +
@@ -95,8 +166,8 @@ Verdict Compare(const HandshakeInfo& a, const HandshakeInfo& b) {
         r = Refusal::Build;
     else if (a.game_version != b.game_version)
         r = Refusal::GameVersion;
-    else if (a.eboot_sha256 != b.eboot_sha256)
-        r = Refusal::Eboot;
+    else if (EbootKnown(a.eboot_sha256) && EbootKnown(b.eboot_sha256) && a.eboot_sha256 != b.eboot_sha256)
+        r = Refusal::Eboot; // an unknown hash on either PC skips the check (both PCs decide the same way)
     else if (a.config_digest != b.config_digest)
         r = Refusal::Config;
     else if (a.determinism_digest != b.determinism_digest || a.mxcsr != b.mxcsr)
@@ -227,6 +298,12 @@ size_t EncodeHello(const HandshakeInfo& i, bool have_yours, uint8_t* buf, size_t
     w.U64(i.config_digest);
     w.U64(i.determinism_digest);
     w.U32(i.mxcsr);
+    // Optional trailing field (older Hellos end here): the readable config text.
+    const size_t cl = std::min(i.config_text.size(), kMaxConfigText);
+    if (cl > 0) {
+        w.U8(uint8_t(cl));
+        w.Bytes(i.config_text.data(), cl);
+    }
     return w.Ok() ? w.Size() : 0;
 }
 
@@ -261,6 +338,14 @@ bool DecodeHello(std::span<const uint8_t> data, HandshakeInfo& out, bool& have_y
     i.mxcsr = r.U32();
     if (!r.Ok() || role > 1 || hy > 1)
         return false;
+    if (r.Remaining() > 0) {
+        const uint8_t cl = r.U8();
+        char text[kMaxConfigText];
+        if (!r.Bytes(text, cl))
+            return false;
+        for (int k = 0; k < cl; ++k) // printable ASCII only: shown in a sentence
+            i.config_text.push_back((text[k] >= 0x20 && text[k] < 0x7F) ? text[k] : '?');
+    }
     i.role = Role(role);
     have_yours = hy != 0;
     out = i;
@@ -304,6 +389,8 @@ bool DecodeEnd(std::span<const uint8_t> data, EndCode& code, int32_t& frame) {
 Handshake::Handshake(const HandshakeInfo& local, int timeout_ms) : local_(local), timeout_ms_(timeout_ms) {
     if (local_.build_label.size() > kMaxBuildLabel)
         local_.build_label.resize(kMaxBuildLabel);
+    if (local_.config_text.size() > kMaxConfigText)
+        local_.config_text.resize(kMaxConfigText);
 }
 
 void Handshake::Start(int64_t now_us) {

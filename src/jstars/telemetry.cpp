@@ -11,6 +11,7 @@
 #include <fmt/format.h>
 
 #include "common/logging/log.h"
+#include "jstars/latency_probe.h"
 #include "jstars/telemetry.h"
 
 namespace JStars::Telemetry {
@@ -73,6 +74,7 @@ bool Enabled() {
 }
 
 void OnFlipSubmitted() {
+    LatencyProbe::OnFlipSubmitted(); // own switch (JSTARS_LATENCY_PROBE); counts flips either way
     if (auto* s = Get()) {
         std::scoped_lock lock{s->mutex};
         s->submits.push_back(Clock::now());
@@ -111,6 +113,7 @@ void OnMark(const char* name) {
 }
 
 void OnFramePresented(u64 vblank) {
+    LatencyProbe::OnFramePresented();
     auto* s = Get();
     if (s == nullptr) {
         return;

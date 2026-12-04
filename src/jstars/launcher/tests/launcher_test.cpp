@@ -306,11 +306,14 @@ int main(int argc, char** argv) {
 
         // main page
         v = m.BuildView();
-        CHECK(Focused(v) == RowId::Play && v.rows.size() == 7, "main rows");
+        CHECK(Focused(v) == RowId::Play && v.rows.size() == 9, "main rows");
+        CHECK(RowIndex(v, RowId::HostMatch) == 1 && RowIndex(v, RowId::JoinMatch) == 2, "host / join under Play");
         CHECK(RowValue(v, RowId::Online) == "Off" && RowValue(v, RowId::Enhanced) == "Off", "fresh: off, Base");
         CHECK(m.Feed(Input::Confirm) == Action::Play, "play");
 
         // online: opt-in with a confirmation that defaults to Cancel
+        m.Feed(Input::Down); // Host a match
+        m.Feed(Input::Down); // Join a match
         m.Feed(Input::Down);
         CHECK(Focused(m.BuildView()) == RowId::Online, "online row");
         CHECK(m.Feed(Input::Right) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline, "asks first");

@@ -198,7 +198,7 @@ private:
     int limit_ = -1; // SetPredictionLimit before the session started (-1 = none)
     double sim_ms_ = 0, budget_ms_ = 0; // SetResimCost (0 = session default)
     std::array<uint8_t, 2048> rx_{};
-    std::array<uint8_t, 256> tx_{};
+    std::array<uint8_t, 512> tx_{}; // the largest: a Hello with its config text (< 400 bytes)
 };
 
 const char* EndKindName(EndKind k);

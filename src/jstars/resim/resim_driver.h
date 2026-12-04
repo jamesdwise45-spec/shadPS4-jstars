@@ -131,8 +131,16 @@ public:
     /// The inputs of the frame the guest runs now.
     const Netcore::InputFrame& CurrentInputs() const { return current_; }
     bool CurrentResim() const { return current_resim_; }
-    /// No session request (save, load, run) is queued for later boundaries.
-    bool Idle() const { return queue_.empty(); }
+    /// No rewind is under way: nothing queued but this frame's own checksum or save (a queued Load or
+    /// re-run Advance means a correction is still being replayed).
+    bool Idle() const {
+        for (const auto& q : queue_) {
+            if (q.kind == Netcore::RequestKind::Load || (q.kind == Netcore::RequestKind::Advance && q.resim)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /// Plain words for a snapshot refusal ("a game thread was still running ...").
     static std::string RefusalText(Snapshot::Status s);
