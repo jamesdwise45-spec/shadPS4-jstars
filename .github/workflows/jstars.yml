@@ -20,7 +20,9 @@ permissions:
 
 concurrency:
   group: jstars-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # jstars moves often: let a started run on it finish (only the newest waiting run is kept).
+  # Other branches cancel the older run.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/jstars' }}
 
 env:
   TOOLS_REPO: jamesdwise45-spec/jstars-vsplus-pc
