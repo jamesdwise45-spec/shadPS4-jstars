@@ -61,6 +61,7 @@ private:
     bool SetState(AvState state);
 
     void AvControllerThread(std::stop_token stop);
+    void DetControllerLoop(std::stop_token stop);
 
     void AddSourceEvent();
     void WarningEvent(s32 id);
@@ -77,6 +78,8 @@ private:
     AvPlayerPostInitData m_post_init_data{};
     AvPlayerEventReplacement m_event_replacement{};
     bool m_auto_start{};
+    // JSTARS netplay: controller work only in the boundary windows (jstars/net/media_gate.h).
+    bool m_det = false;
     char m_default_language[4]{};
     AvPlayerAvSyncMode m_sync_mode = AvPlayerAvSyncMode::Default;
 

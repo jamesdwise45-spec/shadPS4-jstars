@@ -7,6 +7,7 @@
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_state.h"
 #include "core/libraries/kernel/process.h"
+#include "jstars/net/media_gate.h"
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -106,6 +107,7 @@ AvPlayerState::AvPlayerState(const AvPlayerInitData& init_data)
         m_init_data.event_replacement.event_callback = &AvPlayerState::DefaultEventCallback;
     }
     m_init_data.event_replacement.object_ptr = this;
+    m_det = JStars::Net::MediaGate::On();
     if (init_data.default_language != nullptr) {
         std::memcpy(m_default_language, init_data.default_language, sizeof(m_default_language));
     }
@@ -234,6 +236,10 @@ void AvPlayerState::SetAvSyncMode(AvPlayerAvSyncMode sync_mode) {
 void AvPlayerState::AvControllerThread(std::stop_token stop) {
     using std::chrono::milliseconds;
     Common::SetCurrentThreadName("shadPS4:AvController");
+    if (m_det) {
+        DetControllerLoop(stop);
+        return;
+    }
 
     while (!stop.stop_requested()) {
         if (m_event_queue.Size() != 0) {
@@ -243,6 +249,48 @@ void AvPlayerState::AvControllerThread(std::stop_token stop) {
         std::this_thread::sleep_for(milliseconds(5));
         UpdateBufferingState();
     }
+}
+
+// JSTARS netplay (media_gate.h): the controller's work -- queued events, end-of-file checks, so every event callback
+// it sends -- runs only inside the window the main thread opens at each frame boundary, so the game sees an event
+// between the same two frames on both copies. If no window opens for 2 s while work is queued (the game waits for
+// an event without reading the pad), the controller works ungated so the game cannot hang.
+void AvPlayerState::DetControllerLoop(std::stop_token stop) {
+    using namespace std::chrono;
+    auto& gate = JStars::Net::MediaGate::Global();
+    const int slot = gate.Register();
+    if (slot < 0) {
+        LOG_WARNING(Lib_AvPlayer, "jstars netplay: no free movie gate slot; this player runs on real time");
+    }
+    auto last_window = steady_clock::now();
+    u64 ungated = 0;
+    while (!stop.stop_requested()) {
+        u64 gen = 0;
+        const bool window = slot >= 0 && gate.WaitWindow(slot, gen, 5000);
+        if (!window) {
+            if (slot >= 0 && (m_event_queue.Size() == 0 || steady_clock::now() - last_window < seconds(2))) {
+                continue;
+            }
+            if (slot >= 0 && ++ungated <= 3) {
+                LOG_WARNING(Lib_AvPlayer,
+                            "jstars netplay: no frame boundary for 2 s with movie events queued; running them "
+                            "ungated");
+            }
+            if (slot < 0) {
+                std::this_thread::sleep_for(milliseconds(5));
+            }
+        } else {
+            last_window = steady_clock::now();
+        }
+        for (size_t n = m_event_queue.Size(); n > 0 && m_current_state != AvState::Jump; --n) {
+            ProcessEvent();
+        }
+        UpdateBufferingState();
+        if (window) {
+            gate.Done(slot, gen);
+        }
+    }
+    gate.Unregister(slot);
 }
 
 // Called inside GAME thread
@@ -484,6 +532,14 @@ void AvPlayerState::ProcessEvent() {
 
 // Called inside CONTROLLER thread
 void AvPlayerState::UpdateBufferingState() {
+    if (m_det) {
+        // Netplay frame clock: no buffering state (a late frame is waited for); Stop once the movie time is over.
+        const AvState st = m_current_state.load();
+        if (st == AvState::Play || st == AvState::EndOfFile || st == AvState::Buffering) {
+            UpdateEndOfFileState();
+        }
+        return;
+    }
     if (m_current_state == AvState::EndOfFile) {
         UpdateEndOfFileState();
     } else if (m_current_state == AvState::Buffering) {

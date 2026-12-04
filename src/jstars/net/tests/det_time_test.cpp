@@ -105,5 +105,71 @@ int main(int argc, char** argv) {
         CHECK(DetTime::FrameTimeUs() == DetTime::kDefaultBaseUs + 30 * 33333, "frame time for pad timestamps");
         DetTime::Configure(false, 33333, DetTime::kDefaultBaseUs);
     }
+    { // wall clock: switch and epoch parsing
+        const auto def = DetTime::ParseWall("host", nullptr, nullptr);
+        CHECK(def.on && def.epoch_us == DetTime::kDefaultEpochS * 1'000'000ull, "netplay: on, default epoch");
+        CHECK(!DetTime::ParseWall(nullptr, nullptr, nullptr).on, "no netplay: off");
+        CHECK(!DetTime::ParseWall("0", nullptr, nullptr).on, "JSTARS_NETPLAY=0: off");
+        CHECK(!DetTime::ParseWall("join:X", "0", nullptr).on, "JSTARS_NETPLAY_DET_WALL=0: off");
+        CHECK(DetTime::ParseWall("host", nullptr, "1800000000").epoch_us == 1'800'000'000ull * 1'000'000ull,
+              "JSTARS_NETPLAY_EPOCH in seconds");
+        CHECK(DetTime::ParseWall("host", nullptr, "12").epoch_us == DetTime::kDefaultEpochS * 1'000'000ull,
+              "implausible epoch ignored");
+    }
+    { // wall clock: two copies, boot reads then frame reads at different real moments -> same values
+        DetTime::WallClock a, b;
+        std::vector<uint64_t> va, vb;
+        for (int k = 0; k < 7; ++k) {
+            va.push_back(a.Early());
+            vb.push_back(b.Early());
+        }
+        for (uint64_t f = 1; f < 3000; ++f) {
+            for (int k = 0; k < int(f % 4); ++k) {
+                va.push_back(a.Main(f));
+                vb.push_back(b.Main(f));
+            }
+        }
+        CHECK(va == vb, "copies agree");
+        bool mono = true;
+        for (size_t i = 1; i < va.size(); ++i)
+            mono &= va[i] > va[i - 1];
+        CHECK(mono, "strictly increasing across the boot reads and the frames");
+        CHECK(va[0] == DetTime::kDefaultEpochS * 1'000'000ull + 1000, "first boot read = epoch + 1 ms");
+        DetTime::WallClock c;
+        for (int k = 0; k < 100; ++k)
+            c.Early(); // 100 ms of boot reads: frame 1 (33 ms) must not go backwards
+        const uint64_t last_early = c.Early();
+        CHECK(c.Main(1) == last_early + 1, "frame time behind the boot reads: still increasing");
+        CHECK(c.Main(10) == DetTime::kDefaultEpochS * 1'000'000ull + 10 * 33333, "later frames on their period");
+        CHECK(c.Other(5'000'000) == DetTime::kDefaultEpochS * 1'000'000ull + 5'000'000, "other threads: real uptime");
+    }
+    { // wall clock, process-wide: boot reads before the first boundary, then main thread vs other threads
+        DetTime::Configure(false, 33333, DetTime::kDefaultBaseUs);
+        DetTime::ConfigureWall(true, 1'800'000'000ull * 1'000'000ull);
+        CHECK(DetTime::WallOn() && DetTime::WallEpochUs() == 1'800'000'000ull * 1'000'000ull, "wall on");
+        std::vector<uint64_t> main_vals;
+        uint64_t other_val = 0;
+        std::thread main_thread([&] {
+            // note: an earlier block already marked a main thread in this process; the boot-read branch is covered
+            // by the WallClock block above
+            for (uint64_t f = 31; f <= 33; ++f) {
+                DetTime::OnBoundary(f); // marks the main thread with only the wall clock on
+                main_vals.push_back(DetTime::WallUs(777));
+                main_vals.push_back(DetTime::WallUs(888));
+            }
+        });
+        main_thread.join();
+        std::thread other([&] { other_val = DetTime::WallUs(4'000'000); });
+        other.join();
+        const uint64_t e = 1'800'000'000ull * 1'000'000ull;
+        CHECK(main_vals.size() == 6 && main_vals[0] == e + 31 * 33333 && main_vals[1] == e + 31 * 33333 + 1 &&
+                  main_vals[4] == e + 33 * 33333,
+              "main thread: epoch + frame x period (+1 us per read)");
+        CHECK(other_val == e + 4'000'000, "other thread: epoch + real uptime (%llu)",
+              (unsigned long long)(other_val - e));
+        CHECK(DetTime::WallReads() == 7, "7 wall reads (%llu)", (unsigned long long)DetTime::WallReads());
+        DetTime::ConfigureWall(false, 0);
+        CHECK(!DetTime::WallOn(), "wall off");
+    }
     return Check::Finish("det_time_test");
 }

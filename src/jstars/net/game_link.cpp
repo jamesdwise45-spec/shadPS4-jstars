@@ -23,10 +23,14 @@
 #include "common/thread.h"
 #include "core/cpu_patches.h"
 #include "core/libraries/pad/pad.h"
+#include "core/libraries/kernel/threads/pthread.h"
 #include "core/linker.h"
 #include "jstars/frame_clock.h"
 #include "jstars/m0/m0_internal.h"
 #include "jstars/net/det_time.h"
+#include "jstars/net/diverge.h"
+#include "jstars/net/fixed_layout.h"
+#include "jstars/net/media_gate.h"
 #include "jstars/net/game_link.h"
 #include "jstars/pad_script.h"
 #include "jstars/net/handshake.h"
@@ -98,6 +102,12 @@ struct State {
     bool load_degraded = false;
     u64 agree_waits = 0, agree_catchups = 0, agree_timeouts = 0;
     s64 agree_wait_us = 0;
+    // Divergence finder (diverge.h): JSTARS_DIVERGE_DIR.
+    bool diverge_tried = false;
+    std::unique_ptr<Diverge::Writer> diverge;
+    std::vector<uint32_t> diverge_dumps;
+    u64 diverge_from = 0, diverge_to = UINT64_MAX;
+    u64 media_windows_logged = 0;
 };
 
 thread_local bool tl_boundary = false;
@@ -174,6 +184,19 @@ Options ParseOptions() {
     }
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_DET_TIME_US"); v2 != nullptr && *v2 != '\0') {
         o.det_period_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 1000, 1000000);
+    }
+    // Movie clock (media_gate.h): needs the delay-based boundary window.
+    if (o.window > 0) {
+        MediaGate::Configure(false);
+    }
+    MediaGate::SetFrame(JStars::FrameClock::Frame(), u64(o.det_period_us));
+    {
+        const auto layout = FixedLayout::FromEnv();
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: determinism switches: fixed layout {} (floor {:#x}), wall clock {} (epoch {} s, "
+                 "UTC), movie frame clock {}",
+                 layout.on ? "on" : "off", layout.floor, DetTime::WallOn() ? "on" : "off",
+                 DetTime::WallEpochUs() / 1'000'000, MediaGate::On() ? "on" : "off");
     }
     // Deterministic main-thread time: switched on here (first pad read), used from the next boundary on.
     DetTime::Configure(o.det_time, o.det_period_us, DetTime::kDefaultBaseUs);
@@ -547,6 +570,22 @@ void Finish(State& s) {
         LOG_INFO(Lib_Pad, "jstars netplay: frame-derived time reads {}, base moves {}",
                  DetTime::DeterministicReads(), DetTime::BaseMoves());
     }
+    if (DetTime::WallOn()) {
+        LOG_INFO(Lib_Pad, "jstars netplay: wall clock reads {} (epoch {} s)", DetTime::WallReads(),
+                 DetTime::WallEpochUs() / 1'000'000);
+    }
+    if (MediaGate::On()) {
+        const auto& m = MediaGate::GlobalStats();
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: movie frame clock: {} movies, {} controller windows ({} timeouts), {} decode "
+                 "waits ({} ms, {} timeouts)",
+                 m.movies.load(), MediaGate::Global().Windows(), MediaGate::Global().Timeouts(),
+                 m.decode_waits.load(), m.decode_wait_us.load() / 1000, m.decode_timeouts.load());
+    }
+    if (s.diverge) {
+        LOG_INFO(Lib_Pad, "jstars netplay: divergence finder: {} frames hashed ({} MiB read)",
+                 s.diverge->FramesWritten(), s.diverge->BytesHashed() >> 20);
+    }
     SetStatus(s, e.message);
     s.phase = Phase::Ended;
 }
@@ -683,6 +722,139 @@ void LoadGate(State& s, s32 frame) {
     LogLoadGate(s, s.load_barrier->Last());
 }
 
+// ---- divergence finder glue (diverge.h) ----
+
+std::vector<std::string> SplitList(const std::string& text) {
+    std::vector<std::string> out;
+    std::stringstream ss(text);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) {
+            out.push_back(item);
+        }
+    }
+    return out;
+}
+
+// Writable PT_LOAD segments (.data/.bss) of `mod`, plus every module image (for pointer folding).
+void ModuleRanges(const std::vector<std::string>& wanted, std::vector<Diverge::Range>& ranges,
+                  std::vector<Diverge::Image>& images) {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    for (s32 i = 0;; ++i) {
+        Core::Module* m = linker->GetModule(i);
+        if (m == nullptr) {
+            break;
+        }
+        const std::string fname = m->file.filename().string();
+        images.push_back({fname, m->GetBaseAddress(), m->aligned_base_size});
+        if (std::find(wanted.begin(), wanted.end(), fname) == wanted.end() &&
+            std::find(wanted.begin(), wanted.end(), m->name) == wanted.end()) {
+            continue;
+        }
+        int seg = 0;
+        for (const auto& ph : m->elf.GetProgramHeader()) {
+            if (ph.p_type != PT_LOAD || (static_cast<u32>(ph.p_flags) & 0x2) == 0 || ph.p_memsz == 0) {
+                continue;
+            }
+            ranges.push_back({fname + ".w" + std::to_string(seg++), m->GetBaseAddress() + ph.p_vaddr, ph.p_memsz});
+        }
+    }
+}
+
+bool DivergeRead(u64 addr, void* dst, size_t n) {
+#ifdef _WIN32
+    if (!HostAccessible(addr, n, false)) {
+        // Protected for write tracking or not committed: the M0 reader knows the backing; unmapped reads as zero.
+        std::memset(dst, 0, n);
+        JStars::M0::ReadGuest(addr, static_cast<u8*>(dst), n);
+        return true;
+    }
+#endif
+    std::memcpy(dst, reinterpret_cast<const void*>(addr), n);
+    return true;
+}
+
+void OpenDiverge(State& s) {
+    s.diverge_tried = true;
+    const char* dir = std::getenv("JSTARS_DIVERGE_DIR");
+    if (dir == nullptr || *dir == '\0') {
+        return;
+    }
+    const char* mods = std::getenv("JSTARS_DIVERGE_MODULES");
+    const std::vector<std::string> wanted = SplitList(mods != nullptr && *mods != '\0' ? mods : "eboot.bin");
+    std::vector<Diverge::Range> ranges;
+    std::vector<Diverge::Image> images;
+    ModuleRanges(wanted, ranges, images);
+    std::string err;
+    if (const char* extra = std::getenv("JSTARS_DIVERGE_RANGES"); extra != nullptr && *extra != '\0') {
+        if (!Diverge::ParseRanges(extra, ranges, err)) {
+            LOG_ERROR(Lib_Pad, "jstars netplay: JSTARS_DIVERGE_RANGES: {}", err);
+        }
+    }
+    if (const char* st = std::getenv("JSTARS_DIVERGE_STACK"); st != nullptr && st[0] == '1') {
+        const auto* td = Libraries::Kernel::g_curthread;
+        if (td != nullptr && td->attr.stackaddr_attr != nullptr) {
+            const u64 top = reinterpret_cast<u64>(td->attr.stackaddr_attr) + td->attr.stacksize_attr;
+            int marker = 0;
+            const u64 sp = reinterpret_cast<u64>(&marker) & ~(Diverge::kPage - 1);
+            if (sp < top && top - sp <= 64ull << 20) {
+                ranges.push_back({"main_stack", sp, top - sp});
+            }
+        }
+    }
+    if (const char* d = std::getenv("JSTARS_DIVERGE_DUMP_FRAME"); d != nullptr) {
+        s.diverge_dumps = Diverge::ParseFrames(d);
+    }
+    if (const char* v = std::getenv("JSTARS_DIVERGE_FROM"); v != nullptr) {
+        s.diverge_from = std::strtoull(v, nullptr, 10);
+    }
+    if (const char* v = std::getenv("JSTARS_DIVERGE_TO"); v != nullptr) {
+        s.diverge_to = std::strtoull(v, nullptr, 10);
+    }
+    auto w = std::make_unique<Diverge::Writer>();
+    if (!w->Open(dir, std::move(ranges), std::move(images), err)) {
+        LOG_ERROR(Lib_Pad, "jstars netplay: divergence finder off: {}", err);
+        return;
+    }
+    u64 bytes = 0;
+    for (const auto& r : w->Ranges()) {
+        bytes += r.size;
+        LOG_INFO(Lib_Pad, "jstars netplay: divergence finder range {} {:#x} +{:#x}", r.name, r.base, r.size);
+    }
+    LOG_INFO(Lib_Pad, "jstars netplay: divergence finder on: {} ranges, {} KiB per frame, writing {}; {} raw dump "
+                      "frame(s){}",
+             w->Ranges().size(), bytes >> 10, dir, s.diverge_dumps.size(),
+             s.diverge_dumps.empty() ? std::string() : " from " + std::to_string(s.diverge_dumps.front()));
+    s.diverge = std::move(w);
+}
+
+// Every boundary (main thread, after the frame's inputs and the load gate): the movie controllers' window, then the
+// page hashes of the state the frame starts from.
+void AfterBoundary(State& s) {
+    const u64 frame = JStars::FrameClock::Frame();
+    if (MediaGate::On()) {
+        MediaGate::SetFrame(frame, u64(s.opt.det_period_us));
+        if (!MediaGate::Global().Open(250'000) && ++s.media_windows_logged <= 10) {
+            LOG_WARNING(Lib_Pad, "jstars netplay: frame {}: a movie controller did not finish its pass in 250 ms",
+                        frame);
+        }
+    }
+    if (!s.diverge_tried && s.phase == Phase::Linked) {
+        OpenDiverge(s);
+    }
+    if (s.diverge && frame >= s.diverge_from && frame <= s.diverge_to) {
+        s.diverge->Frame(static_cast<uint32_t>(frame), &DivergeRead);
+        if (std::binary_search(s.diverge_dumps.begin(), s.diverge_dumps.end(), static_cast<uint32_t>(frame))) {
+            std::string err;
+            if (s.diverge->Dump(static_cast<uint32_t>(frame), &DivergeRead, err)) {
+                LOG_INFO(Lib_Pad, "jstars netplay: divergence finder: raw dump of frame {} written", frame);
+            } else {
+                LOG_ERROR(Lib_Pad, "jstars netplay: divergence finder: {}", err);
+            }
+        }
+    }
+}
+
 // One gameplay frame: waits until both players' inputs for it are known.
 void Step(State& s) {
     const s64 step_start = NowUs();
@@ -794,6 +966,7 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
             std::lock_guard lk(s.loop_mutex);
             s.loop->Poll(); // answer the other PC, resend the end notice
         }
+        AfterBoundary(s);
     }
     if (s.phase == Phase::Linked && s.have_frame && count > 0 && (player == 0 || player == 1)) {
         Apply(s.current[player], data, count);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/alignment.h"
+#include "common/scope_exit.h"
 #include "common/singleton.h"
 #include "common/thread.h"
 #include "core/file_sys/fs.h"
@@ -11,6 +12,7 @@
 #include "core/libraries/avplayer/avplayer_source.h"
 #include "core/libraries/videodec/video_utils.h"
 #include "core/memory/kernel.h"
+#include "jstars/net/media_gate.h"
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -314,10 +316,22 @@ bool AvPlayerSource::Start() {
             m_audio_buffers.Push(GuestBuffer(m_memory_replacement, 0x10, size, false));
         }
     }
+    m_video_decoder_done = false;
     m_demuxer_thread.Run([this](std::stop_token stop) { this->DemuxerThread(stop); });
     m_video_decoder_thread.Run([this](std::stop_token stop) { this->VideoDecoderThread(stop); });
     m_audio_decoder_thread.Run([this](std::stop_token stop) { this->AudioDecoderThread(stop); });
     m_start_time = std::chrono::high_resolution_clock::now();
+    // JSTARS netplay: the movie clock counts netplay frames from here (both copies start on the same frame).
+    m_det = JStars::Net::MediaGate::On();
+    m_det_first_frame_logged = false;
+    if (m_det) {
+        m_det_start_frame = JStars::Net::MediaGate::Frame();
+        m_det_paused_frames = 0;
+        JStars::Net::MediaGate::GlobalStats().movies.fetch_add(1);
+        LOG_INFO(Lib_AvPlayer,
+                 "jstars netplay: movie on the frame clock from netplay frame {} ({} ms, {} us per frame)",
+                 m_det_start_frame, m_duration, JStars::Net::MediaGate::PeriodUs());
+    }
     return true;
 }
 
@@ -361,11 +375,14 @@ bool AvPlayerSource::Stop() {
 
 void AvPlayerSource::Pause() {
     m_pause_time = std::chrono::high_resolution_clock::now();
+    m_det_pause_frame = JStars::Net::MediaGate::Frame();
     m_is_paused = true;
 }
 
 void AvPlayerSource::Resume() {
     m_pause_duration += std::chrono::high_resolution_clock::now() - m_pause_time;
+    const u64 now_frame = JStars::Net::MediaGate::Frame();
+    m_det_paused_frames += now_frame > m_det_pause_frame ? now_frame - m_det_pause_frame : 0;
     m_is_paused = false;
 }
 
@@ -388,12 +405,34 @@ bool AvPlayerSource::GetVideoData(AvPlayerFrameInfoEx& video_info) {
         return false;
     }
 
+    if (m_video_frames.Size() == 0 && m_det) {
+        // Netplay frame clock: whether the next frame is due is only known once it is decoded; wait for it
+        // (bounded) instead of reporting "no frame" on whichever frame the decoder happens to be late.
+        auto& stats = JStars::Net::MediaGate::GlobalStats();
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool got = m_video_frames_cv.WaitFor(std::chrono::milliseconds(1000), [this] {
+            return m_video_frames.Size() != 0 || m_video_decoder_done.load();
+        });
+        stats.decode_waits.fetch_add(1, std::memory_order_relaxed);
+        stats.decode_wait_us.fetch_add(
+            u64(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+                    .count()),
+            std::memory_order_relaxed);
+        if (!got) {
+            stats.decode_timeouts.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (m_video_frames.Size() == 0) {
         return false;
     }
 
     const auto current_time = CurrentTime();
     const auto& new_frame = m_video_frames.Front();
+    if (m_det && !m_det_first_frame_logged) {
+        m_det_first_frame_logged = true;
+        LOG_INFO(Lib_AvPlayer, "jstars netplay: first video data request at netplay frame {} (movie time {} ms)",
+                 JStars::Net::MediaGate::Frame(), current_time);
+    }
     if (m_state.GetSyncMode() == AvPlayerAvSyncMode::Default) {
         if (new_frame.info.timestamp > current_time) {
             return false;
@@ -486,6 +525,14 @@ u64 AvPlayerSource::CurrentTime() {
     if (!m_start_time.has_value()) {
         return 0;
     }
+    if (m_det) {
+        // Netplay frame clock (media_gate.h): netplay frames since Start, pauses excluded.
+        const u64 now = m_is_paused.load() ? m_det_pause_frame : JStars::Net::MediaGate::Frame();
+        const u64 from = m_det_start_frame + m_det_paused_frames;
+        const u64 ms = JStars::Net::MediaGate::FramesToMs(now > from ? now - from : 0,
+                                                          JStars::Net::MediaGate::PeriodUs());
+        return m_duration != 0 && ms > m_duration ? m_duration : ms;
+    }
 
     if (m_is_eof && !IsActive()) {
         return m_duration;
@@ -513,6 +560,10 @@ u64 AvPlayerSource::CurrentTime() {
 }
 
 bool AvPlayerSource::IsActive() {
+    if (m_det && m_start_time.has_value() && m_duration != 0) {
+        // Netplay frame clock: active until the movie time reaches the duration (not "until the queues drain").
+        return CurrentTime() < m_duration;
+    }
     return !m_is_eof || m_audio_packets.Size() != 0 || m_video_packets.Size() != 0 ||
            m_video_frames.Size() != 0 || m_audio_frames.Size() != 0;
 }
@@ -723,6 +774,10 @@ void AvPlayerSource::VideoDecoderThread(std::stop_token stop) {
     Common::SetCurrentThreadName("shadPS4:AvVideoDecoder");
 
     LOG_INFO(Lib_AvPlayer, "Video Decoder Thread started");
+    SCOPE_EXIT {
+        m_video_decoder_done = true;
+        m_video_frames_cv.Notify();
+    };
     while ((!m_is_eof || m_video_packets.Size() != 0) && !stop.stop_requested()) {
         if (m_video_packets.Size() == 0 &&
             !m_video_packets_cv.Wait(stop, [this] { return m_video_packets.Size() != 0; })) {

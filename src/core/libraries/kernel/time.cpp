@@ -180,11 +180,36 @@ s32 PS4_SYSV_ABI sceKernelSleep(u32 seconds) {
     return sceKernelUsleep(seconds * 1'000'000);
 }
 
+// JSTARS_NETPLAY (unless JSTARS_NETPLAY_DET_WALL=0): realtime clocks read the netplay wall clock (det_time.h), the
+// same on both copies on the main thread. Monotonic clocks keep the host counter (switching them mid-run would jump).
+static bool DetWallClockGettime(u32 clock_id, OrbisKernelTimespec* ts) {
+    switch (clock_id) {
+    case ORBIS_CLOCK_REALTIME:
+    case ORBIS_CLOCK_REALTIME_PRECISE:
+    case ORBIS_CLOCK_SECOND:
+    case ORBIS_CLOCK_REALTIME_FAST:
+    case ORBIS_CLOCK_EXT_NETWORK:
+    case ORBIS_CLOCK_EXT_DEBUG_NETWORK:
+    case ORBIS_CLOCK_EXT_AD_NETWORK:
+    case ORBIS_CLOCK_EXT_RAW_NETWORK:
+        break;
+    default:
+        return false;
+    }
+    const u64 us = JStars::Net::DetTime::WallUs(clock->GetTimeUS(initial_host_uptime));
+    ts->tv_sec = static_cast<s64>(us / 1'000'000);
+    ts->tv_nsec = static_cast<s64>((us % 1'000'000) * 1000);
+    return true;
+}
+
 s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
     JStars::M0::Count(JStars::M0::Ev::TimeClock);
     if (ts == nullptr) {
         SetPosixErrno(EFAULT);
         return -1;
+    }
+    if (JStars::Net::DetTime::WallOn() && DetWallClockGettime(clock_id, ts)) [[unlikely]] {
+        return 0;
     }
 
     if (clock_id == ORBIS_CLOCK_PROCTIME) {
@@ -468,6 +493,19 @@ s32 PS4_SYSV_ABI sceKernelClockGetres(const u32 clock_id, OrbisKernelTimespec* r
 
 s32 PS4_SYSV_ABI posix_gettimeofday(OrbisKernelTimeval* tp, OrbisKernelTimezone* tz) {
     JStars::M0::Count(JStars::M0::Ev::TimeOfDay);
+    if (JStars::Net::DetTime::WallOn()) [[unlikely]] {
+        // Netplay wall clock (see DetWallClockGettime); the time zone is UTC on both copies.
+        if (tp) {
+            const u64 us = JStars::Net::DetTime::WallUs(clock->GetTimeUS(initial_host_uptime));
+            tp->tv_sec = static_cast<s64>(us / 1'000'000);
+            tp->tv_usec = static_cast<s64>(us % 1'000'000);
+        }
+        if (tz) {
+            tz->tz_minuteswest = 0;
+            tz->tz_dsttime = 0;
+        }
+        return 0;
+    }
 #ifdef _WIN64
     if (tp) {
         FILETIME filetime;

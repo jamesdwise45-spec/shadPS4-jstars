@@ -14,6 +14,7 @@
 #include "core/libraries/kernel/memory.h"
 #include "core/memory/address_space.h"
 #include "core/memory/vm_map.h"
+#include "jstars/net/fixed_layout.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -147,6 +148,9 @@ struct AddressSpace::Impl {
             }
         }
 
+        // JSTARS_NETPLAY: same guest layout on both copies (jstars/net/fixed_layout.h).
+        const auto layout = JStars::Net::FixedLayout::FromEnv();
+
         // Determine the free address ranges we can access.
         VAddr next_addr = SYSTEM_MANAGED_MIN;
         MEMORY_BASIC_INFORMATION info{};
@@ -169,6 +173,14 @@ struct AddressSpace::Impl {
             // Restrict region size to avoid overly fragmenting the virtual memory space.
             if (info.State == MEM_FREE && info.RegionSize > 0x1000000) {
                 VAddr addr = Common::AlignUp(reinterpret_cast<VAddr>(info.BaseAddress), alignment);
+                if (layout.on) {
+                    u64 clipped = size;
+                    if (!JStars::Net::FixedLayout::Clip(layout.floor, alignment, 0x1000000, addr,
+                                                        clipped)) {
+                        continue;
+                    }
+                    size = Common::AlignDown(clipped, alignment);
+                }
                 regions.emplace(addr,
                                 MemoryRegion{addr, PAddr(-1), size, PAGE_NOACCESS, -1, 0, false});
             }
@@ -182,6 +194,30 @@ struct AddressSpace::Impl {
             // All marked regions should reserve fine since they're free.
             ASSERT_MSG(addr, "Unable to reserve virtual address space: {}",
                        Common::GetLastErrorMsg());
+        }
+
+        {
+            // Layout digest: equal on both netplay copies = equal guest address space.
+            std::vector<JStars::Net::FixedLayout::Region> list;
+            u32 in_system_managed = 0;
+            for (const auto& [base, region] : regions) {
+                list.push_back({base, region.size});
+                in_system_managed += base <= SYSTEM_MANAGED_MAX ? 1 : 0;
+            }
+            LOG_INFO(Core,
+                     "jstars layout: {} guest regions, first {:#x} (+{:#x}), {} start in the system-managed "
+                     "area, digest {:016x}{}",
+                     regions.size(), regions.begin()->first, regions.begin()->second.size,
+                     in_system_managed, JStars::Net::FixedLayout::Digest(list),
+                     layout.on ? fmt::format(" (fixed layout, floor {:#x})", layout.floor)
+                               : std::string(" (fixed layout off)"));
+            u32 shown = 0;
+            for (const auto& [base, region] : regions) {
+                if (base > SYSTEM_MANAGED_MAX || ++shown > 8) {
+                    break;
+                }
+                LOG_INFO(Core, "jstars layout: region {:#x}-{:#x}", base, base + region.size);
+            }
         }
 
         // Set these constants to ensure code relying on them works.

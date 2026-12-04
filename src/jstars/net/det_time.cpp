@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <mutex>
+#include <string_view>
 
 namespace JStars::Net::DetTime {
 
@@ -18,6 +21,7 @@ std::atomic<uint64_t> g_frame{0};
 std::atomic<uint64_t> g_effective_base{kDefaultBaseUs};
 std::atomic<uint64_t> g_reads{0};
 std::atomic<uint32_t> g_base_moves{0};
+std::atomic<bool> g_main_seen{false}; // a boundary has marked the main thread
 
 thread_local bool tl_main = false;
 thread_local uint64_t tl_last_real = 0;
@@ -68,10 +72,11 @@ bool On() {
 }
 
 void OnBoundary(uint64_t frame) {
-    if (!On())
+    if (!On() && !WallOn())
         return;
     tl_main = true;
     g_frame.store(frame, std::memory_order_relaxed);
+    g_main_seen.store(true, std::memory_order_relaxed);
 }
 
 uint64_t FrameTimeUs() {
@@ -114,6 +119,100 @@ uint64_t DeterministicReads() {
 
 uint32_t BaseMoves() {
     return g_base_moves.load(std::memory_order_relaxed);
+}
+
+// ---- wall clock ----
+
+uint64_t WallClock::Bump(uint64_t t) {
+    if (any_)
+        t = std::max(t, last_ + 1);
+    any_ = true;
+    last_ = t;
+    return t;
+}
+
+uint64_t WallClock::Main(uint64_t frame) {
+    if (frame != frame_) {
+        frame_ = frame;
+        calls_ = 0;
+    }
+    const uint64_t t = epoch_ + frame * period_ + calls_;
+    ++calls_;
+    return Bump(t);
+}
+
+uint64_t WallClock::Early() {
+    ++early_;
+    return Bump(epoch_ + early_ * 1000);
+}
+
+WallOptions ParseWall(const char* netplay, const char* det_wall, const char* epoch_s) {
+    WallOptions o;
+    const bool netplay_on = netplay != nullptr && *netplay != '\0' && std::string_view(netplay) != "0";
+    o.on = netplay_on && !(det_wall != nullptr && det_wall[0] == '0');
+    if (epoch_s != nullptr && *epoch_s != '\0') {
+        char* end = nullptr;
+        const unsigned long long s = std::strtoull(epoch_s, &end, 10);
+        // 2001-09-09 .. 2286: anything else is a typo, keep the default
+        if (end != epoch_s && s >= 1'000'000'000ull && s < 10'000'000'000ull)
+            o.epoch_us = uint64_t(s) * 1'000'000ull;
+    }
+    return o;
+}
+
+namespace {
+std::atomic<int> g_wall_state{0}; // 0 = not decided yet, 1 = off, 2 = on
+std::atomic<uint64_t> g_wall_epoch{kDefaultEpochS * 1'000'000ull};
+std::atomic<uint64_t> g_wall_reads{0};
+std::mutex g_wall_mutex;
+WallClock* g_wall = nullptr; // under g_wall_mutex
+
+void SetWall(bool on, uint64_t epoch_us) {
+    std::lock_guard lk(g_wall_mutex);
+    delete g_wall;
+    g_wall = on ? new WallClock(epoch_us, g_period.load()) : nullptr;
+    g_wall_epoch.store(epoch_us);
+    g_wall_state.store(on ? 2 : 1);
+}
+} // namespace
+
+void ConfigureWall(bool on, uint64_t epoch_us) {
+    SetWall(on, epoch_us);
+}
+
+bool WallOn() {
+    int st = g_wall_state.load(std::memory_order_acquire);
+    if (st == 0) [[unlikely]] {
+        const WallOptions o = ParseWall(std::getenv("JSTARS_NETPLAY"), std::getenv("JSTARS_NETPLAY_DET_WALL"),
+                                        std::getenv("JSTARS_NETPLAY_EPOCH"));
+        int expected = 0;
+        if (g_wall_state.compare_exchange_strong(expected, 3)) { // 3 = being set up by this thread
+            SetWall(o.on, o.epoch_us);
+        }
+        while ((st = g_wall_state.load(std::memory_order_acquire)) == 3) {
+        }
+    }
+    return st == 2;
+}
+
+uint64_t WallEpochUs() {
+    return g_wall_epoch.load(std::memory_order_relaxed);
+}
+
+uint64_t WallUs(uint64_t real_uptime_us) {
+    std::lock_guard lk(g_wall_mutex);
+    if (g_wall == nullptr)
+        return g_wall_epoch.load() + real_uptime_us;
+    g_wall_reads.fetch_add(1, std::memory_order_relaxed);
+    if (tl_main)
+        return g_wall->Main(g_frame.load(std::memory_order_relaxed));
+    if (!g_main_seen.load(std::memory_order_relaxed))
+        return g_wall->Early();
+    return g_wall->Other(real_uptime_us);
+}
+
+uint64_t WallReads() {
+    return g_wall_reads.load(std::memory_order_relaxed);
 }
 
 } // namespace JStars::Net::DetTime

@@ -687,6 +687,10 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/address.h
             src/jstars/net/det_time.cpp
             src/jstars/net/det_time.h
+            src/jstars/net/diverge.cpp
+            src/jstars/net/diverge.h
+            src/jstars/net/fixed_layout.cpp
+            src/jstars/net/fixed_layout.h
             src/jstars/net/game_link.cpp
             src/jstars/net/game_link.h
             src/jstars/net/handshake.cpp
@@ -698,6 +702,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/load_hooks.h
             src/jstars/net/load_sync.cpp
             src/jstars/net/load_sync.h
+            src/jstars/net/media_gate.cpp
+            src/jstars/net/media_gate.h
             src/jstars/net/state_sync.cpp
             src/jstars/net/state_sync.h
             src/jstars/net/udp_transport.cpp

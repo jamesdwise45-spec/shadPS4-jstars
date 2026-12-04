@@ -56,7 +56,8 @@ uint64_t UsToTicks(uint64_t us, uint64_t freq);
 // ---- process-wide switch ----
 void Configure(bool on, int64_t period_us, uint64_t base_us);
 bool On();
-// Called at every frame boundary on the main thread (marks this thread as the main thread). `frame` = boundaries so
+// Called at every frame boundary on the main thread (marks this thread as the main thread for the process time and
+// the wall clock). `frame` = boundaries so
 // far (FrameClock::Frame()).
 void OnBoundary(uint64_t frame);
 // The boundary's frame time on the main thread's clock (base + frame x period); 0 when off. For pad timestamps.
@@ -67,5 +68,52 @@ bool ProcessTimeUs(uint64_t real_us, uint64_t& out);
 bool Tsc(uint64_t initial_tsc, uint64_t tsc_freq, uint64_t& out);
 uint64_t DeterministicReads(); // reads answered from the frame clock (all kinds)
 uint32_t BaseMoves();
+
+// ---- wall clock (date and time of day) under netplay ----
+// Why: the main thread reads the RTC / realtime clock at boot and again in the attract sequence (M0 pair run
+// 20261204-011454: sceRtc + clock_gettime on the main thread at frame 878 on one copy, 879 on the other, at frames
+// 1577/1581 for the save); a date or tick that differs between the copies (another second, another PC's clock or
+// time zone) can seed a random pick or a timer. With JSTARS_NETPLAY set (unless JSTARS_NETPLAY_DET_WALL=0) every
+// realtime read (clock_gettime REALTIME / SECOND / network clocks, gettimeofday, so every sceRtc "current" call) is
+//     main thread:            epoch + frame x period + calls since the boundary (1 us each; strictly increasing)
+//     before the first boundary (boot): epoch + 1 ms per read so far (boot reads come from the main thread)
+//     other threads:          epoch + real process uptime (they pace themselves with it; not equal between copies)
+// and the time zone reads as UTC with no daylight saving. epoch = JSTARS_NETPLAY_EPOCH (Unix seconds; give both
+// copies the same value), else 2026-01-01 00:00:00 UTC. Save files then carry that date.
+inline constexpr uint64_t kDefaultEpochS = 1'767'225'600; // 2026-01-01 00:00:00 UTC
+
+class WallClock {
+public:
+    explicit WallClock(uint64_t epoch_us = kDefaultEpochS * 1'000'000ull, int64_t period_us = kDefaultPeriodUs)
+        : epoch_(epoch_us), period_(period_us > 0 ? uint64_t(period_us) : uint64_t(kDefaultPeriodUs)) {}
+    uint64_t Main(uint64_t frame);
+    uint64_t Early();
+    uint64_t Other(uint64_t real_uptime_us) const { return epoch_ + real_uptime_us; }
+    uint64_t Epoch() const { return epoch_; }
+
+private:
+    uint64_t Bump(uint64_t t);
+    uint64_t epoch_;
+    uint64_t period_;
+    uint64_t frame_ = UINT64_MAX;
+    uint64_t calls_ = 0;
+    uint64_t early_ = 0;
+    uint64_t last_ = 0;
+    bool any_ = false;
+};
+
+struct WallOptions {
+    bool on = false;
+    uint64_t epoch_us = kDefaultEpochS * 1'000'000ull;
+};
+// Pure parse (nullptr = unset): on with `netplay` set (not "0") unless `det_wall` starts with '0'.
+WallOptions ParseWall(const char* netplay, const char* det_wall, const char* epoch_s);
+// Explicit switch (tests); without it the first WallOn() reads JSTARS_NETPLAY / _DET_WALL / _EPOCH.
+void ConfigureWall(bool on, uint64_t epoch_us);
+bool WallOn();
+uint64_t WallEpochUs();
+// The realtime value in microseconds since 1970 for the calling thread (WallOn() must be true).
+uint64_t WallUs(uint64_t real_uptime_us);
+uint64_t WallReads();
 
 } // namespace JStars::Net::DetTime

@@ -255,6 +255,14 @@ private:
     std::optional<std::chrono::high_resolution_clock::time_point> m_start_time{};
     std::chrono::high_resolution_clock::time_point m_pause_time{};
     std::chrono::high_resolution_clock::duration m_pause_duration{};
+
+    // JSTARS netplay: movie time on the netplay frame clock (jstars/net/media_gate.h); set at Start.
+    bool m_det = false;
+    u64 m_det_start_frame = 0;
+    u64 m_det_pause_frame = 0;
+    u64 m_det_paused_frames = 0;
+    bool m_det_first_frame_logged = false;
+    std::atomic_bool m_video_decoder_done = false;
 };
 
 } // namespace Libraries::AvPlayer
