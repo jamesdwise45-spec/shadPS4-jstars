@@ -19,6 +19,14 @@
 //
 // Any refusal (a snapshot Status other than Ok, an out-of-order request, a missing saved frame) ends the match: the
 // source is told why in plain words (Abort) and the driver returns Ended from then on.
+//
+// Except a refused save (a game thread still busy at the boundary: WorkerNotParked / WorkerRaced; nothing was
+// copied, the game runs on unchanged): that frame gets no checkpoint and the match goes on. The netcore slot then
+// stands for the newest frame that did save; a Load of the skipped frame loads that one and re-runs the frames up to
+// the requested one with the inputs they last ran with (all of them before the first wrong prediction, so final on
+// both PCs: the game ends up in the same state either way). WantsLockstep() asks the caller to turn prediction off
+// while the frames since the last good save exceed the drain limit; only when saves keep failing for
+// SetSaveFailLimit() first-run frames (2 s) does the match end.
 #pragma once
 
 #include <array>
@@ -95,6 +103,9 @@ struct DriverStats {
     uint64_t rewinds = 0;        // Load + resume
     uint64_t saves = 0;          // snapshot saves (netcore Save requests + checksum saves)
     uint64_t netcore_saves = 0;  // Save requests
+    uint64_t skipped_saves = 0;  // Save requests whose snapshot save was refused (no checkpoint for that frame)
+    uint64_t replays = 0;        // Loads of a skipped frame served from an older checkpoint
+    uint64_t replayed_frames = 0; // frames re-run for them before the requested frame (not netcore re-runs)
     uint64_t checksums = 0;
     uint64_t waits = 0;          // Boundary() returned Wait or Handshaking
     int max_rewind_depth = 0;    // frames between the guest frame and the Load target
@@ -126,6 +137,20 @@ public:
     /// Return false when the state cannot be hashed (the value is then 0).
     void SetStateHash(std::function<bool(std::vector<uint64_t>&)> fn) { state_hash_ = std::move(fn); }
 
+    /// Refused saves end the match once they have kept failing for this many first-run frames (default 120: 2 s).
+    void SetSaveFailLimit(uint64_t frames) { save_fail_limit_ = frames; }
+    /// WantsLockstep() once a refused save left more than this many frames since the last good save (default: the
+    /// largest prediction window).
+    void SetDrainAfter(Netcore::Frame frames) { drain_after_ = frames; }
+    /// Saves are being refused and a rewind would have to re-run more than the drain limit: turn prediction off
+    /// (lockstep) until saves work again. Same rule on both PCs; each decides from its own saves.
+    bool WantsLockstep() const {
+        return fail_since_ != UINT64_MAX && last_good_ != Netcore::kNoFrame && guest_ - last_good_ > drain_after_;
+    }
+    bool SavesFailing() const { return fail_since_ != UINT64_MAX; }
+    /// Back in lockstep with every frame confirmed (no rewind can need a checkpoint): forget the refused saves.
+    void ResetSaveFailures() { fail_since_ = UINT64_MAX; }
+
     /// Ends the match from outside (e.g. the hook found the FP control word changed). Idempotent.
     void Fail(const std::string& reason);
 
@@ -156,8 +181,11 @@ public:
 private:
     bool Arrive(Snapshot::BoundaryFrame* f);        // runs the queued requests up to the next Advance
     bool RunOne(Snapshot::BoundaryFrame* f, const Netcore::Request& q, bool* advanced);
-    bool DoSave(Snapshot::BoundaryFrame* f, Netcore::Frame frame, uint64_t* checksum,
-                std::array<uint64_t, Netcore::kMaxRegions>* regions, int* nreg);
+    Snapshot::Status DoSave(Snapshot::BoundaryFrame* f, Netcore::Frame frame, uint64_t* checksum,
+                            std::array<uint64_t, Netcore::kMaxRegions>* regions, int* nreg);
+    static bool SoftSaveRefusal(Snapshot::Status s) {
+        return s == Snapshot::Status::WorkerNotParked || s == Snapshot::Status::WorkerRaced;
+    }
     void Discard();
     Result Stop(const std::string& reason);
     Result Advanced();
@@ -175,6 +203,13 @@ private:
     Netcore::InputFrame current_{};
     bool current_resim_ = false;
     std::array<Netcore::Frame, Netcore::kMaxPredictionLimit + 3> slots_{}; // netcore slot -> saved frame
+    std::array<Netcore::Frame, Netcore::kMaxPredictionLimit + 3> ckpt_{};  // netcore slot -> frame to load for it
+    Netcore::Frame last_good_ = Netcore::kNoFrame;     // newest frame with a checkpoint
+    uint64_t fail_since_ = UINT64_MAX;                 // first-run frame count at the first refused save in a row
+    uint64_t first_runs_ = 0;
+    uint64_t save_fail_limit_ = 120;
+    Netcore::Frame drain_after_ = Netcore::kMaxPredictionLimit;
+    std::deque<std::pair<Netcore::Frame, Netcore::InputFrame>> ran_; // inputs each frame last ran with
     std::deque<std::pair<Netcore::Frame, uint64_t>> saved_rsp_;              // boundary rsp of every saved frame
     uint32_t region_count_ = 0;
     DriverStats stats_;

@@ -37,6 +37,12 @@ struct SessionConfig {
     EngineConfig engine;
     u64 park_timeout_us = 2000; // bounded wait for workers to reach their idle wait (or park)
     u64 settle_us = 1000;       // gate on: SettleNextSave / Load retry interval (see quiescence.h)
+    /// Wake-ups in flight at a save (SetWakesInFlight): reopen the gate for wake_pause_us at a time, for at most
+    /// wake_budget_us, then refuse the save (WorkerNotParked; the resim driver skips that frame's checkpoint) rather
+    /// than stall the frame until a woken job reaches its next wait. The first save of a session (no checkpoint to
+    /// fall back to) waits up to park_timeout_us instead.
+    u64 wake_budget_us = 2000;
+    u64 wake_pause_us = 200;
     bool check_fp = true;       // assert MXCSR / x87 CW at every boundary capture
     /// Settled saves accept at once when every thread is parked at a call site where an earlier
     /// settled save proved it idle (quiescence.h, learned idle sites).
@@ -60,7 +66,7 @@ public:
         parked_user = user;
     }
     /// Wake-ups in flight (park.h WakesInFlight): Save does not copy while any is, it opens the
-    /// gate for settle_us at a time until none is (Quiescence::SettleWakes, park_timeout_us).
+    /// gate for wake_pause_us at a time until none is (Quiescence::SettleWakes; budget above).
     using WakesFn = u64 (*)();
     void SetWakesInFlight(WakesFn fn) {
         wakes_in_flight = fn;

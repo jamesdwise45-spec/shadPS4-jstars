@@ -608,6 +608,22 @@ bool SafeCopy(void* dst, const void* src, size_t n) {
 #endif
 }
 
+bool SafeWrite(void* dst, const void* src, size_t n) {
+#ifdef _WIN32
+    ++t_safe_copy;
+    const bool ok = SehCopy(dst, src, n);
+    --t_safe_copy;
+    if (!ok && g_copy_faults.fetch_add(1, std::memory_order_relaxed) < kOutsideLogLines) {
+        LOG_WARNING(Lib_Pad, "jstars m0: host-view write at {:#x} faulted (unmapped during the write); not written",
+                    reinterpret_cast<u64>(dst));
+    }
+    return ok;
+#else
+    std::memcpy(dst, src, n);
+    return true;
+#endif
+}
+
 bool InGuestSpace(VAddr addr, u64 size) {
     const auto* regions = UsableIntervals();
     return regions != nullptr && GuestSpace::Contains(*regions, addr, size, kBackingLimit);

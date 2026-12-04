@@ -800,6 +800,12 @@ void LogStats(State& s, bool force) {
              PhaseName(s.phase), st.frames, st.resim_frames, st.rewinds, st.max_rewind_depth, st.saves,
              st.checksums, s.hashed_live, st.waits, fps, n.confirmed, n.finalized, n.checkpoints_agreed, n.agreed,
              n.mispredicted, n.predicted, n.masked, n.delay, n.rtt_ms, n.limit);
+    if (st.skipped_saves != 0) {
+        LOG_WARNING(Lib_Pad,
+                    "jstars resim: {} saves refused (a game thread busy at the frame boundary) and skipped; {} rewinds "
+                    "loaded an older checkpoint and re-ran {} frames to reach their frame",
+                    st.skipped_saves, st.replays, st.replayed_frames);
+    }
     // Stale pointer chains (fight 2 load): equal on both copies when the guest bytes are equal.
     LOG_INFO(Lib_Pad,
              "jstars resim: guest reads: {} outside the guest address space, {} host-view copies faulted; {} "
@@ -907,9 +913,15 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
     case Phase::Resim: {
         // Mappings and the scene: every boundary (counter compares), so a load drains at once and no rewind is
         // tried across it (review B1(c)). The region list and the clock: every retry_frames.
+        // Refused saves (a game thread busy at the boundary) leave the frames since the last good save without a
+        // checkpoint of their own: past the drain limit, lockstep until every frame is confirmed (Driver header).
+        const bool saves_behind = s.driver && s.driver->WantsLockstep();
         std::string why;
         std::string note;
-        if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
+        if (saves_behind) {
+            why = fmt::format("{} saves refused (a game thread busy at the frame boundary)",
+                              s.driver->Stats().skipped_saves);
+        } else if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
             why = "guest mappings changed (" + Park::EventDiff(s.ev_config, Park::Events(), false) + ")";
         } else if (s.clock.SceneChangedSince(s.scene_mark)) {
             why = fmt::format("scene changed ({:#x})", s.clock.scene_key);
@@ -943,6 +955,7 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
                 s.dirty->Disarm(); // no saves in lockstep: stop the write faults
             }
             s.side.clear();
+            s.driver->ResetSaveFailures();
             s.phase = Phase::Lockstep;
             // no local hold-off: the next try is the next multiple of retry_frames (the same frames on both PCs)
             s.next_try = 0;

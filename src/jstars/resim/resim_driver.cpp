@@ -98,6 +98,7 @@ std::string HostLoopSource::EndText() const {
 
 Driver::Driver(Snapshot::Session& snapshot, RequestSource& source) : snap_(snapshot), src_(source) {
     slots_.fill(kNoFrame);
+    ckpt_.fill(kNoFrame);
 }
 
 std::string Driver::RefusalText(Status s) {
@@ -183,10 +184,13 @@ uint64_t Driver::SavedRsp(Frame frame) const {
 void Driver::Discard() {
     // Keep every frame the session may still load (its slots); the ring keeps the newest save anyway.
     Frame keep = guest_;
-    for (const Frame s : slots_) {
+    for (const Frame s : ckpt_) {
         if (s != kNoFrame) {
             keep = std::min(keep, s);
         }
+    }
+    if (last_good_ != kNoFrame) {
+        keep = std::min(keep, last_good_);
     }
     if (keep == kNoFrame) {
         return;
@@ -195,10 +199,13 @@ void Driver::Discard() {
     while (saved_rsp_.size() > 1 && saved_rsp_.front().first < keep) {
         saved_rsp_.pop_front();
     }
+    while (!ran_.empty() && ran_.front().first < keep) {
+        ran_.pop_front();
+    }
 }
 
-bool Driver::DoSave(Snapshot::BoundaryFrame* f, Frame frame, uint64_t* checksum,
-                    std::array<uint64_t, Netcore::kMaxRegions>* regions, int* nreg) {
+Status Driver::DoSave(Snapshot::BoundaryFrame* f, Frame frame, uint64_t* checksum,
+                      std::array<uint64_t, Netcore::kMaxRegions>* regions, int* nreg) {
     Snapshot::Engine& eng = snap_.GetEngine();
     if (eng.HasFrame(frame)) {
         // Already saved at this boundary (a checksum save, then the session's Save of the same frame).
@@ -207,13 +214,12 @@ bool Driver::DoSave(Snapshot::BoundaryFrame* f, Frame frame, uint64_t* checksum,
             *checksum = h != nullptr ? Netcore::HashBytes(h, region_count_ * sizeof(uint64_t)) : 0;
             *nreg = h != nullptr ? FoldRegions(h, region_count_, *regions) : 0;
         }
-        return true;
+        return Status::Ok;
     }
     Snapshot::SaveResult res;
     const Status st = snap_.Save(frame, &res, &f->ctx);
     if (st != Status::Ok) {
-        Stop(RefusalText(st));
-        return false;
+        return st;
     }
     ++stats_.saves;
     region_count_ = res.region_count;
@@ -224,7 +230,7 @@ bool Driver::DoSave(Snapshot::BoundaryFrame* f, Frame frame, uint64_t* checksum,
         *checksum = Netcore::HashBytes(res.region_hashes, res.region_count * sizeof(uint64_t));
         *nreg = FoldRegions(res.region_hashes, res.region_count, *regions);
     }
-    return true;
+    return Status::Ok;
 }
 
 bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced) {
@@ -246,7 +252,24 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
         if (q.slot < 0 || q.slot >= int(slots_.size())) {
             return order("save slot");
         }
-        if (!DoSave(f, q.frame, nullptr, nullptr, nullptr)) {
+        const Status st = DoSave(f, q.frame, nullptr, nullptr, nullptr);
+        if (st == Status::Ok) {
+            fail_since_ = UINT64_MAX;
+            last_good_ = q.frame;
+            ckpt_[size_t(q.slot)] = q.frame;
+        } else if (SoftSaveRefusal(st) && last_good_ != kNoFrame) {
+            // No checkpoint for this frame: the slot falls back to the newest one (header). The game is unchanged.
+            ++stats_.skipped_saves;
+            if (fail_since_ == UINT64_MAX) {
+                fail_since_ = first_runs_;
+            }
+            if (first_runs_ - fail_since_ >= save_fail_limit_) {
+                Stop(RefusalText(st));
+                return false;
+            }
+            ckpt_[size_t(q.slot)] = last_good_;
+        } else {
+            Stop(RefusalText(st));
             return false;
         }
         slots_[size_t(q.slot)] = q.frame;
@@ -267,7 +290,8 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
                 value = Netcore::HashBytes(hash_scratch_.data(), hash_scratch_.size() * sizeof(uint64_t));
                 nreg = FoldRegions(hash_scratch_.data(), uint32_t(hash_scratch_.size()), regions);
             }
-        } else if (!DoSave(f, guest_, &value, &regions, &nreg)) {
+        } else if (const Status st = DoSave(f, guest_, &value, &regions, &nreg); st != Status::Ok) {
+            Stop(RefusalText(st));
             return false;
         }
         ++stats_.checksums;
@@ -282,14 +306,33 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
         if (q.frame > guest_) {
             return order("load of a later frame");
         }
+        // The frame to load: the requested one, or (its save was refused) the newest checkpoint before it, followed
+        // by re-runs of the frames in between with the inputs they last ran with.
+        const Frame from = ckpt_[size_t(q.slot)];
+        std::vector<std::pair<Frame, Netcore::InputFrame>> between;
+        if (from != q.frame) {
+            for (Frame k = from; from != kNoFrame && k < q.frame; ++k) {
+                for (const auto& r : ran_) {
+                    if (r.first == k) {
+                        between.emplace_back(r);
+                        break;
+                    }
+                }
+            }
+            if (from == kNoFrame || from > q.frame || between.size() != size_t(q.frame - from) ||
+                !snap_.GetEngine().HasFrame(from)) {
+                Stop(RefusalText(Status::FrameNotSaved));
+                return false;
+            }
+        }
         // Resume is only possible at the same stack position: check before memory is touched, so a refusal leaves the
         // game exactly as it is.
-        if (SavedRsp(q.frame) != f->ctx.rsp) {
+        if (SavedRsp(from) != f->ctx.rsp) {
             Stop(RefusalText(Status::StackMismatch));
             return false;
         }
         const Snapshot::BoundaryContext* ctx = nullptr;
-        const Status st = snap_.Load(q.frame, &ctx);
+        const Status st = snap_.Load(from, &ctx);
         if (st != Status::Ok) {
             if (ctx != nullptr) {
                 // Memory already holds q.frame (a thread raced the copy, or a host sync object
@@ -305,18 +348,33 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
             Stop(RefusalText(rs));
             return false;
         }
-        stats_.max_rewind_depth = std::max(stats_.max_rewind_depth, int(guest_ - q.frame));
+        stats_.max_rewind_depth = std::max(stats_.max_rewind_depth, int(guest_ - from));
         ++stats_.rewinds;
-        for (auto& s : slots_) {
-            if (s != kNoFrame && s > q.frame) {
-                s = kNoFrame;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i] != kNoFrame && slots_[i] > q.frame) {
+                slots_[i] = kNoFrame;
+                ckpt_[i] = kNoFrame;
             }
         }
-        while (!saved_rsp_.empty() && saved_rsp_.back().first > q.frame) {
+        while (!saved_rsp_.empty() && saved_rsp_.back().first > from) {
             saved_rsp_.pop_back();
         }
-        guest_ = q.frame;
+        last_good_ = from;
+        guest_ = from;
         rewound_ = true;
+        if (!between.empty()) {
+            ++stats_.replays;
+            stats_.replayed_frames += between.size();
+            for (auto it = between.rbegin(); it != between.rend(); ++it) {
+                Request a;
+                a.kind = RequestKind::Advance;
+                a.resim = true;
+                a.frame = it->first;
+                a.inputs = it->second;
+                a.slot = -2; // ours: not counted as a netcore re-run
+                queue_.push_front(a);
+            }
+        }
         return true;
     }
     case RequestKind::Advance: {
@@ -326,9 +384,19 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
         current_ = q.inputs;
         current_resim_ = q.resim;
         SetInResim(q.resim);
+        while (!ran_.empty() && ran_.back().first >= q.frame) {
+            ran_.pop_back();
+        }
+        ran_.emplace_back(q.frame, q.inputs);
+        if (q.slot == -2) {
+            *advanced = true; // a re-run toward a skipped save's frame (Load above)
+            return true;
+        }
         ++stats_.frames;
         if (q.resim) {
             ++stats_.resim_frames;
+        } else {
+            ++first_runs_;
         }
         *advanced = true;
         return true;
