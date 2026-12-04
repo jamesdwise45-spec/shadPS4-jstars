@@ -11,7 +11,9 @@
 
 #include <cmath>
 #include <map>
+#include <cstdio>
 #include <string>
+#include <vector>
 
 #include "jstars/gfx/lowlat.h"
 #include "jstars/gfx/tests/check.h"
@@ -32,7 +34,7 @@ void TestParse() {
     CHECK(!off.early, "early off by default");
     CHECK(off.present_mode == PresentMode::Config, "present mode untouched by default");
     CHECK(!off.images_min && off.images == 0, "image count untouched by default");
-    CHECK(Describe(off) == "early=0 present=config images=stock", "%s", Describe(off).c_str());
+    CHECK(Describe(off) == "early=0 present=config images=stock pace=2/20", "%s", Describe(off).c_str());
 
     CHECK(ParseMap({{"JSTARS_LOWLAT_EARLY", "1"}}).early, "early=1");
     CHECK(ParseMap({{"JSTARS_LOWLAT_EARLY", "on"}}).early, "early=on");
@@ -53,7 +55,7 @@ void TestParse() {
 
     const Config all = ParseMap(
         {{"JSTARS_LOWLAT_EARLY", "1"}, {"JSTARS_LOWLAT_PRESENT", "immediate"}, {"JSTARS_LOWLAT_IMAGES", "min"}});
-    CHECK(Describe(all) == "early=1 present=immediate images=min", "%s", Describe(all).c_str());
+    CHECK(Describe(all) == "early=1 present=immediate images=min pace=2/20", "%s", Describe(all).c_str());
 }
 
 void TestPresentEarly() {
@@ -153,16 +155,72 @@ void TestStageLogBounded() {
     CHECK(rest.empty(), "submitted-only frames are not rows");
 }
 
-// The stock pipeline as measured in run 20261204-092534-latency_probe (fight section, frames 6100-7200), relative to
-// the frame boundary B where the probe sees the reaction in the game state (the pad read that starts the next frame):
-//   flip submitted at B - 3.9 ms (render of the frame that just ended) and B + 29.4 ms (the next one),
-//   emulated flip slots every 33.33 ms at B + 22.6 + k * 33.33,
-//   the stock present happens at the first slot after the submit.
-// Early present moves the host present to submit + GPU time; the slots (what the guest sees) do not move.
+void TestPaceParse() {
+    const Config d = ParseMap({});
+    CHECK(d.pace_margin_ms == 2.0 && d.pace_lead_ms == 20.0, "pacing defaults 2 / 20 ms");
+    const Config m = ParseMap({{"JSTARS_LOWLAT_PACE_MARGIN", "4"}, {"JSTARS_LOWLAT_PACE_LEAD", "16.5"}});
+    CHECK(m.pace_margin_ms == 4.0 && m.pace_lead_ms == 16.5, "explicit values");
+    CHECK(Describe(m) == "early=0 present=config images=stock pace=4/16.5", "%s", Describe(m).c_str());
+    const Config o = ParseMap({{"JSTARS_LOWLAT_PACE_MARGIN", "off"}, {"JSTARS_LOWLAT_PACE_LEAD", "-1"}});
+    CHECK(o.pace_margin_ms < 0 && o.pace_lead_ms < 0, "off / negative = off");
+    const Config z = ParseMap({{"JSTARS_LOWLAT_PACE", "0"}, {"JSTARS_LOWLAT_PACE_MARGIN", "3"}});
+    CHECK(z.pace_margin_ms < 0 && z.pace_lead_ms < 0, "PACE=0 turns both off");
+    CHECK(Describe(z) == "early=0 present=config images=stock pace=off/off", "%s", Describe(z).c_str());
+    const Config j = ParseMap({{"JSTARS_LOWLAT_PACE_MARGIN", "2ms"}, {"JSTARS_LOWLAT_PACE_LEAD", "99999"}});
+    CHECK(j.pace_margin_ms == 2.0 && j.pace_lead_ms == 20.0, "junk keeps the default");
+}
+
+void TestPacedPresentTime() {
+    const double P = 1000.0 / 30.0;
+    Config c; // 2 / 20
+    CHECK(PacedPresentTime(c, 100, -1, -1, P) == 100, "nothing known: present when ready");
+    // Margin: previous present at 90 -> no sooner than 90 + 31.33.
+    CHECK(std::fabs(PacedPresentTime(c, 100, 90, -1, P) - (90 + P - 2)) < 1e-9, "held to previous + period - margin");
+    CHECK(PacedPresentTime(c, 130, 90, -1, P) == 130, "already a period after: no hold");
+    // Lead: last slot at 80 -> this frame's slot 113.33 -> no sooner than 93.33.
+    CHECK(std::fabs(PacedPresentTime(c, 85, -1, 80, P) - (80 + P - 20)) < 1e-9, "held to slot - lead");
+    CHECK(PacedPresentTime(c, 100, -1, 80, P) == 100, "ready after slot - lead: no hold");
+    // Both: the later bound wins.
+    CHECK(std::fabs(PacedPresentTime(c, 85, 70, 80, P) - std::max(70 + P - 2, 80 + P - 20)) < 1e-9, "later bound");
+    // Off switches.
+    Config off;
+    off.pace_margin_ms = -1;
+    off.pace_lead_ms = -1;
+    CHECK(PacedPresentTime(off, 85, 84, 80, P) == 85, "pacing off: present when ready");
+    // A lead above the period is clamped to the period (60 fps flips): never before the previous slot.
+    Config big;
+    big.pace_margin_ms = -1;
+    big.pace_lead_ms = 50;
+    CHECK(PacedPresentTime(big, 10, -1, 20, P) == 20, "lead clamped to the period");
+    CHECK(PacedPresentTime(c, 5, -1, 0, 0) == 5, "no period: no pacing");
+}
+
+// Replays the worker's rule over a frame sequence: present = min(PacedPresentTime(...), own slot), like
+// LowLatWorker::Pace (the hold ends when the frame's own slot comes). ready[i] = GPU done of frame i, slot[i] its slot.
+std::vector<double> Replay(const Config& c, const std::vector<double>& ready, const std::vector<double>& slot,
+                           double P) {
+    std::vector<double> out;
+    double last = -1;
+    for (size_t i = 0; i < ready.size(); ++i) {
+        const double last_slot = slot[i] - P;
+        double t = PacedPresentTime(c, ready[i], last, last_slot, P);
+        t = std::max(ready[i], std::min(t, slot[i]));
+        out.push_back(t);
+        last = t;
+    }
+    return out;
+}
+
+// The pipeline as measured, relative to the frame boundary B where the probe sees the reaction in the game state:
+//   flips submitted at B - 3.9 ms and B + 29.4 ms (run 20261204-092534: 6.8 ms after the previous slot),
+//   emulated flip slots every 33.33 ms at B + 22.6 + k * 33.33; stock presents at the first slot after the submit,
+//   early present at submit + GPU work. GPU work measured in the early run 20261204-110258: submit -> GPU done
+//   7.0 ms p50, GPU done -> present 0.3 ms (the first model assumed 2 ms and predicted 88 -> 63.5; the real A/B was
+//   92.5 -> 73.7, an 18.9 ms saving; this model gives 19.2).
 void TestTimelineModel() {
     const double period = 1000.0 / 30.0;
     const double slot0 = 22.6;
-    const double gpu_ms = 2.0; // game GPU work + presenter copy after the submit (assumed; perf.csv gpu_done_ms gives it)
+    const double gpu_ms = 7.0 + 0.3;
     const double submits[2] = {-3.9, 29.4};
     double stock_present[2], early_present[2], slots[2];
     for (int i = 0; i < 2; ++i) {
@@ -181,10 +239,88 @@ void TestTimelineModel() {
     const double press_to_boundary = 32.1; // the press is read at the boundary before (1 game frame)
     RESULT("stock_p50_ms", "%.1f", press_to_boundary + stock_present[1]);
     RESULT("early_p50_ms", "%.1f", press_to_boundary + early_present[1]);
-    RESULT("stock_lower_bound_ms", "%.1f", press_to_boundary + stock_present[0]);
-    RESULT("early_lower_bound_ms", "%.1f", press_to_boundary + early_present[0]);
     RESULT("saving_ms", "%.1f", stock_present[1] - early_present[1]);
-    CHECK(stock_present[1] - early_present[1] > 20.0, "saving above 20 ms");
+    CHECK(std::fabs((stock_present[1] - early_present[1]) - 18.9) < 1.0, "saving matches the real A/B (18.9 ms)");
+
+    // Steady state (every frame like the reaction frame): pacing at several margin / lead pairs. The reaction frame is
+    // ready 18.6 ms before its slot, so a lead up to ~18 ms and any margin cost nothing; a smaller lead holds it.
+    const struct {
+        double margin, lead;
+    } pairs[] = {{2, 20}, {1, 20}, {4, 20}, {2, 16}, {2, 12}, {2, -1}, {-1, -1}};
+    std::vector<double> ready, slot;
+    for (int k = 0; k < 8; ++k) {
+        ready.push_back(early_present[1] + k * period);
+        slot.push_back(slots[1] + k * period);
+    }
+    for (const auto& pr : pairs) {
+        Config c;
+        c.pace_margin_ms = pr.margin;
+        c.pace_lead_ms = pr.lead;
+        const auto t = Replay(c, ready, slot, period);
+        const double p = t.back() - (slot.back() - slots[1]); // the reaction frame's present, steady state
+        char key[64];
+        std::snprintf(key, sizeof key, "paced_p50_ms_margin%g_lead%g", pr.margin, pr.lead);
+        RESULT(key, "%.1f", press_to_boundary + p);
+        if (pr.lead < 0 || pr.lead >= slots[1] - early_present[1]) {
+            CHECK(std::fabs(p - early_present[1]) < 1e-6, "no hold in the steady state (margin %g lead %g)", pr.margin,
+                  pr.lead);
+        } else {
+            CHECK(std::fabs(p - (slots[1] - pr.lead)) < 1e-6, "held to slot - lead (lead %g)", pr.lead);
+        }
+    }
+}
+
+// A jittery submit pattern like the 2P pair (HITCH_REGRESSION_803c86d.md): mostly 6.8 ms after the previous slot, every
+// 7th frame 15 ms late (still before its slot), every 13th 40 ms late (misses its slot). Unpaced early present shows
+// 50+ ms then <25 ms frame pairs; paced never shows a frame sooner than period - margin after the previous one, never
+// later than its slot, and holds nothing on the regular frames.
+void TestJitterReplay() {
+    const double P = 1000.0 / 30.0;
+    std::vector<double> ready, slot;
+    double slot_t = 0;
+    for (int i = 0; i < 200; ++i) {
+        double late = (i % 7 == 3) ? 15.0 : 0.0;
+        double r = slot_t - P + 6.8 + 7.3 + late; // previous slot + submit gap + GPU
+        if (i % 13 == 5) {
+            r += 40.0; // misses its slot: its slot is the next one
+        }
+        while (slot_t < r) {
+            slot_t += P;
+        }
+        ready.push_back(r);
+        slot.push_back(slot_t);
+        slot_t += P;
+    }
+    Config off;
+    off.pace_margin_ms = -1;
+    off.pace_lead_ms = -1;
+    const Config on; // defaults 2 / 20
+    const auto u = Replay(off, ready, slot, P);
+    const auto p = Replay(on, ready, slot, P);
+    int u_short = 0, p_short = 0, u_late = 0, p_late = 0, later_than_slot = 0, held_regular = 0;
+    double u_lat = 0, p_lat = 0;
+    for (size_t i = 1; i < ready.size(); ++i) {
+        const double ui = u[i] - u[i - 1], pi = p[i] - p[i - 1];
+        u_short += ui < 25.0;
+        p_short += pi < P - on.pace_margin_ms - 1e-6;
+        u_late += ui > 36.7;
+        p_late += pi > 36.7;
+        later_than_slot += p[i] > slot[i] + 1e-9;
+        u_lat += u[i] - ready[i];
+        p_lat += p[i] - ready[i];
+        const bool regular = (i % 7 != 3) && (i % 13 != 5) && ((i - 1) % 7 != 3) && ((i - 1) % 13 != 5);
+        held_regular += regular && (p[i] - ready[i]) > 1e-6 && i > 20;
+    }
+    CHECK(u_short > 10, "unpaced shows short frames (%d)", u_short);
+    CHECK(p_short == 0, "paced: no frame sooner than period - margin (%d)", p_short);
+    CHECK(p_late < u_late, "paced: fewer long frames (%d vs %d)", p_late, u_late);
+    CHECK(later_than_slot == 0, "never later than the slot");
+    RESULT("jitter_short_unpaced", "%d", u_short);
+    RESULT("jitter_short_paced", "%d", p_short);
+    RESULT("jitter_over_36_7_unpaced", "%d", u_late);
+    RESULT("jitter_over_36_7_paced", "%d", p_late);
+    RESULT("jitter_mean_hold_ms", "%.2f", (p_lat - u_lat) / double(ready.size() - 1));
+    RESULT("jitter_regular_frames_held", "%d", held_regular);
 }
 
 } // namespace
@@ -196,6 +332,9 @@ int main() {
     TestStageLogStockOrder();
     TestStageLogEarlyOrder();
     TestStageLogBounded();
+    TestPaceParse();
+    TestPacedPresentTime();
     TestTimelineModel();
+    TestJitterReplay();
     return Check::Finish("lowlat_test");
 }

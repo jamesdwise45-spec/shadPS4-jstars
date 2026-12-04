@@ -653,6 +653,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/pad_script_core.h
             src/jstars/telemetry.cpp
             src/jstars/telemetry.h
+            src/jstars/crash_report.cpp
+            src/jstars/crash_report.h
             src/jstars/latency_probe.cpp
             src/jstars/latency_probe.h
             src/jstars/latency_probe_core.cpp
@@ -783,6 +785,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/det_time.h
             src/jstars/net/diverge.cpp
             src/jstars/net/diverge.h
+            src/jstars/net/event_log.cpp
+            src/jstars/net/event_log.h
             src/jstars/net/audio_probe.h
             src/jstars/net/voice_agree.cpp
             src/jstars/net/voice_agree.h
@@ -837,6 +841,10 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/menu_probe.h
             src/jstars/net/netplay_profile.cpp
             src/jstars/net/netplay_profile.h
+            src/jstars/net/replay_file.cpp
+            src/jstars/net/replay_file.h
+            src/jstars/net/session_trace.cpp
+            src/jstars/net/session_trace.h
             src/jstars/net/state_sync.cpp
             src/jstars/net/state_sync.h
             src/jstars/net/udp_transport.cpp

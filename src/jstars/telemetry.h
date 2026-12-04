@@ -10,11 +10,12 @@
 //
 // One row per presented game frame:
 //   frame, vblank, submit_ms, present_ms, interval_ms, submit_to_present_ms, missed_slots,
-//   shader_compiles, pad_reads, pad_to_present_ms, gpu_done_ms, slot_ms, present_cpu_ms, early
+//   shader_compiles, pad_reads, pad_to_present_ms, gpu_done_ms, slot_ms, present_cpu_ms, early, hold_ms
 // Times are milliseconds since the first frame (steady clock). present_ms is the host present (vkQueuePresent
 // returned); slot_ms is when the guest saw the flip complete (the emulated flip slot: == present_ms on the stock path,
 // after it with JSTARS_LOWLAT_EARLY); gpu_done_ms is when the frame's GPU work finished (-1 when not measured);
-// present_cpu_ms is how long the host Present call took; early is 1 for a frame presented before its slot.
+// present_cpu_ms is how long the host Present call took; early is 1 for a frame presented before its slot; hold_ms is
+// how long early-present pacing held the frame after its GPU work (-1 for frames that were not early).
 // Rows are written in flip order once both the present and the slot happened (jstars/gfx/lowlat.h StageLog).
 namespace JStars::Telemetry {
 
@@ -29,8 +30,9 @@ void OnMissedSlot();
 /// The GPU work of flip `seq` finished (measured by the video out present worker; any thread).
 void OnGpuDone(u64 seq);
 /// Flip `seq` was presented on the host (vkQueuePresent returned; Present took `present_cpu_ms`). vblank is the
-/// emulated vblank counter; early: before its flip slot (JSTARS_LOWLAT_EARLY). Called in flip order.
-void OnFramePresented(u64 seq, u64 vblank, bool early, double present_cpu_ms);
+/// emulated vblank counter; early: before its flip slot (JSTARS_LOWLAT_EARLY); hold_ms: how long early-present pacing
+/// held it (-1: not an early frame). Called in flip order.
+void OnFramePresented(u64 seq, u64 vblank, bool early, double present_cpu_ms, double hold_ms = -1);
 /// The guest saw flip `seq` complete (its emulated flip slot).
 void OnFlipSlot(u64 seq);
 /// A shader or pipeline had to be compiled (stall risk).

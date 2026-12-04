@@ -74,7 +74,39 @@ struct VideoOutDriver::LowLatWorker {
     u64 posted = 0;
     u64 finished = 0;
     std::mutex present_mutex; // early mode: every Presenter present-side call (worker and present thread)
+    // Early-present pacing (jstars/gfx/lowlat.h PacedPresentTime). Written by the present thread at each flip slot.
+    std::atomic<s64> last_slot_ns{-1}; // steady clock ns of the most recent emulated flip slot
+    std::atomic<u64> slot_seq{0};      // the newest flip whose slot has come (its request was taken)
+    double vblank_ms = 1000.0 / 60.0;
+    double last_present_ms = -1; // worker only: the previous host present
     std::jthread thread;
+
+    static double NowMs() {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    /// Early frame: hold it until the paced time, or until its own flip slot comes (never later than stock).
+    /// Returns how long it was held (ms).
+    double Pace(const Job& job, std::stop_token token) {
+        const double ready = NowMs();
+        const s64 slot_ns = last_slot_ns.load(std::memory_order_acquire);
+        const double period = (job.port->flip_rate + 1) * vblank_ms;
+        const double target =
+            JStars::LowLat::PacedPresentTime(JStars::LowLat::Get(), ready, last_present_ms,
+                                             slot_ns >= 0 ? double(slot_ns) / 1e6 : -1.0, period);
+        double now = ready;
+        while (now < target && slot_seq.load(std::memory_order_acquire) < job.seq &&
+               !token.stop_requested()) {
+            // At most 1 ms at a time, so the frame's own slot ends the hold within 1 ms.
+            const double left = std::min(target - now, 1.0);
+            Common::AccurateSleep(std::chrono::nanoseconds(static_cast<s64>(left * 1e6)), nullptr,
+                                  false);
+            now = NowMs();
+        }
+        return now - ready;
+    }
 
     /// Caller holds the driver's `mutex` when the order against other posts matters. Returns the job's ticket.
     u64 Post(const Job& job) {
@@ -111,6 +143,7 @@ struct VideoOutDriver::LowLatWorker {
                 JStars::Telemetry::OnGpuDone(job.seq);
             }
             if (job.frame != nullptr) {
+                const double hold_ms = job.early ? Pace(job, token) : -1.0;
                 std::scoped_lock pl{present_mutex};
                 presenter->SetHDR(job.port->is_hdr);
                 const auto t = std::chrono::steady_clock::now();
@@ -122,7 +155,8 @@ struct VideoOutDriver::LowLatWorker {
                     std::scoped_lock vl{job.port->vo_mutex};
                     vblank = job.port->vblank_status.count;
                 }
-                JStars::Telemetry::OnFramePresented(job.seq, vblank, job.early, cpu_ms);
+                last_present_ms = NowMs();
+                JStars::Telemetry::OnFramePresented(job.seq, vblank, job.early, cpu_ms, hold_ms);
             }
             {
                 std::scoped_lock lk{m};
@@ -149,6 +183,7 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
         lowlat = std::make_unique<LowLatWorker>();
         lowlat->early = ll.early;
         lowlat->measure = JStars::Telemetry::Enabled();
+        lowlat->vblank_ms = 1000.0 / double(EmulatorSettings.GetVblankFrequency());
         lowlat->thread = std::jthread([w = lowlat.get()](std::stop_token token) { w->Run(token); });
         LOG_INFO(Lib_VideoOut, "jstars lowlat: {}; present worker on (early present {}, GPU timing {})",
                  JStars::LowLat::Describe(ll), lowlat->early ? "on" : "off", lowlat->measure ? "on" : "off");
@@ -572,6 +607,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         if (!requests.empty()) {
             const auto request = requests.front();
             requests.pop();
+            if (early_mode && request.early) {
+                // Its slot has come: a paced hold (LowLatWorker::Pace) ends now.
+                lowlat->slot_seq.store(request.seq, std::memory_order_release);
+            }
             if (early_mode && !request.early) {
                 present_ticket = lowlat->Post({
                     .frame = request.frame,
@@ -597,6 +636,12 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
         if (vblank_status.count % (main_port.flip_rate + 1) == 0) {
+            if (early_mode) {
+                lowlat->last_slot_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now().time_since_epoch())
+                                               .count(),
+                                           std::memory_order_release);
+            }
             const auto request = receive_request();
             if (!request) {
                 if (main_port.is_open) {

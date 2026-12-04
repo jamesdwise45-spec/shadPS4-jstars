@@ -26,6 +26,7 @@
 #include "core/tls.h"
 #include "jstars/net/audio_gate.h"
 #include "jstars/net/det_time.h"
+#include "core/cpu_patches.h"
 #include "jstars/mode/mode.h"
 #include "jstars/net/game_link.h"
 #include "jstars/net/host_effects.h"
@@ -149,6 +150,7 @@ struct RaState {
     bool engaged = false;     // a Driver + Scheduler run the frames
     bool session_off = false; // turned off for the rest of the session (budget, refusal)
     bool paced_audio = false; // the frame-paced audio gate steps every boundary
+    bool warned = false;      // an engage refusal (audio gate off, threads not parked) was logged
     RunAhead::BoundaryRule rule;
     RunAhead::InputLatch latch;
     std::unique_ptr<RunAhead::Scheduler> sched;
@@ -249,6 +251,18 @@ bool EnvOff(const char* name) {
     return v != nullptr && v[0] == '0';
 }
 
+// Write faults on tracked pages are safe for guest code only with the guest red-zone static patching on Windows:
+// the kernel builds the exception frame right below the faulting thread's rsp (with live AVX state from rsp-0x10),
+// over the System V red zone a leaf function keeps its locals in (CRI's HCA decoder, eboot .text+0x526170).
+// Elsewhere the kernel skips the red zone for signal frames.
+bool RedZoneSafe() {
+#ifdef _WIN32
+    return Core::WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
+#else
+    return true;
+#endif
+}
+
 bool EnvOn(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1';
@@ -263,7 +277,7 @@ Options ParseOptions() {
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_CLOCK_STOP"); v != nullptr && *v != '\0') {
         o.clock_stop = std::strtoull(v, nullptr, 10);
     }
-    o.dirty = EnvOn("JSTARS_NETPLAY_RESIM_DIRTY");
+    o.dirty = DirtyHintRequested();
     o.settle_fast = !EnvOff("JSTARS_NETPLAY_RESIM_SETTLE_FAST");
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_VERIFY"); v != nullptr && *v != '\0') {
         o.verify = static_cast<u32>(std::strtoul(v, nullptr, 10));
@@ -512,6 +526,9 @@ bool Configure(State& s, u64 boundary_rsp) {
         dirty_off = "off (needs parking)";
     } else if (Snapshot::ActiveGuestArbiter() == nullptr) {
         dirty_off = "off (no guest arbiter)";
+    } else if (!RedZoneSafe()) {
+        // Every handled write fault in a guest leaf function could overwrite its red-zone locals.
+        dirty_off = "OFF (needs the Windows guest red-zone patching, which was not on when the game loaded)";
     }
     if (dirty_off == nullptr) {
         if (!s.dirty) {
@@ -761,6 +778,7 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             Net::GameLink::SetPredictionLimit(window);
             s.phase = Phase::Resim;
             LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from boundary {}", window, s.boundaries);
+            Net::GameLink::TraceNote("phase", fmt::format("prediction on (window {})", window));
         }
         return;
     case Phase::Resim: {
@@ -782,6 +800,7 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             ++s.drains;
             LOG_INFO(Lib_Pad, "jstars resim: boundary {}: {}; prediction off, finishing the predicted frames",
                      s.boundaries, why);
+            Net::GameLink::TraceNote("phase", "prediction off: " + why);
         }
         return;
     }
@@ -801,6 +820,7 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             s.phase = Phase::Lockstep;
             s.next_try = s.boundaries + 60;
             LOG_INFO(Lib_Pad, "jstars resim: boundary {}: every frame confirmed; lockstep", s.boundaries);
+            Net::GameLink::TraceNote("phase", "every frame confirmed; lockstep");
             LogStats(s, true);
         }
         return;
@@ -901,7 +921,7 @@ void RaWatchClock(State& s) {
 // The frame clock and the audio budget for a frame about to run (every boundary, run-ahead or not).
 void RaFrameClock(State& s, Netcore::Frame frame, bool mute) {
     Net::DetTime::OnBoundary(static_cast<u64>(frame) + 1); // no-op unless the frame clock is on
-    if (s.ra.paced_audio) {
+    if (s.ra.paced_audio && Net::AudioGate::On()) {
         // Speculative frames consume their sound muted; a step with an earlier frame (after a load) puts the
         // budget back to that frame's boundary (audio_gate.h).
         Net::AudioGate::Global().Step(static_cast<int64_t>(frame), mute, 1);
@@ -962,8 +982,43 @@ void RaDisengage(State& s, Netcore::Frame next, const std::string& why) {
     RaLogStats(s, true);
 }
 
+// What must hold before the first save: guest audio on the frame clock and CRI's guest threads parked at saves
+// and loads (they run guest code against memory a load rewinds). "" = fine.
+std::string RaEngageBlocker(State& s) {
+    auto& ra = s.ra;
+    // Parking first, whatever the audio gate says: CRI's server and audio threads are held at their waits while a
+    // save or load copies memory (quiescence gate), so they never run guest code against a half-copied state.
+    if (!s.opt.park) {
+        return "parking is off (JSTARS_NETPLAY_RESIM_PARK=0): other guest threads would run during saves and loads";
+    }
+    std::vector<std::string> names;
+    auto& q = s.snap.Workers();
+    for (u32 i = 0; i < q.WorkerCount(); ++i) {
+        if (q.State(static_cast<int>(i)) != Snapshot::Quiescence::SlotState::Free) {
+            names.push_back(q.Name(static_cast<int>(i)));
+        }
+    }
+    const std::string missing = RunAhead::MissingParked(names);
+    if (!missing.empty()) {
+        return "guest thread(s) not registered for parking: " + missing + " (" + std::to_string(names.size()) +
+               " registered)";
+    }
+    const RunAhead::AudioCheck ac = RunAhead::CheckAudio(ra.opt, ra.paced_audio && Net::AudioGate::On());
+    if (ac == RunAhead::AudioCheck::GateOff) {
+        return RunAhead::AudioCheckText(ac);
+    }
+    return {};
+}
+
 bool RaEngage(State& s, Snapshot::BoundaryFrame* f, Netcore::Frame frame) {
     auto& ra = s.ra;
+    if (const std::string why = RaEngageBlocker(s); !why.empty()) {
+        if (!ra.warned) {
+            ra.warned = true;
+            LOG_WARNING(Lib_Pad, "jstars run-ahead: not engaging at boundary {}: {}", s.boundaries, why);
+        }
+        return false;
+    }
     if (!Configure(s, f->ctx.rsp)) {
         return false;
     }
@@ -1204,6 +1259,9 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                 LOG_INFO(Lib_Pad, "jstars resim: itemlog run {}{}:{}", s.last_run, s.last_resim ? " re-run" : "",
                          hs);
             }
+            if (s.last_run != Netcore::kNoFrame) {
+                Net::GameLink::RecordFightItems(s.last_run, out); // desync item ring (tester profile only)
+            }
             for (const u64 h : out) {
                 if (h != 0) {
                     ++s.hashed_live;
@@ -1258,6 +1316,11 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
     const auto wait_start = std::chrono::steady_clock::now();
     bool waited = false;
     const auto pause_script = [&] {
+        // Time spent here is not a hitch (session event log); waiting for the other PC is a held frame.
+        Net::GameLink::NoteHeld(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wait_start)
+                .count(),
+            waited);
         if (waited) {
             const double w =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count() - 1.0 / 30.0;
@@ -1306,6 +1369,7 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                          "the read that found the correction was player {}'s",
                          r.frame, was_at, was_at - r.frame + 1, reader + 1, player + 1);
             }
+            Net::GameLink::TraceRun(r.frame, r.inputs, r.resim, reader, rewound, was_at);
             if (reader == 0 || reader == 1) {
                 Net::GameLink::ApplyInput(r.inputs[reader], data, count);
             }
@@ -1364,7 +1428,8 @@ const RaState& RaDecision() {
         auto* r = new RaState();
         r->opt = RunAhead::ParseOptions(std::getenv("JSTARS_RUNAHEAD"), std::getenv("JSTARS_RUNAHEAD_DETTIME"),
                                         std::getenv("JSTARS_RUNAHEAD_AUDIO"), std::getenv("JSTARS_RUNAHEAD_FILEREADS"),
-                                        std::getenv("JSTARS_RUNAHEAD_BUDGET_MS"));
+                                        std::getenv("JSTARS_RUNAHEAD_BUDGET_MS"),
+                                        std::getenv("JSTARS_RUNAHEAD_REDZONE"));
         if (r->opt.depth <= 0) {
             r->gate = RunAhead::Gate::NotSet; // the default (and Base): nothing else is read or logged
             return r;
@@ -1398,21 +1463,26 @@ void RegisterRunAhead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns,
         // the same times; the clock goes back with every load (parked hook).
         Net::DetTime::Configure(true, Net::DetTime::kDefaultPeriodUs, Net::DetTime::kDefaultBaseUs);
     }
-    if (!ra.opt.free_audio) {
-        // Guest audio on the frame clock (audio_gate.h): speculative frames are muted, a load puts the budget back.
-        Net::AudioGate::Configure(true, Net::AudioGate::Config{});
-        ra.paced_audio = true;
-    }
+    // Guest audio on the frame clock (audio_gate.h) whatever JSTARS_NETPLAY_DET_AUDIO says: speculative frames are
+    // muted, a load puts the budget back.
+    ra.paced_audio = RunAhead::ConfigureAudio(ra.opt);
     const int n = JStars::Resim::RegisterPadImports(sym, fns, &Hook, &s);
     LOG_INFO(Lib_Pad,
              "jstars run-ahead: pad read goes through the boundary thunk ({} imports); {} frame(s) ahead once the "
              "fight clock runs; fight-state list {}; frame clock {}; audio {}; sequential file reads in a chain {}; "
-             "budget {:.0f} ms per displayed frame; parking {}, GPU-mapped memory {}, dirty-page hint {}",
+             "budget {:.0f} ms per displayed frame; parking {}, GPU-mapped memory {}, dirty-page hint {}; guest "
+             "red-zone patching {}",
              n, ra.opt.depth, s.list_ok ? "loaded" : "NOT loaded (run-ahead never engages)",
              ra.opt.det_time ? "on" : "OFF (JSTARS_RUNAHEAD_DETTIME=0)",
-             ra.paced_audio ? "frame-paced" : "FREE (JSTARS_RUNAHEAD_AUDIO=free: sound repeats; latency tests only)",
+             RunAhead::AudioCheckText(RunAhead::CheckAudio(ra.opt, ra.paced_audio && Net::AudioGate::On())),
              ra.opt.rewind_file_reads ? "rewound" : "keep the chain", ra.opt.budget_ms, s.opt.park ? "on" : "OFF",
-             s.opt.gpu ? "rewound" : "NOT rewound", s.opt.dirty ? "on" : "off");
+             s.opt.gpu ? "rewound" : "NOT rewound", s.opt.dirty ? "on" : "off",
+             Core::WindowsGuestRedZoneProtection::IsStaticPatchingEnabled()
+                 ? "on"
+                 : (RunAhead::WantRedZone(ra.opt, s.opt.dirty)
+                        ? "OFF (not turned on before the eboot loaded)"
+                        : "off (JSTARS_RUNAHEAD_REDZONE=1 turns it on; with page-protection faults a guest leaf "
+                          "function's locals below rsp can be overwritten)"));
 }
 
 } // namespace
@@ -1424,6 +1494,20 @@ bool Enabled() {
 
 bool RunAheadEnabled() {
     return RaDecision().gate == RunAhead::Gate::On;
+}
+
+bool DirtyHintRequested() {
+    static const bool on = EnvOn("JSTARS_NETPLAY_RESIM_DIRTY");
+    return on;
+}
+
+bool DirtyHintWantsRedZonePatching() {
+    // JSTARS_RUNAHEAD_REDZONE=0 with run-ahead on: never (Configure then keeps the hint off).
+    return DirtyHintRequested() && !(RunAheadEnabled() && RaDecision().opt.red_zone == 0);
+}
+
+bool RunAheadWantsRedZonePatching() {
+    return RunAheadEnabled() && RunAhead::WantRedZone(RaDecision().opt, EnvOn("JSTARS_NETPLAY_RESIM_DIRTY"));
 }
 
 void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) {

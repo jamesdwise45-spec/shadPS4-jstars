@@ -50,16 +50,54 @@ struct Options {
     int retry_frames = 30;       // how often the fight state is tried before the fight
     uint64_t clock_still = 60;   // fight clock unchanged this many real frames: the fight is over (0 = never)
     int log_every = 900;         // displayed frames between cost lines
+    int red_zone = -1;           // JSTARS_RUNAHEAD_REDZONE: 1 on, 0 off, unset = on with the dirty-page hint (WantRedZone)
 };
 
 /// Pure parse (nullptr = unset).
 Options ParseOptions(const char* runahead, const char* det_time, const char* audio, const char* file_reads,
-                     const char* budget_ms);
+                     const char* budget_ms, const char* red_zone = nullptr);
+
+/// Why run-ahead turns on the emulator's Windows guest red-zone patching (decided before the eboot loads).
+/// The snapshot's dirty-page hint and the GPU-mapped copy-on-write journal write-protect guest pages; the first write
+/// to one faults on whatever guest thread made it. Windows builds the exception frame right below that thread's rsp
+/// and ignores the System V red zone (128 bytes below rsp that leaf functions use without moving rsp), so a fault in
+/// such a function overwrites its locals. Run 20261204-111212: CRI Server Manager, eboot .text+0x526336 (HCA
+/// decoder's 128-point IMDCT, a leaf that keeps its buffer pointers at -0x8..-0x30(%rsp)), read through a pointer
+/// reloaded from -0x20(%rsp) after a fault on the store at +0x52634d: access violation. Stock shadPS4 only faults on
+/// GPU-tracked pages; run-ahead saves and loads every frame, so every thread writes protected pages every frame.
+const char* RedZoneWhy();
+/// Whether run-ahead turns red-zone patching on: JSTARS_RUNAHEAD_REDZONE=1 / =0 decide; unset, only when the dirty-page
+/// hint is on (JSTARS_NETPLAY_RESIM_DIRTY=1, off by default since jstars 4bf9132), which protects every CPU page. The
+/// GPU-mapped journal still faults on CPU writes to GPU-mapped pages; =1 covers that too.
+bool WantRedZone(const Options& o, bool dirty_hint);
 
 /// Why run-ahead is on or stays off for this session (decided once at startup).
 enum class Gate : uint8_t { On, NotSet, BaseMode, Netplay, Synctest, NoFightState };
 Gate Decide(const Options& o, bool enhanced, bool netplay, bool synctest, bool fight_state);
 const char* GateText(Gate g);
+
+// ------------------------------------------------------------------------------------------- guest audio and threads
+
+/// Run-ahead needs guest audio on the frame clock (audio_gate.h) whatever the netplay switch says
+/// (JSTARS_NETPLAY_DET_AUDIO is off by default and offline it is never read): speculative frames are muted and a load
+/// rewinds the budget. ConfigureAudio turns the process-wide gate on unless JSTARS_RUNAHEAD_AUDIO=free; it returns
+/// whether audio is frame-paced.
+bool ConfigureAudio(const Options& o);
+
+/// What the link checks before it engages (and at every engage attempt).
+enum class AudioCheck : uint8_t {
+    Paced,   // gate on: speculative sound muted, loads rewind it
+    Free,    // JSTARS_RUNAHEAD_AUDIO=free (diagnostic): sound repeats, engagement allowed
+    GateOff, // the gate is off although run-ahead wants it (someone turned it off): do not engage
+};
+AudioCheck CheckAudio(const Options& o, bool gate_on);
+const char* AudioCheckText(AudioCheck a);
+
+/// Guest threads that must be parked (registered with the quiescence) before a save or load: CRI's server and audio
+/// output threads run guest code that reads and writes memory a load rewinds. Returns the required names missing from
+/// `registered` ("" = all there). A thread name that is not running at all is missing too: engagement waits.
+inline constexpr std::array<const char*, 2> kMustPark = {"CRI Server Manager", "CRI Audio Output"};
+std::string MissingParked(std::span<const std::string> registered);
 
 // ------------------------------------------------------------------------------------------------------- frame phase
 

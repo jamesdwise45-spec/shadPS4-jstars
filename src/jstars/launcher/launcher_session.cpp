@@ -103,22 +103,59 @@ int CollectLogs(const fs::path& log_dir, const fs::path& session_dir, fs::file_t
     return copied;
 }
 
+namespace {
+// The session recorder's folder (replay_file.h): <16 hex session id>-<host|join|local>.
+bool IsRecorderFolder(const std::string& n) {
+    const size_t dash = n.find('-');
+    if (dash != 16) {
+        return false;
+    }
+    for (size_t i = 0; i < 16; ++i) {
+        if (!std::isxdigit(static_cast<unsigned char>(n[i]))) {
+            return false;
+        }
+    }
+    const std::string side = n.substr(17);
+    return side == "host" || side == "join" || side == "local";
+}
+} // namespace
+
 int Prune(const fs::path& root, int keep) {
-    std::vector<fs::path> dirs;
+    // Game-start folders (named by time) sort by name; recorder folders (named by session id) by when they were last
+    // written. Each kind keeps its newest `keep`, so a game start and its recording stay or go together.
+    std::vector<fs::path> starts;
+    std::vector<std::pair<fs::file_time_type, fs::path>> recs;
     std::error_code ec;
     for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code e2;
-        if (it->is_directory(e2)) {
-            dirs.push_back(it->path());
+        if (!it->is_directory(e2)) {
+            continue;
+        }
+        const auto u8 = it->path().filename().u8string();
+        const std::string name(u8.begin(), u8.end());
+        if (IsRecorderFolder(name)) {
+            std::error_code e3;
+            recs.emplace_back(fs::last_write_time(it->path(), e3), it->path());
+        } else {
+            starts.push_back(it->path());
         }
     }
-    std::sort(dirs.begin(), dirs.end(), [](const fs::path& a, const fs::path& b) {
+    std::sort(starts.begin(), starts.end(), [](const fs::path& a, const fs::path& b) {
         return a.filename().u8string() > b.filename().u8string();
     });
+    std::sort(recs.begin(), recs.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first : a.second.filename().u8string() > b.second.filename().u8string();
+    });
+    const size_t k = static_cast<size_t>(std::max(1, keep));
     int removed = 0;
-    for (size_t i = static_cast<size_t>(std::max(1, keep)); i < dirs.size(); ++i) {
+    for (size_t i = k; i < starts.size(); ++i) {
         std::error_code e2;
-        fs::remove_all(dirs[i], e2);
+        fs::remove_all(starts[i], e2);
+        removed += e2 ? 0 : 1;
+    }
+    for (size_t i = k; i < recs.size(); ++i) {
+        std::error_code e2;
+        fs::remove_all(recs[i].second, e2);
         removed += e2 ? 0 : 1;
     }
     return removed;

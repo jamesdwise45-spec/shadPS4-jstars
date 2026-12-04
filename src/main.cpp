@@ -25,8 +25,10 @@
 #include "core/user_settings.h"
 #include "emulator.h"
 #include "imgui/big_picture/big_picture.h"
+#include "jstars/crash_report.h"
 #include "jstars/launcher/launcher.h"
 #include "jstars/mode/mode.h"
+#include "jstars/net/game_link.h"
 #include "jstars/net/netplay_profile.h"
 
 #ifdef _WIN32
@@ -175,10 +177,16 @@ int main(int argc, char* argv[]) {
         (!gamePath.has_value() && gameArgs.empty() && JStars::Launcher::EnvRequested())) {
         return JStars::Launcher::Run(argv[0], jstarsLobby);
     }
+    // JSTARS_REPLAY=<replay.jrp>: the recorded switches (game mode included) before anything reads them.
+    JStars::Net::GameLink::ApplyReplayEnv();
     JStars::Mode::Current(); // reads and logs the game mode once (Base unless chosen)
     // Netplay only (JSTARS_NETPLAY set): the shipped defaults for unset netplay variables, before anything reads them.
     for (const auto& [k, v] : JStars::Net::Profile::ApplyDefaults()) {
         LOG_INFO(Lib_Pad, "jstars netplay: default {}={}", k, v);
+    }
+    // Tester launcher only (JSTARS_CRASH_REPORT=1 + JSTARS_SESSION_DIR): crash_report.txt for the support bundle.
+    if (JStars::CrashReport::InstallIfRequested()) {
+        LOG_INFO(Lib_Pad, "jstars crash report: on (written to the session folder)");
     }
 
     if (bigPicture) {

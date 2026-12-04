@@ -5,6 +5,7 @@
 // folder check on made-up folders (no game data), session files, and the page model driven by
 // keyboard/pad inputs and mouse clicks. Scratch folder: the last argument.
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -377,6 +378,23 @@ int main(int argc, char** argv) {
                   !fs::exists(root / "20261202-120000"),
               "newest kept");
         CHECK(Session::Prune(root, 0) == 1 && fs::exists(root / "20261203-100000"), "keep at least 1");
+
+        // Session recorder folders (<16 hex>-<side>) are kept by last write time, apart from the game starts.
+        const fs::path r2 = work / "sessions2";
+        for (const char* n : {"20261203-100000", "20261203-110000", "20261203-120000"})
+            fs::create_directories(r2 / n);
+        const char* recs[] = {"ffffffffffffffff-host", "0000000000000001-join", "1234567890abcdef-local"};
+        const auto base = fs::file_time_type::clock::now();
+        for (int i = 0; i < 3; ++i) {
+            fs::create_directories(r2 / recs[i]);
+            fs::last_write_time(r2 / recs[i], base - std::chrono::hours(3 - i)); // recs[2] newest, recs[0] oldest
+        }
+        CHECK(Session::Prune(r2, 2) == 2, "prune removes one of each kind");
+        CHECK(fs::exists(r2 / "20261203-120000") && fs::exists(r2 / "20261203-110000") &&
+                  !fs::exists(r2 / "20261203-100000"),
+              "game starts by name");
+        CHECK(fs::exists(r2 / recs[2]) && fs::exists(r2 / recs[1]) && !fs::exists(r2 / recs[0]),
+              "recorder folders by time, not by name");
 
         const auto t = Session::Clock::now();
         const std::string st = Session::Stamp(t);

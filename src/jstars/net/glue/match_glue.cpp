@@ -18,7 +18,9 @@
 #include "common/path_util.h"
 #include "common/scm_rev.h"
 #include "common/singleton.h"
+#include "core/emulator_settings.h"
 #include "core/linker.h"
+#include "core/user_settings.h"
 #include "jstars/ghost/sha256.h"
 #include "jstars/net/netplay_profile.h"
 #include "jstars/overlay/hub_painter.h"
@@ -69,6 +71,19 @@ std::string BuildLabel() {
 std::string UserDir() {
     const auto u8 = Common::FS::GetUserPath(Common::FS::PathType::UserDir).u8string();
     return std::string(u8.begin(), u8.end());
+}
+
+std::string HomeDir() {
+    const auto u8 = EmulatorSettings.GetHomeDir().u8string();
+    return std::string(u8.begin(), u8.end());
+}
+
+int LoggedInUsers() {
+    int n = 0;
+    for (const User* u : UserManagement.GetLoggedInUsers()) {
+        n += u != nullptr && u->logged_in ? 1 : 0;
+    }
+    return n;
 }
 
 std::string LocalStamp() {

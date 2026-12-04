@@ -1509,6 +1509,11 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     } else {
         SDL_UnsetEnvironmentVariable(env, "JSTARS_PERF_FILE");
     }
+    // Support-bundle diagnostics of the tester profile (per-thread CPU with the perf file, crash report).
+    SDL_UnsetEnvironmentVariable(env, "JSTARS_PERF_THREADS_S");
+    for (const auto& [key, value] : JStars::Net::Profile::TesterSessionEnv(s.record_perf)) {
+        SDL_SetEnvironmentVariable(env, key.c_str(), value.c_str(), true);
+    }
     if (s.online) {
         SDL_SetEnvironmentVariable(env, "JSTARS_HUB", "1", true);
     } else {

@@ -168,6 +168,11 @@ public:
     // Resends (seed until acked, newest check report).
     void Poll(int64_t now_us);
 
+    // Every seed item this PC sent (host) or wrote into its guest memory (joiner), with the frame it runs before: the
+    // session replay records them so an offline replay can write the same bytes at the same frame.
+    using SeedObserver = std::function<void(int32_t frame, uint8_t item, const std::vector<uint8_t>& bytes, bool sent)>;
+    void SetSeedObserver(SeedObserver fn) { seed_observer_ = std::move(fn); }
+
     const StateSyncStats& Stats() const { return stats_; }
     const std::vector<SyncItem>& Items() const { return cfg_.items; }
     bool Holding() const { return waiting_seq_ != 0; }
@@ -218,6 +223,7 @@ private:
     bool warned_list_ = false;
     std::vector<uint8_t> buf_;
     StateSyncStats stats_;
+    SeedObserver seed_observer_;
 };
 
 } // namespace JStars::Net

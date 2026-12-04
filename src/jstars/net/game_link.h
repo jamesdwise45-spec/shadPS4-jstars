@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "common/types.h"
 #include "jstars/netcore/types.h"
@@ -66,9 +67,25 @@ namespace JStars::Net {
 struct NetStats; // host_loop.h
 }
 
+//
+// Session replay + event log (jstars/net/session_trace.h, replay_file.h):
+//   JSTARS_REPLAY_RECORD=1         record replay.jrp + events.jsonl in <user>/jstars/sessions/<session id>-<side>
+//                                  (the tester profile sets it; offline play records too when it is set by hand)
+//   JSTARS_REPLAY=<replay.jrp>     the replay player: runs the game offline with the recorded switches and the
+//                                  recorded inputs of both players, compares the recorded checksums and writes
+//                                  JSTARS_REPLAY_RESULT (default <replay>.result.json); JSTARS_REPLAY_STOP=1 ends at
+//                                  the first mismatch; JSTARS_REPLAY_EXIT_S=N closes the game N s after the end
 namespace JStars::Net::GameLink {
 
 bool Enabled();
+
+/// Process start (main(), before the game mode and the netplay defaults are read): JSTARS_REPLAY=<file> reads the
+/// replay and sets the recorded switches (JSTARS_NETPLAY=replay). False without JSTARS_REPLAY.
+bool ApplyReplayEnv();
+
+/// Offline recording (JSTARS_REPLAY_RECORD=1, no JSTARS_NETPLAY): every pad read when netplay is off.
+bool OfflineRecordOn();
+void OnOfflinePadRead(int player, bool boundary, Libraries::Pad::OrbisPadData* data, int count);
 
 /// Called by scePadRead after the real read. `player` is the pad's player index (0 = pad 1),
 /// -1 if unknown. `boundary` is true for the first read of a gameplay frame. Rewrites the samples
@@ -120,6 +137,9 @@ struct ResimNetInfo {
     double rtt_ms = 0;
 };
 bool ResimNet(ResimNetInfo* out);
+/// Resim mode, every checksum taken (boundary thread): the per-item fight-state hashes of run frame `frame`, kept in
+/// the match files' ring when JSTARS_NETPLAY_DESYNC_ITEMS > 0 (tester profile) and written only on a desync.
+void RecordFightItems(Netcore::Frame frame, const std::vector<u64>& hashes);
 /// Resim mode, every Run handed to the guest (after the driver's requests): the frame-derived clock follows the
 /// session frame; first runs also get the movie window, and in lockstep (no prediction) the load gate.
 void OnResimRun(Netcore::Frame frame, bool resim, bool predicting);
@@ -135,5 +155,14 @@ void WaitForRemote();
 bool GetNetStats(NetStats* out);
 /// The same as one short line ("ahead +0.3 f | 4.1 rewinds/min | ..."); empty when no session runs.
 std::string NetStatsLine();
+
+/// Resim mode, session replay: every run handed to the guest (first runs and re-runs; `rewound` = the first re-run
+/// of a rewind from `was_at`), `reader` = whose pad this frame's read is.
+void TraceRun(Netcore::Frame frame, const Netcore::InputFrame& in, bool resim, int reader, bool rewound,
+              Netcore::Frame was_at);
+/// Time the boundary hook spent inside a boundary (`waited` = for the other PC): not a hitch.
+void NoteHeld(s64 us, bool waited);
+/// A phase line for the event log and the replay (prediction on / draining / lockstep).
+void TraceNote(const char* ev, const std::string& text);
 
 } // namespace JStars::Net::GameLink

@@ -49,6 +49,7 @@
 #include "core/user_settings.h"
 #include "emulator.h"
 #include "jstars/net/game_link.h"
+#include "jstars/resim/resim_link.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderdoc.h"
 
@@ -574,6 +575,21 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     if (EmulatorSettings.IsRedZonePatchingEnabled()) {
         WindowsGuestRedZoneProtection::SetActiveMode(
             WindowsGuestRedZoneProtectionMode::StaticPatching);
+    } else if (JStars::Resim::Link::RunAheadWantsRedZonePatching()) {
+        // jstars run-ahead (Enhanced, JSTARS_RUNAHEAD set): its page protection faults on every guest thread every
+        // frame, and a Windows exception frame lands in the System V red zone (JSTARS_RUNAHEAD_REDZONE=1, or the
+        // dirty-page hint on).
+        WindowsGuestRedZoneProtection::SetActiveMode(
+            WindowsGuestRedZoneProtectionMode::StaticPatching);
+        LOG_INFO(Config, "jstars run-ahead: guest red-zone patching on (page-protection faults must not overwrite "
+                         "a leaf function's locals below rsp)");
+    } else if (JStars::Resim::Link::DirtyHintWantsRedZonePatching()) {
+        // jstars dirty-page hint (JSTARS_NETPLAY_RESIM_DIRTY=1): the same write faults on every guest thread.
+        WindowsGuestRedZoneProtection::SetActiveMode(
+            WindowsGuestRedZoneProtectionMode::StaticPatching);
+        LOG_INFO(Config, "jstars resim: guest red-zone patching on for the dirty-page hint "
+                         "(JSTARS_NETPLAY_RESIM_DIRTY=1; its write faults must not overwrite a leaf function's "
+                         "locals below rsp)");
     }
 #endif
 

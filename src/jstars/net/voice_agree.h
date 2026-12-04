@@ -97,6 +97,8 @@ void Install();
 void OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me);
 void OnFrameUnknown(int64_t frame);
 uint8_t LocalAux();
+/// The process-wide agreement's totals (all zero until installed); the session trace logs their changes.
+Agree::Stats GetStats();
 /// One end-of-match log line.
 void LogStats();
 

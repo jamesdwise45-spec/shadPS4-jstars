@@ -3,6 +3,8 @@
 
 #include "jstars/resim/run_ahead.h"
 
+#include "jstars/net/audio_gate.h"
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -19,8 +21,11 @@ using Netcore::RequestKind;
 // ---------------------------------------------------------------------------------------------------- options
 
 Options ParseOptions(const char* runahead, const char* det_time, const char* audio, const char* file_reads,
-                     const char* budget_ms) {
+                     const char* budget_ms, const char* red_zone) {
     Options o;
+    if (red_zone != nullptr && (red_zone[0] == '0' || red_zone[0] == '1')) {
+        o.red_zone = red_zone[0] - '0';
+    }
     if (runahead != nullptr && *runahead != '\0') {
         const long n = std::strtol(runahead, nullptr, 10);
         o.depth = int(std::clamp<long>(n, 0, kMaxDepth));
@@ -60,6 +65,61 @@ Gate Decide(const Options& o, bool enhanced, bool netplay, bool synctest, bool f
         return Gate::NoFightState;
     }
     return Gate::On;
+}
+
+const char* RedZoneWhy() {
+    return "the snapshot's page protection faults on every guest thread, and a Windows exception frame overwrites "
+           "the System V red zone below rsp";
+}
+
+bool WantRedZone(const Options& o, bool dirty_hint) {
+    return o.red_zone == 1 || (o.red_zone < 0 && dirty_hint);
+}
+
+bool ConfigureAudio(const Options& o) {
+    if (o.free_audio) {
+        return false;
+    }
+    Net::AudioGate::Configure(true, Net::AudioGate::Config{});
+    return true;
+}
+
+AudioCheck CheckAudio(const Options& o, bool gate_on) {
+    if (o.free_audio) {
+        return AudioCheck::Free;
+    }
+    return gate_on ? AudioCheck::Paced : AudioCheck::GateOff;
+}
+
+const char* AudioCheckText(AudioCheck a) {
+    switch (a) {
+    case AudioCheck::Paced:
+        return "frame-paced";
+    case AudioCheck::Free:
+        return "FREE (JSTARS_RUNAHEAD_AUDIO=free: sound repeats; latency tests only)";
+    case AudioCheck::GateOff:
+        return "frame-paced audio gate is OFF: run-ahead does not engage (sound would repeat and CRI's audio "
+               "threads would run against rewound memory)";
+    }
+    return "?";
+}
+
+std::string MissingParked(std::span<const std::string> registered) {
+    std::string out;
+    for (const char* need : kMustPark) {
+        bool found = false;
+        for (const auto& r : registered) {
+            if (r == need) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            out += out.empty() ? "" : ", ";
+            out += need;
+        }
+    }
+    return out;
 }
 
 const char* GateText(Gate g) {

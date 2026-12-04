@@ -130,6 +130,10 @@ uint8_t LocalAux() {
     return g_installed.load(std::memory_order_acquire) ? Global().LocalAux() : 0;
 }
 
+Agree::Stats GetStats() {
+    return g_installed.load(std::memory_order_acquire) ? Global().GetStats() : Agree::Stats{};
+}
+
 void LogStats() {
     if (!g_installed.load(std::memory_order_acquire)) {
         return;
