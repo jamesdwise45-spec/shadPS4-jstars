@@ -93,7 +93,7 @@ inline const char* kind_text(Kind k)
     case Kind::Typo: return "that code has a typo: check it with the host";
     case Kind::NewerFormat: return "that code is from a newer version of the game";
     case Kind::BadRoom: return "that code names no room";
-    case Kind::WrongServer: return "that room is on another server (Online Settings)";
+    case Kind::WrongServer: return "that room is on another server";
     case Kind::MissingChar: return "a character is missing: a room code has 9 (ABC-DEF-GHJ)";
     }
     return "?";

@@ -138,7 +138,7 @@ void HubLayer::PaintMenuHint() {
     if (!on_menu_) {
         return;
     }
-    static const std::string kHint = "Online lobby: hold the touchpad (or press F2)";
+    static const std::string kHint = "Online lobby: hold the touchpad / View button (or press F2)";
     Art::Load();
     if (HubPainter::Ready()) {
         HubPainter::PaintHint(kHint, now);

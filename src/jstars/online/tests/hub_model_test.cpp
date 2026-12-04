@@ -143,65 +143,141 @@ int main(int, char**)
         CHECK(m.input(Input::Circle).kind == ActionKind::Close);
     }
 
-    // ---- the firewall question, in the hub: asked when it turns out due while the hub is open (Allow focused), again at each lobby
-    // entry while still due ("Not now"); Allow -> one helper run (the caller's UAC prompt), then the lobby entry whatever the answer -
+    // ---- the firewall, in the hub (always allow, minimal setup): due -> the helper at once, no question of ours (Windows' UAC
+    // prompt is the only one; a non-blocking line says so); refused -> once more at the next match-looking lobby entry, then quiet;
+    // not due -> nothing; a block rule -> its message at a lobby entry, Try anyway focused -----------------------------------------
     {
+        // due: the helper launches with no question
         Model m = online_model();
-        m.set_firewall(true, false);
+        Action a = m.set_firewall(true, false);
+        CHECK(a.kind == ActionKind::AllowFirewall && a.lobby == -1);
         View v = m.view();
-        CHECK(v.dialog.kind == Dialog::ConfirmFirewall && v.dialog.title == Text::DlgFirewallTitle && v.dialog.body == Text::DlgFirewallBody);
-        CHECK(v.dialog.buttons.size() == 2 && v.dialog.buttons[0].label == Text::BtnAllow && v.dialog.buttons[0].focused &&
-              v.dialog.buttons[1].label == Text::BtnNotNow);
-        m.input(Input::Right);
-        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.view().dialog.kind == Dialog::None);   // Not now
-        m.set_firewall(true, false);   // a second status read: the open-time question is not repeated
-        CHECK(m.view().dialog.kind == Dialog::None && m.firewall_due());
+        CHECK(v.dialog.kind == Dialog::None && !v.busy && !m.busy() && v.message == Text::MsgFirewallAsking);
+        CHECK(text(Text::MsgFirewallAsking) == std::string("Windows will ask once: choose Yes (mouse, or Left then Enter)."));
+        CHECK(m.set_firewall(true, false).kind == ActionKind::None);   // a second status read while the prompt is up: nothing more
+        CHECK(m.input(Input::Down).kind == ActionKind::None && m.input(Input::Up).kind == ActionKind::None);   // the hub stays usable
+        a = m.input(Input::Cross);   // a lobby entry while the prompt is up: it just opens
+        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 0);
+        // refused: one more try at the next lobby entry that looks for a match (the entry opens beside it), then quiet
+        m.firewall_result(false);
+        CHECK(m.firewall_due() && m.view().dialog.kind == Dialog::None && m.view().message != Text::MsgFirewallAsking);
+        focus_to(m, ItemId::RecentPlayers);
+        a = m.input(Input::Cross);   // Recent Players looks for no match: no retry there
+        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 4);
         focus_to(m, ItemId::CreateRoom);
-        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.view().dialog.kind == Dialog::ConfirmFirewall);   // a match start
-        m.input(Input::Right);
-        Action a = m.input(Input::Cross);   // Not now: the entry goes on
-        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 1);
-        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.view().dialog.kind == Dialog::ConfirmFirewall);   // asked again
-        a = m.input(Input::Cross);   // Allow
-        CHECK(a.kind == ActionKind::AllowFirewall && a.lobby == 1 && m.busy() && m.view().busy);
-        CHECK(m.input(Input::Cross).kind == ActionKind::None);   // waiting for the prompt
-        m.firewall_result(false);   // no at the Windows prompt
-        CHECK(!m.busy() && m.view().message == Text::MsgFirewallNotChanged && m.firewall_due());
-        m.input(Input::Cross);
         a = m.input(Input::Cross);
-        CHECK(a.kind == ActionKind::AllowFirewall);
-        m.firewall_result(true);
-        CHECK(!m.firewall_due() && !m.busy());
-        a = m.input(Input::Cross);
-        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 1 && m.view().dialog.kind == Dialog::None);   // no more questions
-        // Recent Players looks for no match: never asks
-        Model r = online_model();
-        r.set_firewall(true, false);
-        r.input(Input::Right), r.input(Input::Cross);   // Not now
-        focus_to(r, ItemId::RecentPlayers);
-        CHECK(r.input(Input::Cross).kind == ActionKind::OpenLobby);
-        // a status that arrives while another dialog or the keyboard is up waits for the next lobby entry
+        CHECK(a.kind == ActionKind::AllowFirewall && a.lobby == 1 && !m.busy() && m.view().dialog.kind == Dialog::None);
+        CHECK(m.view().message == Text::MsgFirewallAsking);
+        m.firewall_result(false);   // refused again
+        for (int i = 0; i < 3; i++) {
+            a = m.input(Input::Cross);
+            CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 1 && m.view().dialog.kind == Dialog::None);   // quiet from now on
+        }
+        CHECK(m.set_firewall(true, false).kind == ActionKind::None);   // a later status read does not start it again
+        // allowed at the first prompt: done, no more
+        Model ok = online_model();
+        CHECK(ok.set_firewall(true, false).kind == ActionKind::AllowFirewall);
+        ok.firewall_result(true);
+        CHECK(!ok.firewall_due() && ok.view().message == Text::None);
+        focus_to(ok, ItemId::QuickMatch);
+        CHECK(ok.input(Input::Cross).kind == ActionKind::OpenLobby);
+        // not due: nothing at all
+        Model n = online_model();
+        CHECK(n.set_firewall(false, false).kind == ActionKind::None && n.view().message == Text::None && !n.firewall_due());
+        a = n.input(Input::Cross);
+        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 0);
+        n.firewall_result(false);   // a stray answer is ignored
+        CHECK(n.view().message == Text::None);
+        // the keyboard being up does not hold the helper back (no dialog of ours to show)
         Model k = online_model();
         k.input(Input::R1);
         focus_to(k, ItemId::CreateProfile);
         k.input(Input::Cross);
         CHECK(k.view().keyboard.open);
-        k.set_firewall(true, false);
-        CHECK(k.view().dialog.kind == Dialog::None);
-        // a block rule: one message at a lobby entry (Back focused); Try anyway goes on, Back stays; the rule is never touched
+        CHECK(k.set_firewall(true, false).kind == ActionKind::AllowFirewall && k.view().keyboard.open);
+        // kept across processes (BRANCH_REVIEW 1): one shown before -> no prompt on open, one retry at a match-looking entry
+        Model p1 = online_model();
+        CHECK(p1.set_firewall(true, false, 1).kind == ActionKind::None && p1.view().message == Text::None);
+        focus_to(p1, ItemId::QuickMatch);
+        a = p1.input(Input::Cross);
+        CHECK(a.kind == ActionKind::AllowFirewall && a.lobby == 0 && p1.firewall_asks() == 2);
+        p1.firewall_result(false);
+        CHECK(p1.input(Input::Cross).kind == ActionKind::OpenLobby);   // then quiet
+        // two shown before: never again for this path
+        Model p2 = online_model();
+        CHECK(p2.set_firewall(true, false, 2).kind == ActionKind::None);
+        for (int i = 0; i < 3; i++) CHECK(p2.input(Input::Cross).kind == ActionKind::OpenLobby);
+        // a return relaunch (the hub opened by itself after a match): never a prompt on open; the entry may still ask
+        Model rr = online_model();
+        CHECK(rr.set_firewall(true, false, 0, false).kind == ActionKind::None && rr.view().message == Text::None);
+        CHECK(rr.set_firewall(true, false, 0, false).kind == ActionKind::None);
+        focus_to(rr, ItemId::RecentPlayers);
+        CHECK(rr.input(Input::Cross).kind == ActionKind::OpenLobby);
+        focus_to(rr, ItemId::CreateRoom);
+        a = rr.input(Input::Cross);
+        CHECK(a.kind == ActionKind::AllowFirewall && rr.firewall_asks() == 1);
+        rr.firewall_result(false);
+        CHECK(rr.input(Input::Cross).kind == ActionKind::AllowFirewall && rr.firewall_asks() == 2);   // the one retry
+        rr.firewall_result(false);
+        CHECK(rr.input(Input::Cross).kind == ActionKind::OpenLobby);
+        // the count the caller keeps: 1 after the open-time prompt
+        Model c1 = online_model();
+        CHECK(c1.set_firewall(true, false, 0, true).kind == ActionKind::AllowFirewall && c1.firewall_asks() == 1);
+        // a block rule: one message at a match-looking lobby entry, Try anyway focused (goes on), Back stays; the rule is never touched
         Model b = online_model();
-        b.set_firewall(true, true);
+        CHECK(b.set_firewall(true, true).kind == ActionKind::None);
         CHECK(b.view().dialog.kind == Dialog::None && !b.firewall_due());
         focus_to(b, ItemId::JoinByCode);
         CHECK(b.input(Input::Cross).kind == ActionKind::None);
         v = b.view();
-        CHECK(v.dialog.kind == Dialog::FirewallBlocked && v.dialog.title == Text::DlgFwBlockedTitle && v.dialog.buttons[1].focused &&
+        CHECK(v.dialog.kind == Dialog::FirewallBlocked && v.dialog.title == Text::DlgFwBlockedTitle && v.dialog.buttons[0].focused &&
               v.dialog.buttons[0].label == Text::BtnTryAnyway && v.dialog.buttons[1].label == Text::BtnBack);
+        a = b.input(Input::Cross);   // Try anyway
+        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 3 && b.view().dialog.kind == Dialog::None);
+        b.input(Input::Cross);
+        b.input(Input::Right);
         CHECK(b.input(Input::Cross).kind == ActionKind::None && b.view().dialog.kind == Dialog::None);   // Back
         b.input(Input::Cross);
-        b.input(Input::Left);
-        a = b.input(Input::Cross);
-        CHECK(a.kind == ActionKind::OpenLobby && a.lobby == 3);
+        CHECK(b.input(Input::Circle).kind == ActionKind::None && b.view().dialog.kind == Dialog::None);   // Circle = Back
+    }
+
+    // ---- the prerelease view (UX review A7): only Play and About; nothing that does nothing is in view --------------------------
+    {
+        Config c;
+        c.saved.server = "lobby.example.org:3657";
+        c.build = "tb1 abc123";
+        c.server_status = "Set by this build";
+        c.prerelease = true;
+        Model m(c);
+        View v = m.view();
+        CHECK(v.page == Page::Play && v.tabs.size() == 2 && v.tabs[0].label == Text::TabPlay && v.tabs[1].label == Text::SetTabAbout);
+        CHECK(v.tabs[0].active && v.tabs[1].enabled);
+        m.input(Input::R1);
+        v = m.view();
+        CHECK(m.page() == Page::Settings && v.tabs[1].active && v.sub_tabs.empty() && v.title == Text::SetTabAbout);
+        CHECK(v.help_text == Text::HelpAbout && v.items.size() == 2 && v.items[0].id == ItemId::Build && v.items[0].value == "tb1 abc123" &&
+              v.items[1].id == ItemId::ServerStatus && v.items[1].value == "Set by this build");
+        for (const auto& it : v.items)
+            for (ItemId gone : {ItemId::Server, ItemId::Relay, ItemId::UdpPort, ItemId::Upnp, ItemId::InputDelay, ItemId::NetcodeLabel})
+                CHECK(it.id != gone);
+        CHECK(m.input(Input::Cross).kind == ActionKind::None && m.input(Input::Left).kind == ActionKind::None);
+        m.input(Input::R1);   // About -> Play (two tabs)
+        CHECK(m.page() == Page::Play);
+        m.input(Input::L1);
+        CHECK(m.page() == Page::Settings);
+        CHECK(m.input(Input::Circle).kind == ActionKind::None && m.page() == Page::Play);   // nothing changed: no save, back to Play
+        // a full random walk never reaches a hidden page or setting row
+        uint32_t r = 7;
+        for (int step = 0; step < 5000; step++) {
+            r = r * 1664525u + 1013904223u;
+            const Input in = static_cast<Input>((r >> 8) % static_cast<int>(Input::Count));
+            if (in == Input::Circle && m.page() == Page::Play) continue;
+            const Action a = m.input(in);
+            CHECK(a.kind != ActionKind::SaveSettings);
+            CHECK(m.page() == Page::Play || m.page() == Page::Settings || m.page() == Page::WhosPlaying || m.page() == Page::CreateProfile);
+            if (m.page() == Page::Settings) for (const auto& it : m.view().items) CHECK(it.id == ItemId::Build || it.id == ItemId::ServerStatus);
+            if (a.kind == ActionKind::AllowFirewall) m.firewall_result(false);
+        }
     }
 
     // ---- tabs: wrap, disabled tabs skipped; Settings opens and returns ------------------------------------------------------------
@@ -618,7 +694,7 @@ int main(int, char**)
             c.build = "1.0.0 (abc123)";
             c.hooks.name_max = 12;
             Model m(c);
-            m.set_firewall(true, seed % 2 == 0);
+            if (m.set_firewall(true, seed % 2 == 0).kind == ActionKind::AllowFirewall) m.firewall_result(false);   // refused: the retry is in the run
             uint64_t h = 1469598103934665603ull;
             std::vector<ProfileEntry> profiles;
             for (int step = 0; step < 20000; step++) {

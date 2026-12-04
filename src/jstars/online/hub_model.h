@@ -10,8 +10,9 @@
 //
 // Pages:
 //   (Online is always on, owner 2026-12-04: the hub opens straight into the lobby home; there is no on / off switch.
-//   Nothing contacts a server until the player picks a lobby entry. The firewall question (native dialog) is asked when
-//   the caller reports it due (set_firewall) while the hub is open, and again at each lobby entry while still due.)
+//   Nothing contacts a server until the player picks a lobby entry. Firewall: always allow, minimal setup: when the
+//   caller reports the rule due (set_firewall) the helper is asked for at once, Windows' UAC prompt being the only
+//   question (a non-blocking line says so); refused: once more at the next match-looking lobby entry, then quiet.)
 //   Play           the lobby home: Quick Match, Create Room, Room List, Join by Code, Recent Players (one column); each opens the
 //                  lobby flow (lobby_flow.h) through ActionKind::OpenLobby. Greyed with a reason: no server / Enhanced only.
 //   Profile        Player Card, Fighters, Match History, Feats & Titles, Rivals (OM1: coming soon), Switch profile, Create profile.
@@ -74,7 +75,7 @@ namespace JStars::Online::Hub {
     X(ItemRecentPlayers, "Recent Players")                                                                                             \
     X(DescRecentPlayers, "The players you met lately.")                                                                                \
     X(DescLobbyNoLauncher, "Start the game from the launcher to play online.")                                                         \
-    X(DescLobbyNoServer, "No lobby server is set. Choose one in the launcher's Online settings.")                                      \
+    X(DescLobbyNoServer, "No lobby server is set in this build.")                                                                      \
     X(DescLobbyEnhanced, "Enhanced mode only. In Base mode, play with Create Room and Join by Code.")                                  \
     X(ValEnhancedOnly, "Enhanced only")                                                                                                \
     X(ItemPlayerCard, "Player Card")                                                                                                   \
@@ -132,17 +133,13 @@ namespace JStars::Online::Hub {
     X(ItemDone, "Done")                                                                                                                \
     X(BtnYes, "Yes")                                                                                                                   \
     X(BtnNo, "No")                                                                                                                     \
-    X(DlgFirewallTitle, "Allow J-Stars through Windows Firewall?")                                                                     \
-    X(DlgFirewallBody, "So the other player's game can reach yours, Windows Firewall needs to let J-Stars receive "                    \
-                       "match traffic. Windows asks you to confirm once. Nothing else on this PC changes.")                            \
-    X(BtnAllow, "Allow")                                                                                                               \
-    X(BtnNotNow, "Not now")                                                                                                            \
     X(DlgFwBlockedTitle, "Windows Firewall is blocking J-Stars")                                                                       \
     X(DlgFwBlockedBody, "Windows Firewall is blocking J-Stars, so the other player probably can't reach you. Open 'Allow an app "      \
                         "through Windows Firewall', find shadps4.exe and tick Private and Public, then try again.")                    \
     X(BtnTryAnyway, "Try anyway")                                                                                                      \
     X(BtnBack, "Back")                                                                                                                 \
-    X(MsgFirewallNotChanged, "Windows Firewall was not changed. The match may still connect; if not, choose Allow next time.")         \
+    X(MsgFirewallNotChanged, "Windows Firewall was not changed. The match may still connect.")                                         \
+    X(MsgFirewallAsking, "Windows will ask once: choose Yes (mouse, or Left then Enter).")                                             \
     X(DlgNotSavedTitle, "Not saved")                                                                                                   \
     X(DlgNotSavedBody, "Your settings could not be saved.")                                                                            \
     X(BtnRetry, "Retry")                                                                                                               \
@@ -183,6 +180,7 @@ namespace JStars::Online::Hub {
     X(HelpHub, "L1 / R1: change tab. Cross: select. Circle: leave J-Stars Online. Options: close this card.")                         \
     X(HelpSoon, "This tab is coming soon. L1 / R1: change tab. Circle: leave.")                                                       \
     X(HelpSettings, "L1 / R1: change tab. Left / Right: change a value. Cross: edit. Circle: save and leave.")                         \
+    X(HelpAbout, "L1 / R1: change tab. Circle: back to Play.")                                                                        \
     X(HelpKeyboard, "Cross: type. Square: delete. Triangle: space. L1 / R1: change keys. Circle: cancel.")                            \
     X(HelpWhos, "Left / Right: choose a profile for a controller. Cross: next profile. Circle: done.")
 
@@ -220,7 +218,7 @@ enum class Input : uint8_t { Up, Down, Left, Right, Cross, Circle, Square, Trian
 
 enum class Page : uint8_t { Play, Profile, Watch, Ghosts, Settings, CreateProfile, WhosPlaying, Count };
 enum class SetTab : uint8_t { Connection, Netcode, Profile, About, Count };
-enum class Dialog : uint8_t { None, NotSaved, RestoreDefaults, ComingSoon, ConfirmFirewall, FirewallBlocked };
+enum class Dialog : uint8_t { None, NotSaved, RestoreDefaults, ComingSoon, FirewallBlocked };
 enum class Relay : uint8_t { Auto, Always, Off };
 
 inline constexpr int kInputDelayMax = 8;
@@ -249,8 +247,8 @@ struct ProfileEntry { std::string id, name; };
 enum class ActionKind : uint8_t {
     None,
     Close,              // leave the hub (back to the game's Online Battle)
-    AllowFirewall,      // add the J-Stars firewall rule (one UAC prompt); answer firewall_result(). `lobby` >= 0: the lobby
-                        // entry to open afterwards whatever the answer (-1: none)
+    AllowFirewall,      // add the J-Stars firewall rule now (Windows' own UAC prompt is the only question); answer
+                        // firewall_result(). `lobby` >= 0: also open that lobby entry now (the helper runs beside it)
     SaveSettings,       // write `settings`; answer save_result()
     OpenGameRankMatch,  // show the game's own Rank Match (by data, never by presses); not on the Play page for now
     OpenLobby,          // open the lobby flow (lobby_flow.h) at entry `lobby` (Lobby::Entry order: Quick Match, Create Room,
@@ -290,6 +288,9 @@ struct Config {
     bool lobby_server = true;
     bool lobby_quick_in_base = false;
     bool lobby_launcher = true;   // the launcher started the game (it carries out the linked relaunch, LOBBY_REVIEW F9)
+    // The prerelease view (UX review A7): only Play and About; the tabs and settings that do nothing yet (Profile, Watch,
+    // Ghosts; Server, Relay, UDP port, UPnP, Input delay, the netcode label) are kept in code, out of view.
+    bool prerelease = false;
 };
 
 // ---- the view the renderer reads -------------------------------------------------------------------------------------------------
@@ -452,7 +453,7 @@ public:
         : hooks_(std::move(c.hooks)), soon_focusable_(c.soon_focusable), saved_(c.saved), work_(c.saved),
           profiles_(std::move(c.profiles)), bindings_(c.bindings), pads_(c.pads_connected), build_(std::move(c.build)),
           status_(std::move(c.server_status)), lobby_enhanced_(c.lobby_enhanced), lobby_server_(c.lobby_server),
-          lobby_quick_base_(c.lobby_quick_in_base), lobby_launcher_(c.lobby_launcher)
+          lobby_quick_base_(c.lobby_quick_in_base), lobby_launcher_(c.lobby_launcher), prerelease_(c.prerelease)
     {
         page_ = Page::Play;
         page_focus_.fill(ItemId::None);
@@ -465,9 +466,16 @@ public:
     View view() const;
 
     // ---- results and data from the caller --------------------------------------------------------------------------------------
-    // Windows Firewall (the caller's query): `due` = no rule lets the game receive match traffic yet (ask), `blocked` =
-    // a block rule names the game (Try anyway / Back at a lobby entry). Due while the hub is open: asked at once.
-    void set_firewall(bool due, bool blocked);
+    // Windows Firewall (the caller's query; owner 2026-12-04: always allow, minimal setup): `due` = no rule lets the game
+    // receive match traffic yet: the helper is asked for at once (AllowFirewall, no question of ours; Windows' UAC prompt
+    // is the only one); refused: once more at the next lobby entry that looks for a match, then quiet. `blocked` = a block
+    // rule names the game: Try anyway (focused) / Back at a lobby entry.
+    // asked_before: prompts already shown for this exe path in earlier processes (the caller keeps it on disk, BRANCH_REVIEW
+    // 1): at most kFirewallAsks in all, ever, per path. auto_ok = false (a return relaunch, the hub opened by itself): no
+    // prompt on open; a match-looking lobby entry may still ask while fewer than kFirewallAsks were shown.
+    Action set_firewall(bool due, bool blocked, int asked_before = 0, bool auto_ok = true);
+    static constexpr int kFirewallAsks = 2;
+    int firewall_asks() const { return fw_tries_; }   // prompts shown for this path, this one included (to keep on disk)
     void firewall_result(bool ok);
     bool firewall_due() const { return fw_due_; }
     void save_result(bool ok, const std::string& reason = {});
@@ -488,13 +496,17 @@ public:
     const std::array<std::string, kPads>& bindings() const { return bindings_; }
 
 private:
-    enum class Wait : uint8_t { None, Save, Profile, Firewall };
+    enum class Wait : uint8_t { None, Save, Profile };
     struct Item { ItemId id; Text label, desc; bool enabled, soon; Text value_id; std::string value; };
     struct Kb { bool open = false; KbPurpose purpose = KbPurpose::Name; KbPage page = KbPage::Letters; int row = 0, col = 0; std::string text; Text msg = Text::None; };
 
     static int idx(Page p) { return static_cast<int>(p); }
     static bool is_top(Page p) { return p == Page::Play || p == Page::Profile || p == Page::Watch || p == Page::Ghosts; }
-    bool tab_ok(Page p) const { return p == Page::Play || p == Page::Profile || p == Page::Settings || soon_focusable_; }
+    bool tab_ok(Page p) const
+    {
+        if (prerelease_) return p == Page::Play || p == Page::Settings;   // Settings shows as About
+        return p == Page::Play || p == Page::Profile || p == Page::Settings || soon_focusable_;
+    }
     bool focusable(const Item& it) const { return it.enabled || (it.soon && soon_focusable_); }
     bool pad_on(int pad) const { return (pads_ >> (pad - 1)) & 1; }
     std::string profile_name(const std::string& id) const
@@ -554,10 +566,11 @@ private:
     uint8_t pads_ = 1;
     std::string build_, status_;
     bool lobby_enhanced_ = true, lobby_server_ = true, lobby_quick_base_ = false, lobby_launcher_ = true;
+    bool prerelease_ = false;   // Config::prerelease
 
-    bool fw_due_ = false, fw_blocked_ = false, fw_asked_ = false;   // fw_asked_: the open-time question was asked
-    int fw_lobby_ = -1;                                               // the lobby entry waiting on a firewall dialog
-    bool ask_firewall_now();
+    bool fw_due_ = false, fw_blocked_ = false, fw_running_ = false;   // fw_running_: the helper (UAC prompt) is up
+    int fw_tries_ = 0;                                                // helper runs asked for (at most 2)
+    int fw_lobby_ = -1;                                               // the lobby entry behind the block message
     Action open_lobby(int entry);
     Page page_ = Page::Play;
     Page settings_ret_ = Page::Play, create_ret_ = Page::Profile, whos_ret_ = Page::Profile;
@@ -695,7 +708,6 @@ inline void Model::focus_vertical(int dir) { step_focus(dir * cols()); }
 inline std::vector<Text> Model::dialog_buttons() const
 {
     switch (dlg_) {
-    case Dialog::ConfirmFirewall: return {Text::BtnAllow, Text::BtnNotNow};
     case Dialog::FirewallBlocked: return {Text::BtnTryAnyway, Text::BtnBack};
     case Dialog::NotSaved: return {Text::BtnRetry, Text::BtnDiscard};
     case Dialog::RestoreDefaults: return {Text::BtnRestore, Text::BtnCancel};
@@ -707,7 +719,6 @@ inline std::vector<Text> Model::dialog_buttons() const
 inline Text Model::dialog_body() const
 {
     switch (dlg_) {
-    case Dialog::ConfirmFirewall: return Text::DlgFirewallBody;
     case Dialog::FirewallBlocked: return Text::DlgFwBlockedBody;
     case Dialog::NotSaved: return Text::DlgNotSavedBody;
     case Dialog::RestoreDefaults: return set_tab_ == SetTab::Netcode ? Text::DlgRestoreNetBody : Text::DlgRestoreConnBody;
@@ -728,15 +739,6 @@ inline Action Model::dialog_input(Input in)
     const int b = dlg_btn_;
     dlg_ = Dialog::None, dlg_detail_.clear();
     switch (d) {
-    case Dialog::ConfirmFirewall:
-        if (!cancel && b == 0) {   // Allow: one UAC prompt (the caller), then the lobby entry if one waits
-            wait_ = Wait::Firewall;
-            a.kind = ActionKind::AllowFirewall, a.lobby = fw_lobby_;
-        } else if (fw_lobby_ >= 0) {   // Not now: asked again at the next lobby entry; this one goes on
-            a.kind = ActionKind::OpenLobby, a.lobby = fw_lobby_;
-        }
-        fw_lobby_ = -1;
-        break;
     case Dialog::FirewallBlocked:
         if (!cancel && b == 0 && fw_lobby_ >= 0) a.kind = ActionKind::OpenLobby, a.lobby = fw_lobby_;   // Try anyway
         fw_lobby_ = -1;
@@ -759,7 +761,7 @@ inline void Model::enter_settings(SetTab t, Page ret, ItemId focus_item)
 {
     if (page_ != Page::Settings) { settings_ret_ = ret; work_ = saved_; }
     page_ = Page::Settings;
-    set_tab_ = t;
+    set_tab_ = prerelease_ ? SetTab::About : t;
     if (focus_item != ItemId::None) focus_ref() = focus_item;
 }
 
@@ -795,6 +797,7 @@ inline Action Model::settings_input(Input in, ItemId f)
     switch (in) {
     case Input::L1:
     case Input::R1: {
+        if (prerelease_) { page_ = Page::Play; return a; }   // two tabs: About -> Play
         const int n = static_cast<int>(SetTab::Count);
         set_tab_ = static_cast<SetTab>((static_cast<int>(set_tab_) + (in == Input::L1 ? n - 1 : 1)) % n);
         return a;
@@ -1061,37 +1064,39 @@ inline Action Model::input(Input in)
     return a;
 }
 
-// The open-time firewall question: once, when due, with nothing else on screen.
-inline bool Model::ask_firewall_now()
-{
-    if (!fw_due_ || fw_asked_ || dlg_ != Dialog::None || wait_ != Wait::None || kb_.open) return false;
-    fw_asked_ = true, fw_lobby_ = -1;
-    open_dialog(Dialog::ConfirmFirewall, 0);
-    return true;
-}
-
-// A lobby entry (a match is about to be looked for): a block rule gets its message (Back focused), a missing rule the
-// question again ("Not now" before); Recent Players needs neither.
+// A lobby entry (a match is about to be looked for): a block rule gets its message (Try anyway focused); a rule still
+// missing after one refused prompt gets the helper once more, beside the entry; Recent Players needs neither.
 inline Action Model::open_lobby(int entry)
 {
     Action a;
     const bool match = entry != static_cast<int>(ItemId::RecentPlayers) - static_cast<int>(ItemId::QuickMatch);
-    if (match && fw_blocked_) { fw_lobby_ = entry; open_dialog(Dialog::FirewallBlocked, 1); return a; }
-    if (match && fw_due_) { fw_asked_ = true, fw_lobby_ = entry; open_dialog(Dialog::ConfirmFirewall, 0); return a; }
-    a.kind = ActionKind::OpenLobby, a.lobby = entry;
+    if (match && fw_blocked_) { fw_lobby_ = entry; open_dialog(Dialog::FirewallBlocked, 0); return a; }
+    a.lobby = entry;
+    if (match && fw_due_ && !fw_running_ && fw_tries_ < kFirewallAsks) {
+        fw_tries_++, fw_running_ = true;
+        a.kind = ActionKind::AllowFirewall;
+        return a;
+    }
+    a.kind = ActionKind::OpenLobby;
     return a;
 }
 
-inline void Model::set_firewall(bool due, bool blocked)
+inline Action Model::set_firewall(bool due, bool blocked, int asked_before, bool auto_ok)
 {
+    Action a;
     fw_due_ = due && !blocked, fw_blocked_ = blocked;
-    ask_firewall_now();
+    fw_tries_ = std::max(fw_tries_, std::min(asked_before, kFirewallAsks));
+    if (fw_due_ && !fw_running_ && fw_tries_ == 0 && auto_ok) {   // the first time the hub opens: straight to the helper
+        fw_tries_++, fw_running_ = true;
+        a.kind = ActionKind::AllowFirewall, a.lobby = -1;
+    }
+    return a;
 }
 
 inline void Model::firewall_result(bool ok)
 {
-    if (wait_ != Wait::Firewall) return;
-    wait_ = Wait::None;
+    if (!fw_running_) return;
+    fw_running_ = false;
     if (ok) fw_due_ = false;
     else msg_ = Text::MsgFirewallNotChanged;
 }
@@ -1120,7 +1125,7 @@ inline View Model::view() const
     View v;
     v.page = page_;
     v.busy = wait_ != Wait::None;
-    v.message = v.busy ? Text::MsgWorking : msg_;
+    v.message = v.busy ? Text::MsgWorking : fw_running_ ? Text::MsgFirewallAsking : msg_;
     v.help = help_;
     v.cols = cols();
     switch (page_) {
@@ -1138,9 +1143,14 @@ inline View Model::view() const
     if (hub_tabs) {
         const std::pair<Page, Text> t[] = {{Page::Play, Text::TabPlay}, {Page::Profile, Text::TabProfile}, {Page::Watch, Text::TabWatch},
                                            {Page::Ghosts, Text::TabGhosts}, {Page::Settings, Text::TabSettings}};
-        for (const auto& [p, l] : t) v.tabs.push_back(TabView{l, tab_ok(p), p == page_});
+        for (const auto& [p, l] : t) {
+            if (prerelease_ && !tab_ok(p)) continue;   // out of view, not greyed
+            v.tabs.push_back(TabView{prerelease_ && p == Page::Settings ? Text::SetTabAbout : l, tab_ok(p), p == page_});
+        }
     }
-    if (page_ == Page::Settings) {
+    if (page_ == Page::Settings && prerelease_) {
+        v.title = Text::SetTabAbout, v.status = Text::None, v.help_text = kb_.open ? Text::HelpKeyboard : Text::HelpAbout;
+    } else if (page_ == Page::Settings) {
         const Text t[] = {Text::SetTabConnection, Text::SetTabNetcode, Text::SetTabProfile, Text::SetTabAbout};
         for (int k = 0; k < 4; k++) v.sub_tabs.push_back(TabView{t[k], true, k == static_cast<int>(set_tab_)});
     }
@@ -1157,7 +1167,6 @@ inline View Model::view() const
         v.dialog.body = dialog_body();
         v.dialog.detail = dlg_detail_;
         switch (dlg_) {
-        case Dialog::ConfirmFirewall: v.dialog.title = Text::DlgFirewallTitle; break;
         case Dialog::FirewallBlocked: v.dialog.title = Text::DlgFwBlockedTitle; break;
         case Dialog::NotSaved: v.dialog.title = Text::DlgNotSavedTitle; break;
         case Dialog::RestoreDefaults: v.dialog.title = Text::DlgRestoreTitle; break;

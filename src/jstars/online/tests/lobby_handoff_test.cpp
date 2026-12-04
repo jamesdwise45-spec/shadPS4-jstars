@@ -137,6 +137,31 @@ int main()
         CHECK(parse_handoff(handoff_json(ret), kLaunch, kNow, &rb).empty() && rb.rematch && rb.sid == kSid);
         renv = handoff_env(rb);
         CHECK(env_of(renv, kEnvLobbyRematch) == kSid && env_of(renv, kEnvSid).empty());
+        CHECK(env_of(renv, kEnvLobbyRematchHost).empty());   // the joiner's side
+        ret.host = true;   // the previous host makes the rematch room
+        CHECK(parse_handoff(handoff_json(ret), kLaunch, kNow, &rb).empty() && rb.rematch && rb.host);
+        CHECK(env_of(handoff_env(rb), kEnvLobbyRematchHost) == "1");
+        ret.host = false;
+        // BRANCH_REVIEW 5: Rematch only after the post-match menu; a mid-fight leave is "the other player left"
+        CHECK(normal_match_end(false, true, true, false, false));    // this side saw the post-match menu
+        CHECK(normal_match_end(false, true, false, true, true));     // the other's goodbye while on that menu
+        CHECK(!normal_match_end(false, true, false, true, false));   // the other left mid-fight
+        CHECK(!normal_match_end(false, false, false, true, true));   // no fight played
+        CHECK(!normal_match_end(true, true, true, false, true));     // this side left
+        // B2 / B8: a lobby player never gets join-code, port, input-delay or relay advice
+        {
+            const std::string fw = lobby_words("Could not reach the other player. Check the join code. Over the internet the host must "
+                                               "forward the UDP port in the code on their router.");
+            CHECK(fw.find("Windows Firewall") != std::string::npos && fw.find("join code") == std::string::npos &&
+                  fw.find("UDP") == std::string::npos);
+            CHECK(lobby_words("No route to the other player, not even through the relay server.") == fw);
+            CHECK(lobby_words("Ask for the newest code.") == fw);
+            CHECK(lobby_words("Input delay setting differs (theirs 2, yours 3). Set the same input delay on both PCs.") ==
+                  "The two games use different settings. Both players need the same release.");
+            CHECK(lobby_words("The other player is set to Enhanced mode and you are on Base. Both players need the same mode: "
+                              "change Mode in the launcher.").find("Enhanced mode") != std::string::npos);   // as is
+            CHECK(lobby_words("").empty());
+        }
         ret.sid = "nope";   // a rematch needs a real session id
         CHECK(parse_handoff(handoff_json(ret), kLaunch, kNow, &rb).empty() && !rb.rematch);
 

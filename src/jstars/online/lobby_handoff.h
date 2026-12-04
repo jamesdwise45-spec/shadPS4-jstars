@@ -42,6 +42,7 @@ inline constexpr const char* kEnvLobbyRoom = "JSTARS_LOBBY_ROOM";
 inline constexpr const char* kEnvLobbyOpen = "JSTARS_LOBBY_OPEN";
 inline constexpr const char* kEnvLobbyReason = "JSTARS_LOBBY_REASON";
 inline constexpr const char* kEnvLobbyRematch = "JSTARS_LOBBY_REMATCH";   // the sid of the session to rematch
+inline constexpr const char* kEnvLobbyRematchHost = "JSTARS_LOBBY_REMATCH_HOST";   // "1": this side hosted it (makes the room)
 inline constexpr const char* kEnvLaunchId = "JSTARS_LAUNCH_ID";
 inline constexpr const char* kEnvSessionDir = "JSTARS_SESSION_DIR";
 
@@ -57,7 +58,7 @@ struct Handoff {
     Mode mode = Mode::Base;
     std::string build;
     std::string reason;      // return: plain words ("" = the player left)
-    bool rematch = false;    // return: offer the same opponent again (sid names the session)
+    bool rematch = false;    // return: offer the same opponent again (sid names the session; host: this side hosted it)
 };
 
 inline bool is_hex(const std::string& s, size_t n)
@@ -96,6 +97,7 @@ inline std::string handoff_json(const Handoff& h)
         if (h.rematch && is_hex(h.sid, 32)) {
             j.set("rematch", Json::Value::boolean(true));
             j.set("sid", Json::Value::string(h.sid));
+            j.set("role", Json::Value::string(h.host ? "host" : "join"));
         }
     }
     return Json::dump(j) + "\n";
@@ -139,7 +141,7 @@ inline std::string parse_handoff(const std::string& text, const std::string& exp
     } else {
         h.reason = utf8_cut(j.get_str("reason"), 200);
         h.rematch = j.get_bool("rematch") && is_hex(j.get_str("sid"), 32);
-        if (h.rematch) h.sid = j.get_str("sid");
+        if (h.rematch) h.sid = j.get_str("sid"), h.host = j.get_str("role") == "host";
     }
     *out = h;
     return {};
@@ -173,6 +175,7 @@ inline std::vector<std::pair<std::string, std::string>> handoff_env(const Handof
     e.emplace_back(kEnvLobbyOpen, link ? std::string() : "1");
     e.emplace_back(kEnvLobbyReason, link ? std::string() : h.reason);
     e.emplace_back(kEnvLobbyRematch, (!link && h.rematch) ? h.sid : std::string());
+    e.emplace_back(kEnvLobbyRematchHost, (!link && h.rematch && h.host) ? "1" : std::string());
     e.emplace_back("JSTARS_MODE", mode_key(h.mode));
     e.emplace_back("JSTARS_HUB", "1");
     return e;
@@ -208,6 +211,29 @@ inline bool req_bye(const Handoff& link, Request* out, const std::string& reason
     if (!reason.empty() && reason.size() <= 32) b.set("reason", Json::Value::string(reason));
     *out = Request{"POST", "/v1/s/" + link.sid + "/" + (link.host ? "host" : "join") + "/bye", Json::dump(b)};
     return true;
+}
+
+// A linked match's normal end, from the post-match state only (BRANCH_REVIEW 5): a fight was played and this side saw the
+// post-match main menu, or the other side's goodbye came while this side is on that menu (both PCs reach it on the same
+// frame; one says goodbye first). This side leaving, or the other side leaving in the middle of a fight, is not one:
+// then the lobby says "The other player left the match." and offers no Rematch.
+inline bool normal_match_end(bool leaving, bool fight_seen, bool post_match_left, bool peer_left, bool on_menu)
+{
+    return !leaving && fight_seen && (post_match_left || (peer_left && on_menu));
+}
+
+// The words a lobby player sees after a linked match ended or failed (UX review B2, B8): no join-code, port-forwarding,
+// input-delay or relay advice (none of it is a lobby player's to act on, and this build has no relay); anything else as is.
+inline std::string lobby_words(const std::string& why)
+{
+    const auto has = [&why](const char* w) { return why.find(w) != std::string::npos; };
+    if (has("join code") || has("newest code") || has("forward") || has("UDP port") || has("shadps4.exe") || has("relay") ||
+        has("Could not reach the other player"))
+        return "Could not reach the other player. Check that both PCs allowed J-Stars through Windows Firewall, then start "
+               "again from the lobby.";
+    if (has("nput delay"))
+        return "The two games use different settings. Both players need the same release.";
+    return why;
 }
 
 // Back to the in-game lobby instead of a linked session (the launcher's own decision, e.g. the firewall dialog's Back):

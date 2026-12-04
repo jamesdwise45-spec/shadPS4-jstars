@@ -53,6 +53,9 @@ public:
     int64_t now_ms = 0;           // the tests' clock (ready-change limit)
     int calls = 0;
     bool down = false;          // every call: no answer (status 0)
+    bool lax_mode = false;      // a Worker that let other-mode rooms through (list, join, quick): the client's own guard
+    bool room_mode_in_errors = false;
+    bool rematch_peek = true;   // the requested POST /v1/rematch/peek route (false: an older Worker, not_found)   // "incompatible" answers name the room's mode ("room_mode"), as proposed
     std::vector<std::pair<int, std::string>> inject;   // the next calls get these answers (oldest first)
     struct Stub { std::string pid[2]; std::string room; };
     std::map<std::string, Stub> stubs;   // rematch stubs by sid (requested API, LOBBY_REVIEW F11)
@@ -74,6 +77,22 @@ public:
             return err(404, "not_found");
         }
         if (method == "POST" && path == "/v1/quick") return quick(j);
+        if (method == "POST" && path == "/v1/rematch/peek") {   // requested API (UX review A2); off: an older Worker
+            if (!rematch_peek) return err(404, "not_found");
+            auto st = stubs.find(j.get_str("sid"));
+            if (st == stubs.end()) return err(404, "not_found");
+            const std::string pid = j.get_str("pid");
+            if (pid != st->second.pid[0] && pid != st->second.pid[1]) return err(403, "bad_token");
+            std::string name;
+            if (!st->second.room.empty()) {
+                const Room& r = rooms[st->second.room];
+                for (int k = 0; k < 2; k++) if (r.slot[k] && r.slot[k]->pid != pid) name = r.slot[k]->name;
+            }
+            Value o = Value::object();
+            o.set("offered", Value::boolean(!name.empty()));
+            if (!name.empty()) o.set("name", Value::string(name));
+            return {200, JStars::Online::Json::dump(o)};
+        }
         if (method == "POST" && path == "/v1/rematch") {
             auto st = stubs.find(j.get_str("sid"));
             if (st == stubs.end()) return err(404, "not_found");
@@ -277,7 +296,7 @@ public:
         bool first = true;
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             Room& r = rooms[*it];
-            if (r.closed || r.privacy != "open" || r.state != "open" || r.mode != mode || r.build != build) continue;
+            if (r.closed || r.privacy != "open" || r.state != "open" || (!lax_mode && r.mode != mode) || r.build != build) continue;
             if (!first) out += ",";
             first = false;
             out += room_json(r, -1, true);
@@ -287,7 +306,11 @@ public:
 
     std::pair<int, std::string> join(Room& r, const Value& j, const std::string& token = {})
     {
-        if (r.mode != j.get_str("mode") || r.build != j.get_str("build")) return err(409, "incompatible");
+        if ((!lax_mode && r.mode != j.get_str("mode")) || r.build != j.get_str("build")) {
+            auto e = err(409, "incompatible");
+            if (room_mode_in_errors) e.second.insert(e.second.size() - 1, ",\"room_mode\":\"" + r.mode + "\"");
+            return e;
+        }
         if (r.slot[0] && r.slot[1]) return err(409, "room_full");
         const int s = r.slot[0] ? 1 : 0;
         if (r.slot[s ^ 1]) r.slot[s ^ 1]->ready = false;   // the other slot changed: its ready resets

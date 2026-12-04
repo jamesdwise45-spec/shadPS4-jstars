@@ -8,6 +8,7 @@
 // log lines carry no names. No game, no network.
 #include "../lobby_flow.h"
 #include "mock_worker.h"
+#include <cctype>
 #include <cstdio>
 #include <string>
 
@@ -203,7 +204,19 @@ int main()
         pump(en);
         type_code(en, code);
         press(en, In::Cross);
-        CHECK(en.flow.view().dialog && en.flow.view().dialog_text[0] == err_text(Err::Incompatible));
+        // (today's Worker does not say which: both causes, with the player's own mode)
+        CHECK(en.flow.view().dialog && en.flow.view().dialog_text[0] ==
+                                           "That room is on a different mode or release of the game. You are on Enhanced: both "
+                                           "players need the same mode (change Mode in the launcher) and the same release.");
+        CHECK(en.flow.screen() == Screen::JoinCode && !en.flow.in_room() && en.handoffs.empty());
+        press(en, In::Cross);
+        // a Worker that names the room's mode: both modes in one sentence
+        g_srv.room_mode_in_errors = true;
+        press(en, In::Options);
+        CHECK(en.flow.view().dialog && en.flow.view().dialog_text[0] ==
+                                           "This room is set to Base mode and you are on Enhanced. Both players need the same "
+                                           "mode: change Mode in the launcher.");
+        g_srv.room_mode_in_errors = false;
 
         // B leaves (confirm), A stays alone, its ready resets
         press(a, In::Cross);   // A ready
@@ -348,7 +361,7 @@ int main()
         Client r(rc);
         r.flow.open(Entry::Recent);
         pump(r);
-        CHECK(r.flow.screen() == Screen::Recent && r.flow.view().body.find("off") != std::string::npos);
+        CHECK(r.flow.screen() == Screen::Recent && r.flow.view().body.find("not kept in this build") != std::string::npos && r.flow.view().body.find("Settings") == std::string::npos);
         rc.recent_on = true;
         rc.recent = {RecentRow{"Zenitsu", "2 h ago", "Enhanced"}};
         Client r2(rc);
@@ -798,6 +811,180 @@ int main()
     // ---- 9. no text names the netcode technique (the "resim" word stays out of the UI too) ----
     for (Entry e : {Entry::QuickMatch, Entry::CreateRoom, Entry::RoomList, Entry::JoinCode, Entry::Recent}) {
         CHECK(std::string(entry_desc(e)).find("ollback") == std::string::npos);
+    }
+
+    // ---- a PC keyboard on Join by Code (UX review A9): typed and pasted codes, the host's code copied ----
+    {
+        Client h(cfg("9a9a00009a9a00009a9a00009a9aaaaa", "Yamato", Mode::Base)), j(cfg("9b9b00009b9b00009b9b00009b9bbbbb", "Carrot", Mode::Base));
+        h.flow.open(Entry::CreateRoom);
+        pump(h);
+        const std::string code = h.flow.room_code();
+        CHECK(code_valid(code) && h.flow.view().status.find("(copied)") == std::string::npos);
+        h.flow.code_copied();
+        CHECK(h.flow.view().status == "Code " + code + " (copied)   Base");
+        h.flow.type_code("ABC");   // not on the code page: ignored
+        j.flow.type_code("ABC");
+        CHECK(j.flow.screen() == Screen::Closed && j.flow.room_code().empty());
+        j.flow.open(Entry::JoinCode);
+        pump(j);
+        std::string lower = code;
+        for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        j.flow.type_code(" " + lower.substr(0, 3) + "-");   // as pasted: spaces, dash, lower case
+        CHECK(j.flow.view().code == code.substr(0, 3));
+        j.flow.type_code("u/");   // not code characters: dropped
+        CHECK(j.flow.view().code == code.substr(0, 3));
+        j.flow.code_backspace();
+        CHECK(j.flow.view().code == code.substr(0, 2));
+        j.flow.type_code(code.substr(2) + "ZZ");   // too long: the first 6 only, a note
+        CHECK(j.flow.view().code == code && j.flow.view().key_row == 4 && j.flow.view().key_col == 1);
+        CHECK(j.flow.view().help == "A code has 6 characters.");
+        press(j, In::Options);   // Enter
+        CHECK(j.flow.in_room() && j.flow.room().id == h.flow.room().id && j.flow.room_code() == code);
+        j.flow.type_code("1");   // in the room now: ignored
+        CHECK(j.flow.room().id == h.flow.room().id);
+    }
+
+    // ---- Rematch after a normal end (UX review A2 + the 2026-12-04 regression: each side made its own room) ----
+    {
+        // one finished session: P hosts, Q joins
+        const auto session = [](FlowConfig cp, FlowConfig cq, std::string& sid) {
+            Client p(cp), q(cq);
+            p.flow.open(Entry::CreateRoom);
+            pump(p);
+            press(p, In::Down);
+            press(p, In::Cross);   // code only
+            q.flow.open(Entry::JoinCode);
+            pump(q);
+            type_code(q, p.flow.room().code);
+            press(q, In::Cross);
+            press(p, In::Cross);
+            press(q, In::Cross);
+            advance({&p, &q}, 7000);
+            const bool ok = p.handoffs.size() == 1 && q.handoffs.size() == 1 && p.handoffs[0].host && !q.handoffs[0].host;
+            sid = ok ? p.handoffs[0].sid : std::string();
+            return ok;
+        };
+        FlowConfig cp = cfg("5656000056560000565600005656aaaa", "Ace"), cq = cfg("7878000078780000787800007878bbbb", "Sabo");
+        std::string sid;
+        CHECK(session(cp, cq, sid));
+        // both come back at once and both press Rematch in the same moment: one room, the previous host's
+        {
+            Client p(cp), q(cq);
+            p.flow.open_rematch_offer(sid, true);
+            q.flow.open_rematch_offer(sid, false);
+            pump(p), pump(q);
+            FlowView pv = p.flow.view(), qv = q.flow.view();
+            CHECK(p.flow.screen() == Screen::Rematch && pv.dialog && pv.dialog_title == "The online match ended");
+            CHECK(pv.buttons.size() == 2 && pv.buttons[0].label == "Rematch" && pv.buttons[0].focused && pv.buttons[1].label == "Back to the lobby");
+            press(q, In::Cross);   // the joiner first, by a hair
+            press(p, In::Cross);
+            CHECK(p.flow.in_room() && p.flow.room().you == 0);   // the host's room
+            advance({&p, &q}, 2500);
+            CHECK(q.flow.in_room() && q.flow.room().id == p.flow.room().id && q.flow.room().you == 1);
+            advance({&p, &q}, 12000);
+            CHECK(p.flow.room().players() == 2 && q.flow.room().players() == 2);
+            for (const auto& l : q.logs) CHECK(l.find("left") == std::string::npos || l.find("\"rematch") != std::string::npos);
+        }
+        // the host asks first: the joiner's offer turns into "<host> wants a rematch" with Accept, which joins at once
+        CHECK(session(cp, cq, sid));
+        {
+            Client p(cp), q(cq);
+            p.flow.open_rematch_offer(sid, true);
+            q.flow.open_rematch_offer(sid, false);
+            pump(p), pump(q);
+            press(p, In::Cross);
+            CHECK(p.flow.in_room());
+            advance({&q}, 3500);
+            FlowView qv = q.flow.view();
+            CHECK(qv.dialog_title == "Ace wants a rematch" && qv.buttons[0].label == "Accept" && qv.buttons[0].focused);
+            const int calls = g_srv.calls;
+            press(q, In::Cross);   // Accept: no wait
+            CHECK(g_srv.calls > calls && q.flow.in_room() && q.flow.room().id == p.flow.room().id);
+        }
+        // the joiner asks first (the host is slow): the joiner's room after its short wait, the host's offer turns to Accept
+        CHECK(session(cp, cq, sid));
+        {
+            Client p(cp), q(cq);
+            p.flow.open_rematch_offer(sid, true);
+            q.flow.open_rematch_offer(sid, false);
+            pump(p), pump(q);
+            press(q, In::Cross);
+            CHECK(!q.flow.in_room() && !q.flow.view().busy.empty());
+            advance({&p, &q}, 2000);
+            CHECK(q.flow.in_room() && q.flow.room().you == 0);
+            advance({&p}, 3500);
+            CHECK(p.flow.view().dialog_title == "Sabo wants a rematch");
+            press(p, In::Cross);
+            CHECK(p.flow.in_room() && p.flow.room().id == q.flow.room().id);
+        }
+        // Back to the lobby closes; an older Worker (no peek route) still offers Rematch, quietly
+        CHECK(session(cp, cq, sid));
+        {
+            g_srv.rematch_peek = false;
+            Client p(cp);
+            p.flow.open_rematch_offer(sid, true);
+            pump(p);
+            advance({&p}, 10000);
+            CHECK(p.flow.screen() == Screen::Rematch && p.flow.view().dialog_title == "The online match ended");
+            press(p, In::Right);
+            press(p, In::Cross);
+            CHECK(p.flow.screen() == Screen::Closed && p.closes == 1);
+            g_srv.rematch_peek = true;
+        }
+    }
+
+    // ---- mode mismatch (owner 2026-12-04: Base and Enhanced never play each other): caught in the lobby, before any relaunch
+    {
+        Client h(cfg("abab0000abab0000abab0000abab0000", "Robin")), j(cfg("cdcd0000cdcd0000cdcd0000cdcd0000", "Usopp", Mode::Base));
+        h.flow.open(Entry::CreateRoom);
+        pump(h);
+        press(h, In::Cross);   // Enhanced host: anyone can join
+        CHECK(h.flow.in_room() && h.flow.room().mode == Mode::Enhanced);
+        const std::string code = h.flow.room().code;
+        // Base joiner + Enhanced host, by code: refused right there, both modes named
+        g_srv.room_mode_in_errors = true;
+        j.flow.open(Entry::JoinCode);
+        pump(j);
+        type_code(j, code);
+        press(j, In::Cross);
+        CHECK(j.flow.view().dialog && j.flow.view().dialog_title == "Can't join" &&
+              j.flow.view().dialog_text[0] == "This room is set to Enhanced mode and you are on Base. Both players need the same "
+                                              "mode: change Mode in the launcher.");
+        CHECK(!j.flow.in_room() && j.handoffs.empty() && j.flow.screen() == Screen::JoinCode);
+        bool logged = false;
+        for (const auto& l : j.logs) logged = logged || (l.find("incompatible") != std::string::npos && l.find("Usopp") == std::string::npos);
+        CHECK(logged);
+        g_srv.room_mode_in_errors = false;
+        press(j, In::Cross);
+        // a Worker that lets it through anyway: the joiner leaves at once, no hand-off, the host stays alone
+        g_srv.lax_mode = true;
+        press(j, In::Options);
+        CHECK(j.flow.view().dialog && j.flow.view().dialog_text[0].find("set to Enhanced mode and you are on Base") != std::string::npos);
+        CHECK(!j.flow.in_room() && j.handoffs.empty() && j.flow.screen() == Screen::JoinCode);
+        advance({&h, &j}, 10000);
+        CHECK(h.flow.room().players() == 1 && h.handoffs.empty());
+        // Quick Match / the room list: Base cannot open them; an Enhanced list never shows another mode's room
+        Client k(cfg("efef0000efef0000efef0000efef0000", "Brook", Mode::Base));
+        k.flow.open(Entry::RoomList);
+        pump(k);
+        CHECK(k.flow.screen() == Screen::Closed);
+        Client l(cfg("3434000034340000343400003434bbbb", "Jinbe"));
+        l.flow.open(Entry::RoomList);
+        pump(l);
+        for (const auto& row : l.flow.view().rows) CHECK(row.value.find("Base") == std::string::npos);
+        g_srv.lax_mode = false;
+        // BRANCH_REVIEW 7: a room without "build" is kept (mode alone); another build or mode is dropped
+        Client nb(cfg("5a5a00005a5a00005a5a00005a5acccc", "Shanks"));
+        g_srv.inject.push_back({200, R"({"rooms":[)"
+                                     R"({"id":"r1","name":"NoBuild","mode":"enhanced","privacy":"open","state":"open","slots":[{"name":"X"},null]},)"
+                                     R"({"id":"r2","name":"OtherBuild","mode":"enhanced","build":"b9","privacy":"open","state":"open","slots":[{"name":"Y"},null]},)"
+                                     R"({"id":"r3","name":"BaseRoom","mode":"base","build":"b1","privacy":"open","state":"open","slots":[{"name":"Z"},null]},)"
+                                     R"({"id":"r4","name":"SameBuild","mode":"enhanced","build":"b1","privacy":"open","state":"open","slots":[{"name":"W"},null]}]})"});
+        nb.flow.open(Entry::RoomList);
+        pump(nb);
+        const FlowView nv = nb.flow.view();
+        CHECK(nv.rows.size() == 2 && nv.rows[0].label == "NoBuild" && nv.rows[1].label == "SameBuild");
+        g_srv.inject.clear();
     }
 
     std::printf("lobby_flow_test: %d checks, %d failed\n", checks, fails);
