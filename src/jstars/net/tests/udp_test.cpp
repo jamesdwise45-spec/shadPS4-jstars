@@ -16,6 +16,7 @@
 
 #include "jstars/net/join_code.h"
 #include "jstars/net/udp_transport.h"
+#include "jstars/netcore/protocol.h"
 #include "jstars/netcore/tests/check.h"
 #include "pair.h"
 
@@ -93,11 +94,39 @@ void TransportUnit() {
     CHECK(b.Stats().dropped_oversize == 1, "send of a too-big datagram refused");
     b.Send(5, msg);
     CHECK(b.Stats().dropped_no_slot == 1, "send to an empty slot dropped");
+    CHECK(b.Stats().largest_sent == 1200 && b.Stats().over_vpn_size == 0,
+          "largest datagram counted (%llu), 1200 is still VPN-safe", (unsigned long long)b.Stats().largest_sent);
+    CHECK(Net::kVpnSafeDatagram == 1200 && Netcore::Proto::kMaxPacket <= Net::kVpnSafeDatagram,
+          "netcore packets stay VPN-safe");
     CHECK(a.Receive(from, buf, sizeof buf) < 0, "nothing else pending");
     CHECK(std::strcmp(Net::UdpTransport::SlotName(0), "peer0") == 0 &&
               std::strcmp(Net::UdpTransport::SlotName(1), "peer1") == 0 &&
               std::strcmp(Net::UdpTransport::SlotName(1003), "unknown") == 0,
           "slot names");
+
+    // online with a bind address: only that adapter (here loopback, so no firewall prompt); reachable on it
+    {
+        Net::UdpConfig oc;
+        oc.port = 0;
+        oc.online = true;
+        oc.has_bind = true;
+        oc.bind = Net::NetAddress::Loopback4(0);
+        Net::UdpTransport o;
+        CHECK(o.Open(oc, &err), "open online with a bind address: %s", err.c_str());
+        Net::UdpTransport s;
+        Net::UdpConfig sc;
+        sc.port = 0;
+        CHECK(s.Open(sc, &err), "open sender");
+        s.SetPeer(0, Net::NetAddress::Loopback4(o.BoundPort()));
+        s.Send(0, msg);
+        n = -1;
+        for (int i = 0; i < 2000 && n < 0; ++i) {
+            n = o.Receive(from, buf, sizeof buf);
+            if (n < 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(n == 5, "bound adapter receives (%d)", n);
+    }
 
     // a peer that is gone (ICMP port unreachable) must not break receiving
     Net::UdpTransport c;

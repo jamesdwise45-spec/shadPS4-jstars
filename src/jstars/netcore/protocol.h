@@ -17,7 +17,10 @@
 namespace JStars::Netcore::Proto {
 
 inline constexpr uint16_t kMagic = 0x4E4A; // bytes 'J','N'
-inline constexpr size_t kMaxPacket = 1400;
+// 1200: below the 1280-byte MTU of WireGuard tunnels (Tailscale) with the IP/UDP headers, so no datagram is
+// fragmented on the VPN route the tester notes recommend. Encoders fit everything into this (EncodeGame cuts the
+// input blocks first).
+inline constexpr size_t kMaxPacket = 1200;
 inline constexpr size_t kHeaderSize = 9;
 inline constexpr int kMaxBlockFrames = 64;
 inline constexpr int kMaxBlocks = 8;

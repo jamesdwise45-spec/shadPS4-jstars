@@ -25,6 +25,7 @@ namespace JStars::Net {
 inline constexpr uint8_t kNetVersion = 1;    // this layer's packet format
 inline constexpr uint16_t kNetMagic = 0x484A; // bytes 'J','H'
 inline constexpr size_t kMaxBuildLabel = 31;
+inline constexpr size_t kMaxConfigText = 255;
 
 enum class Role : uint8_t { Host = 0, Join = 1 };
 
@@ -36,6 +37,9 @@ struct HandshakeInfo {
     uint32_t game_version = 0;          // 102 = v1.02
     std::array<uint8_t, 32> eboot_sha256{};
     uint64_t config_digest = 0;         // settings that change the simulation
+    // The same settings as "key=value" words separated by spaces (netplay_profile.h ConfigText), so a refusal can name
+    // the one that differs. Optional trailing field of the Hello (<= kMaxConfigText printable ASCII); "" = not sent.
+    std::string config_text;
     uint64_t determinism_digest = 0;    // DeterminismDigest(...)
     uint32_t mxcsr = 0;                 // ReadMxcsr() on the gameplay thread
     uint8_t input_delay = 2;            // starting input delay, frames
@@ -70,6 +74,8 @@ Verdict Compare(const HandshakeInfo& local, const HandshakeInfo& remote);
 std::string RefusalText(Refusal r, const HandshakeInfo& local, const HandshakeInfo& remote);
 // Text for refusals known without the other side's details (Timeout, Session, NetVersion with only their version byte).
 std::string RefusalText(Refusal r, uint8_t their_net_version = 0);
+// The first setting that differs between two config texts, in plain words ("" when none can be named).
+std::string ConfigDifferenceText(const std::string& local_text, const std::string& remote_text);
 
 // ---- CPU math digest ----
 // in: 4 floats; out: the reciprocal and reciprocal-square-root approximations of each, exactly as the game computes them.

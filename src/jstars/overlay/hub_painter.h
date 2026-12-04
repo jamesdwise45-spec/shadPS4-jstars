@@ -80,6 +80,8 @@ void SetNetplay(const NetplayView& view);
 void SetStatus(const StatusLine& status);
 /// True while the status line is set to show (the overlay keeps drawing for it).
 bool StatusVisible();
+/// A copy of the status line as set (for a plain fallback when the art is missing).
+StatusLine CurrentStatus();
 /// True when a netplay screen is set.
 bool NetplayActive();
 /// Paints the current netplay screen over the whole screen.
