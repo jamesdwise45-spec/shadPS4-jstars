@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <deque>
 #include <string>
 
@@ -8,6 +9,7 @@
 
 #include "common/logging/log.h"
 #include "imgui/imgui_layer.h"
+#include "jstars/net/netplay_profile.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_bridge.h"
 #include "jstars/overlay/hub_controller.h"
@@ -32,6 +34,28 @@ private:
 
 HubLayer g_layer;
 
+// Netplay status / end line without the game's art (art folder missing): plain text, top right.
+void PaintPlainStatus() {
+    const HubPainter::StatusLine st = HubPainter::CurrentStatus();
+    if (!st.show) {
+        return;
+    }
+    std::string text = st.sync;
+    if (st.ping_ms >= 0) {
+        text += "  -  " + std::to_string(st.ping_ms) + " ms";
+    }
+    if (st.delay_frames >= 0) {
+        text += "  -  delay " + std::to_string(st.delay_frames);
+    }
+    auto& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const ImVec2 sz = ImGui::CalcTextSize(text.c_str());
+    const ImVec2 at(io.DisplaySize.x - sz.x - 24.0f, 16.0f);
+    dl->AddRectFilled(ImVec2(at.x - 10.0f, at.y - 6.0f), ImVec2(at.x + sz.x + 10.0f, at.y + sz.y + 6.0f),
+                      IM_COL32(0, 0, 0, 190), 4.0f);
+    dl->AddText(at, st.warn ? IM_COL32(255, 200, 60, 255) : IM_COL32(255, 255, 255, 255), text.c_str());
+}
+
 void HubLayer::Draw() {
     const bool open = Bridge::IsOpen();
     if (open != was_open_) {
@@ -45,7 +69,11 @@ void HubLayer::Draw() {
         // the in-match status line (tester builds), in the game's own art
         if (HubPainter::StatusVisible()) {
             Art::Load();
-            HubPainter::PaintStatus(ImGui::GetTime());
+            if (HubPainter::Ready()) {
+                HubPainter::PaintStatus(ImGui::GetTime());
+            } else {
+                PaintPlainStatus(); // the art folder is not built: the line must still be seen
+            }
         }
         return;
     }
@@ -149,7 +177,9 @@ void HubLayer::Draw() {
 } // namespace
 
 void Register() {
-    if (Bridge::Enabled()) {
+    // Netplay also needs the layer (status and end line), with or without the hub.
+    // (The variable only: GameLink::Enabled() would parse the netplay options here, on the render thread.)
+    if (Bridge::Enabled() || Net::Profile::NetplayRole(std::getenv("JSTARS_NETPLAY"))) {
         ImGui::Layer::AddLayer(&g_layer);
     }
 }

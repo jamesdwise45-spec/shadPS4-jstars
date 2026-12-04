@@ -706,10 +706,13 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/voice_agree.cpp
             src/jstars/net/voice_agree.h
             src/jstars/voice_hook.cpp
+            src/jstars/net/fightstate_v102.h
             src/jstars/net/fixed_layout.cpp
             src/jstars/net/fixed_layout.h
             src/jstars/net/game_link.cpp
             src/jstars/net/game_link.h
+            src/jstars/net/glue/match_glue.cpp
+            src/jstars/net/glue/match_glue.h
             src/jstars/net/handshake.cpp
             src/jstars/net/handshake.h
             src/jstars/net/host_effects.cpp
@@ -721,8 +724,12 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/load_hooks.h
             src/jstars/net/load_sync.cpp
             src/jstars/net/load_sync.h
+            src/jstars/net/match_files.cpp
+            src/jstars/net/match_files.h
             src/jstars/net/media_gate.cpp
             src/jstars/net/media_gate.h
+            src/jstars/net/netplay_profile.cpp
+            src/jstars/net/netplay_profile.h
             src/jstars/net/state_sync.cpp
             src/jstars/net/state_sync.h
             src/jstars/net/udp_transport.cpp

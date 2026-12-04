@@ -41,6 +41,9 @@
 #include "jstars/net/host_loop.h"
 #include "jstars/net/join_code.h"
 #include "jstars/net/load_sync.h"
+#include "jstars/net/glue/match_glue.h"
+#include "jstars/net/match_files.h"
+#include "jstars/net/netplay_profile.h"
 #include "jstars/net/state_sync.h"
 #include "jstars/net/udp_transport.h"
 #include "jstars/mode/mode.h"
@@ -84,13 +87,21 @@ struct Options {
     int audio_pass = 2;        // JSTARS_NETPLAY_DET_AUDIO_PASS: CRI server passes per boundary (0, 1 after, 2 both)
     bool audio_all = false;    // JSTARS_NETPLAY_DET_AUDIO_ADVANCE=all: every boundary is a game frame of audio
     u32 audio_latency = 2400;  // JSTARS_NETPLAY_DET_AUDIO_LATENCY_MS (default 50) in 48 kHz frames
+    // Tester build (netplay_profile.h; the launcher's settings).
+    bool host_ip_given = false;  // JSTARS_NETPLAY_HOST_IP was set (online hosting needs it)
+    bool has_bind = false;       // JSTARS_NETPLAY_BIND_IP: listen on this adapter only (online)
+    NetAddress bind_ip{};
+    u64 session_nonce = 0;       // JSTARS_NETPLAY_SESSION=<16 hex>: the launcher's nonce (host), 0 = random
+    int end_exit_s = 0;          // JSTARS_NETPLAY_END_EXIT_S: close the game this long after the match ended
+    bool tester = false;         // JSTARS_NETPLAY_PROFILE=tester: in-match status line
 };
 
 enum class Phase { Setup, Linked, Ended, Off };
 
 struct State {
     Options opt;
-    Phase phase = Phase::Setup;
+    // Read by the main thread at exit (OnExit) while the game thread moves it on.
+    std::atomic<Phase> phase{Phase::Setup};
     UdpTransport udp;
     std::unique_ptr<HostLoop> loop;
     Netcore::InputFrame current{}; // inputs of the frame being simulated
@@ -132,7 +143,22 @@ struct State {
     s64 load_gate_frame = -1;   // the frame the load gate ran for last (it already ran a CRI server pass)
     u64 audio_timeout_logs = 0;
     u64 audio_first_logged = 0;
+    // Session files (match_files.h) and the on-screen line.
+    // rec is fed from the game thread and written by whichever thread ends the match first (game thread at the end of
+    // the match, main thread when the window is closed); rec_mutex covers every use after Begin (taken after
+    // loop_mutex when both are held). files_gate: one writer, and the exit path waits for it.
+    MatchFiles::Recorder rec;
+    std::mutex rec_mutex;
+    MatchFiles::WriteGate files_gate;
+    // Set (release) once `loop` exists; the main thread checks it (acquire) before touching loop or rec at exit.
+    std::atomic<bool> loop_ready{false};
+    std::string fightstate_label;
+    s64 last_overlay_us = 0;
+    bool eboot_note_logged = false;
 };
+
+// How long the exit path waits for a session-file writer busy on the game thread.
+constexpr auto kExitFilesWait = std::chrono::milliseconds(2000);
 
 thread_local bool tl_boundary = false;
 thread_local int tl_player = -1;
@@ -151,6 +177,30 @@ bool ParseIp(const std::string& text, NetAddress& out) {
     }
     out = NetAddress::V4(u8(a), u8(b), u8(c), u8(d), 0);
     return true;
+}
+
+// The launcher's switches (tester build): bind address, session nonce, close after the end, profile.
+void ParseTesterOptions(Options& o) {
+    if (const char* v = std::getenv("JSTARS_NETPLAY_BIND_IP"); v != nullptr && *v != '\0') {
+        if (ParseIp(v, o.bind_ip)) {
+            o.has_bind = true;
+        } else {
+            LOG_ERROR(Lib_Pad, "jstars netplay: JSTARS_NETPLAY_BIND_IP is not an IPv4 address");
+        }
+    }
+    if (const char* v = std::getenv("JSTARS_NETPLAY_SESSION"); v != nullptr && *v != '\0') {
+        char* end = nullptr;
+        const u64 n = std::strtoull(v, &end, 16);
+        if (end != v && *end == '\0' && n != 0) {
+            o.session_nonce = n;
+        } else {
+            LOG_ERROR(Lib_Pad, "jstars netplay: JSTARS_NETPLAY_SESSION must be 1-16 hex digits (not zero)");
+        }
+    }
+    if (const char* v = std::getenv("JSTARS_NETPLAY_END_EXIT_S"); v != nullptr && *v != '\0') {
+        o.end_exit_s = std::clamp(static_cast<int>(std::strtol(v, nullptr, 10)), 0, 600);
+    }
+    o.tester = Profile::TesterActive([](const char* n) -> const char* { return std::getenv(n); });
 }
 
 Options ParseOptions() {
@@ -180,11 +230,14 @@ Options ParseOptions() {
     if (const char* on = std::getenv("JSTARS_NETPLAY_ONLINE"); on != nullptr && on[0] == '1') {
         o.online = true;
     }
-    if (const char* ip = std::getenv("JSTARS_NETPLAY_HOST_IP"); ip != nullptr) {
+    if (const char* ip = std::getenv("JSTARS_NETPLAY_HOST_IP"); ip != nullptr && *ip != '\0') {
         if (!ParseIp(ip, o.host_ip)) {
             LOG_ERROR(Lib_Pad, "jstars netplay: JSTARS_NETPLAY_HOST_IP is not an IPv4 address");
+        } else {
+            o.host_ip_given = true;
         }
     }
+    ParseTesterOptions(o);
     const char* f = std::getenv("JSTARS_NETPLAY_CODE_FILE");
     o.code_file = f != nullptr ? f : "user/jstars/join_code.txt";
     if (const char* w = std::getenv("JSTARS_NETPLAY_WINDOW"); w != nullptr) {
@@ -454,14 +507,247 @@ u64 BuildId() {
     return h;
 }
 
+// ---- tester build: handshake facts, session files, on-screen line (netplay_profile.h, match_files.h) ----
+
+const char* Env(const char* n) {
+    return std::getenv(n);
+}
+
+void SetStatus(State& s, std::string text);
+
+// Online hosting must put a reachable address in the join code: never loopback by default.
+bool HostAddressOk(State& s) {
+    if (s.opt.role != Role::Host || !s.opt.online) {
+        return true;
+    }
+    if (!s.opt.host_ip_given && !s.opt.has_bind) {
+        LOG_ERROR(Lib_Pad, "jstars netplay: hosting online needs this PC's address for the join code "
+                           "(JSTARS_NETPLAY_HOST_IP); not hosting with 127.0.0.1");
+        SetStatus(s, "Hosting needs this PC's network address. Choose it on the Host page and try again.");
+        return false;
+    }
+    const NetAddress& a = s.opt.host_ip_given ? s.opt.host_ip : s.opt.bind_ip;
+    if (!a.v6 && a.ip[0] == 127) {
+        LOG_WARNING(Lib_Pad, "jstars netplay: the join code holds a loopback address: only a copy on this PC can join");
+    }
+    return true;
+}
+
+// Build label, eboot hash, region-list version and the config text/digest of this PC.
+void FillMatchInfo(State& s, HandshakeInfo& info, HostLoopConfig& lc) {
+    info.build_label = Glue::BuildLabel();
+    const s64 t0 = NowUs();
+    if (Glue::EbootSha256(info.eboot_sha256)) {
+        LOG_INFO(Lib_Pad, "jstars netplay: game file hash computed in {} ms (compared with the other PC, not logged)",
+                 (NowUs() - t0) / 1000);
+    } else {
+        info.eboot_sha256 = kEbootUnknown; // sent as "unknown": the other PC skips the game file check
+        LOG_WARNING(Lib_Pad, "jstars netplay: could not hash this PC's eboot.bin; sending 'unknown', so the game file "
+                             "check is skipped for this match");
+    }
+    s.fightstate_label = "none";
+    if (s.opt.window > 0) {
+        const char* fsv = Env("JSTARS_FIGHTSTATE");
+        std::string text, label, err;
+        if (Profile::LoadFightStateList(fsv != nullptr ? fsv : "", text, label, err)) {
+            s.fightstate_label = label;
+            lc.region_list_hash = Profile::Fnv64(text);
+        } else {
+            LOG_ERROR(Lib_Pad, "jstars netplay: fight-state list: {}", err);
+        }
+    }
+    const JStars::Mode::Mode mode = JStars::Mode::Current();
+    info.config_text = Profile::ConfigText(&Env, JStars::Mode::Key(mode), info.build_label, s.fightstate_label);
+    info.config_digest = JStars::Mode::FoldConfigDigest(Profile::Fnv64(info.config_text), mode);
+    LOG_INFO(Lib_Pad, "jstars netplay: match settings: {}", info.config_text);
+}
+
+void BeginMatchFiles(State& s, const HandshakeInfo& info) {
+    MatchFiles::Facts f;
+    f.side = s.opt.role == Role::Host ? "host" : "join";
+    f.session_id = info.session_nonce;
+    f.build = info.build_label;
+    f.mode = JStars::Mode::Key(JStars::Mode::Current());
+    f.config_text = info.config_text;
+    f.window = s.opt.window;
+    f.players = 2;
+    std::lock_guard lk(s.rec_mutex);
+    s.rec.Begin(f);
+}
+
+// Once, when the match runs: say so in the log when the game file check was skipped because a PC sent "unknown".
+// Called with loop_mutex held.
+void LogEbootCheck(State& s) {
+    if (s.eboot_note_logged || !s.loop) {
+        return;
+    }
+    s.eboot_note_logged = true;
+    const Handshake& hs = s.loop->GetHandshake();
+    const bool mine = EbootKnown(hs.Local().eboot_sha256);
+    const bool theirs = hs.HaveRemote() && EbootKnown(hs.Remote().eboot_sha256);
+    if (!mine || !theirs) {
+        LOG_WARNING(Lib_Pad, "jstars netplay: game file check skipped: the eboot hash is unknown on {}",
+                    !mine && !theirs ? "both PCs" : !mine ? "this PC" : "the other PC");
+    }
+}
+
+// After every Run: the newly confirmed inputs and finalized checksums into the recorder, and the status line.
+void RecordFrames(State& s) {
+    HostLoopStatus st;
+    {
+        std::lock_guard lk(s.loop_mutex);
+        const Netcore::Session* ses = s.loop ? s.loop->GetSession() : nullptr;
+        if (ses == nullptr) {
+            return;
+        }
+        LogEbootCheck(s);
+        if (s.files_gate.Claimed()) {
+            return; // files already being written: nothing more goes in
+        }
+        std::lock_guard rk(s.rec_mutex);
+        if (!s.rec.Begun() || s.files_gate.Claimed()) {
+            return; // not begun, or claimed by the other thread meanwhile
+        }
+        const Netcore::Frame conf = ses->ConfirmedFrame();
+        for (Netcore::Frame f = std::max<Netcore::Frame>(s.rec.LastInput() + 1, conf - 64); f <= conf; ++f) {
+            Netcore::InputFrame in{};
+            if (!ses->ConfirmedInput(f, 0, in[0]) || !ses->ConfirmedInput(f, 1, in[1])) {
+                break;
+            }
+            s.rec.Input(f, in);
+        }
+        std::vector<std::pair<Netcore::Frame, u64>> cs;
+        ses->FinalizedChecksums(s.rec.LastChecksum() + 1, cs);
+        for (const auto& [f, v] : cs) {
+            s.rec.Checksum(f, v, nullptr, 0);
+        }
+        st = s.loop->Status();
+    }
+    const s64 now = NowUs();
+    if (s.opt.tester && st.running && now - s.last_overlay_us > 500'000) {
+        s.last_overlay_us = now;
+        Glue::ShowLinkStatus(static_cast<int>(st.ping_ms + 0.5), st.delay, st.interrupted);
+    }
+}
+
+// The short line shown when the match is over.
+std::string EndLine(const EndInfo& e) {
+    switch (e.kind) {
+    case EndKind::Desync:
+        return "Match stopped: the two games went out of sync";
+    case EndKind::PeerLeft:
+        return "The other player left the match";
+    case EndKind::ConnectionLost:
+        return "Connection lost: match stopped";
+    case EndKind::LocalQuit:
+        return "You left the match";
+    default:
+        return e.message.empty() ? std::string("The online match ended") : e.message;
+    }
+}
+
+// Once per process: the session files (netplay.json, report, checksums.csv, inputs.bin, handshake.log). Game thread
+// (match end) or main thread (window closed), whichever comes first; the other returns at once (OnExit then waits).
+void EndMatchFiles(State& s, const EndInfo& e) {
+    if (!s.loop_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    {
+        std::lock_guard rk(s.rec_mutex);
+        if (!s.rec.Begun()) {
+            return;
+        }
+    }
+    if (!s.files_gate.Claim()) {
+        return;
+    }
+    struct DoneOnExit {
+        MatchFiles::WriteGate& g;
+        ~DoneOnExit() {
+            g.Done();
+        }
+    } done{s.files_gate};
+    {
+        std::lock_guard lk(s.loop_mutex);
+        std::lock_guard rk(s.rec_mutex);
+        const Handshake& hs = s.loop->GetHandshake();
+        s.rec.Handshake(hs.Local(), hs.HaveRemote() ? &hs.Remote() : nullptr,
+                        e.kind == EndKind::Refused || e.kind == EndKind::Timeout ? e.message : std::string());
+        const auto& u = s.udp.Stats();
+        s.rec.Total("largest_datagram_bytes", std::to_string(u.largest_sent));
+        s.rec.Total("datagrams_over_1200", std::to_string(u.over_vpn_size));
+        s.rec.Total("datagrams_sent", std::to_string(u.sent));
+        s.rec.Total("datagrams_received", std::to_string(u.received));
+        if (const Netcore::Session* ses = s.loop->GetSession(); ses != nullptr) {
+            const auto& st = ses->Stats();
+            s.rec.Total("frames", std::to_string(st.frames));
+            s.rec.Total("resims", std::to_string(st.resims));
+            s.rec.Total("max_resim_depth", std::to_string(st.max_resim_depth));
+            s.rec.Total("mispredicted_inputs", std::to_string(st.mispredicted_inputs));
+            s.rec.Total("checkpoints_agreed", std::to_string(st.checkpoints_agreed));
+            s.rec.Total("input_delay", std::to_string(ses->InputDelay()));
+        }
+    }
+    MatchFiles::EndFacts ef;
+    ef.kind = e.kind == EndKind::None ? std::string() : EndKindName(e.kind);
+    ef.message = e.message;
+    ef.frame = e.frame;
+    ef.by_peer = e.by_peer;
+    ef.part = e.region;
+    if (e.region >= 0 && s.opt.window > 0) {
+        ef.part_names = Resim::Rewind::FightPartNames(e.region, Netcore::kMaxRegions);
+    }
+    ef.local_value = e.local_value;
+    ef.remote_value = e.remote_value;
+    std::string err, names;
+    bool ok;
+    {
+        std::lock_guard rk(s.rec_mutex);
+        const std::string dir = MatchFiles::SessionDir(Env("JSTARS_SESSION_DIR"), Glue::UserDir(),
+                                                       Glue::LocalStamp(), s.rec.GetFacts().side);
+        ok = s.rec.Write(dir, ef, &err);
+        for (const auto& n : s.rec.WrittenFiles()) {
+            names += (names.empty() ? "" : ", ") + n;
+        }
+    }
+    if (ok) {
+        LOG_INFO(Lib_Pad, "jstars netplay: match files written to the session folder: {}", names);
+    } else {
+        LOG_WARNING(Lib_Pad, "jstars netplay: match files: {}", err);
+    }
+}
+
 // Opens the socket and starts the handshake (game thread, first boundary).
+bool SetupLink(State& s);
+
+// Setup, and when it fails: the reason on screen and (tester build) the game closes after a while.
 bool Setup(State& s) {
+    if (SetupLink(s)) {
+        return true;
+    }
+    std::string why;
+    {
+        std::lock_guard lk(s.status_mutex);
+        why = s.status;
+    }
+    Glue::ShowEnd(why.empty() ? std::string("The online match could not start (see the log)") : why, true);
+    Glue::CloseGameAfter(s.opt.end_exit_s);
+    return false;
+}
+
+bool SetupLink(State& s) {
     std::string err;
     UdpConfig cfg;
     cfg.port = s.opt.role == Role::Host ? s.opt.port : 0;
     cfg.online = s.opt.online;
+    cfg.has_bind = s.opt.has_bind;
+    cfg.bind = s.opt.bind_ip;
+    if (!HostAddressOk(s)) {
+        return false;
+    }
     if (!s.udp.Open(cfg, &err)) {
         LOG_ERROR(Lib_Pad, "jstars netplay: could not open the network port: {}", err);
+        SetStatus(s, err);
         return false;
     }
     if (s.opt.test_lag_us > 0 || s.opt.test_loss_pct > 0) {
@@ -480,18 +766,17 @@ bool Setup(State& s) {
     info.role = s.opt.role;
     info.core_protocol = Netcore::kProtocolVersion;
     info.build_id = BuildId();
-    info.build_label = std::string(Common::g_scm_rev).substr(0, 8);
     info.game_version = 102;
     info.determinism_digest = DeterminismDigest(&Core::AmdReciprocalEstimate);
     info.mxcsr = ReadMxcsr();
     info.input_delay = s.opt.window > 0 ? 1 : 2;
-    info.config_digest = JStars::Mode::FoldConfigDigest(info.config_digest, JStars::Mode::Current());
-
     HostLoopConfig lc;
+    FillMatchInfo(s, info, lc);
     if (s.opt.role == Role::Host) {
-        info.session_nonce = Random64();
+        info.session_nonce = s.opt.session_nonce != 0 ? s.opt.session_nonce : Random64();
         JoinInfo ji;
-        ji.host = s.opt.host_ip;
+        // The address the joiner dials: JSTARS_NETPLAY_HOST_IP (the launcher's pick), else the bound adapter.
+        ji.host = !s.opt.host_ip_given && s.opt.has_bind ? s.opt.bind_ip : s.opt.host_ip;
         ji.host.port = s.udp.BoundPort();
         ji.nonce = info.session_nonce;
         const std::string code = EncodeJoinCode(ji);
@@ -507,6 +792,7 @@ bool Setup(State& s) {
         const JoinCodeError e = DecodeJoinCode(s.opt.code, ji);
         if (e != JoinCodeError::Ok) {
             LOG_ERROR(Lib_Pad, "jstars netplay: {}", JoinCodeErrorText(e));
+            SetStatus(s, JoinCodeErrorText(e));
             return false;
         }
         info.session_nonce = ji.nonce;
@@ -515,6 +801,7 @@ bool Setup(State& s) {
         LOG_INFO(Lib_Pad, "jstars netplay: joining");
     }
     lc.info = info;
+    BeginMatchFiles(s, info);
     lc.process_nonce = Random64();
     lc.max_prediction = s.opt.window; // 0 = delay-based
     if (s.opt.window > 0) {
@@ -581,10 +868,14 @@ bool Setup(State& s) {
     }
     // Sync check: needs the fight-state region list; until then only the inputs are compared.
     lc.disconnect_ms = 8000; // the other copy may be busy loading for a few seconds
-    s.loop = std::make_unique<HostLoop>(lc, s.udp, std::move(hooks));
-    if (s.pred_limit >= 0) {
-        s.loop->SetPredictionLimit(s.pred_limit);
+    {
+        std::lock_guard lk(s.loop_mutex);
+        s.loop = std::make_unique<HostLoop>(lc, s.udp, std::move(hooks));
+        if (s.pred_limit >= 0) {
+            s.loop->SetPredictionLimit(s.pred_limit);
+        }
     }
+    s.loop_ready.store(true, std::memory_order_release);
     // Keeps answering the other PC while this game is not reading the pad (loading, saving),
     // so a long load is not mistaken for a lost connection.
     s.keepalive = std::thread([&s] {
@@ -753,8 +1044,14 @@ void Finish(State& s) {
         LOG_INFO(Lib_Pad, "jstars netplay: divergence finder: {} frames hashed ({} MiB read)",
                  s.diverge->FramesWritten(), s.diverge->BytesHashed() >> 20);
     }
+    LOG_INFO(Lib_Pad, "jstars netplay: largest datagram sent {} bytes ({} above 1200)", s.udp.Stats().largest_sent,
+             s.udp.Stats().over_vpn_size);
     SetStatus(s, e.message);
     s.phase = Phase::Ended;
+    // Both PCs end here (the end notice keeps going out from Poll): files, the line on screen, the close.
+    EndMatchFiles(s, e);
+    Glue::ShowEnd(EndLine(e), e.kind != EndKind::LocalQuit);
+    Glue::CloseGameAfter(s.opt.end_exit_s);
 }
 
 // While the load gate holds the main thread: keep answering the other PC (the keep-alive thread stays out of the way
@@ -1138,6 +1435,7 @@ void Step(State& s) {
             Voice::Install();
             Voice::OnFrame(r.frame, r.inputs[0].aux, r.inputs[1].aux, s.opt.role == Role::Host ? 0 : 1);
             SetStatus(s, s.loop->StatusLine());
+            RecordFrames(s);
             if (s.load_barrier) {
                 // Last thing before the game runs the frame: everything loaded so far is finished on both PCs.
                 LoadGate(s, static_cast<s32>(r.frame));
@@ -1262,6 +1560,7 @@ public:
         switch (k) {
         case TickKind::Run:
             SetStatus(s, s.loop->StatusLine());
+            RecordFrames(s);
             return Kind::Requests;
         case TickKind::Wait:
             return Kind::Wait;
@@ -1445,6 +1744,44 @@ void OnResimAudio(Netcore::Frame frame, bool resim, bool predicting, int reader)
         HostEffects::Global().Flush(); // what re-run frames asked of the pad, once, with the newest values
     }
     AudioStep(s, static_cast<s64>(frame), resim, reader);
+}
+
+void OnExit() {
+    if (!Profile::NetplayRole(std::getenv("JSTARS_NETPLAY")) || !Enabled()) {
+        return;
+    }
+    auto& s = Get();
+    if (!s.loop_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (s.phase.load() == Phase::Linked) {
+        // The player closed the window mid-match: tell the other PC (it ends there at once instead of waiting for
+        // the link to time out), and keep the files of this side.
+        {
+            std::lock_guard lk(s.loop_mutex);
+            s.loop->Quit();
+        }
+        for (int k = 0; k < 4; ++k) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::lock_guard lk(s.loop_mutex);
+            s.loop->Poll(); // resends the end notice
+        }
+        LOG_WARNING(Lib_Pad, "jstars netplay: the game was closed during the match; the other PC was told");
+        s.phase = Phase::Ended;
+    }
+    EndInfo e;
+    {
+        std::lock_guard lk(s.loop_mutex);
+        e = s.loop->End();
+    }
+    // Writes the files here unless the game thread got there first (its next tick after Quit ends the match too);
+    // then wait for that writer before the process quick_exits. Files are renamed into place only when complete, so
+    // even a writer cut off after the wait leaves no short file under a real name.
+    EndMatchFiles(s, e);
+    if (!s.files_gate.WaitDone(kExitFilesWait)) {
+        LOG_WARNING(Lib_Pad, "jstars netplay: the match files were still being written after {} ms; closing anyway",
+                    kExitFilesWait.count());
+    }
 }
 
 std::string StatusLine() {

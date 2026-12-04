@@ -3,6 +3,8 @@
 
 #include "protocol.h"
 
+#include <algorithm>
+
 #include "hash.h"
 
 namespace JStars::Netcore {
@@ -191,6 +193,8 @@ size_t EncodeReject(const Header& h, const Reject& m, uint8_t* buf, size_t cap) 
     return w.Ok() ? w.Size() : 0;
 }
 
+static void PutGameTail(Writer& w, const Game& m);
+
 size_t EncodeGame(const Header& h, const Game& m, uint8_t* buf, size_t cap) {
     Writer w(buf, cap);
     PutHeader(w, h);
@@ -204,10 +208,24 @@ size_t EncodeGame(const Header& h, const Game& m, uint8_t* buf, size_t cap) {
     w.U8(m.num_acks);
     for (int i = 0; i < m.num_acks && i < kMaxPlayers; ++i)
         w.VarS(m.frame - m.acks[size_t(i)]);
+    // Everything after the input blocks must still fit: measure it first, then give the blocks only what is left
+    // (a block that does not fit is cut or dropped; the next packet carries the rest).
+    size_t tail = 0;
+    {
+        uint8_t scratch[kMaxPacket];
+        Writer t(scratch, sizeof scratch);
+        PutGameTail(t, m);
+        tail = t.Ok() ? t.Size() : cap;
+    }
+    constexpr size_t kBlockOverhead = 10; // tag, length, player, start (varint, <= 5), count
     for (int b = 0; b < m.num_blocks && b < kMaxBlocks; ++b) {
         const InputBlock& blk = m.blocks[size_t(b)];
         if (blk.count == 0)
             continue;
+        const size_t used = w.Size() + tail + kBlockOverhead;
+        if (!w.Ok() || used >= cap)
+            break;
+        const size_t budget = std::min(kBlockByteBudget, cap - used);
         const size_t mark = w.Size();
         w.U8(uint8_t(Section::Inputs));
         const size_t len_at = w.Size();
@@ -217,7 +235,7 @@ size_t EncodeGame(const Header& h, const Game& m, uint8_t* buf, size_t cap) {
         w.VarS(blk.start);
         const size_t count_at = w.Size();
         w.U8(blk.count);
-        const int n = EncodeInputs(w, blk.inputs.data(), blk.count, kBlockByteBudget);
+        const int n = EncodeInputs(w, blk.inputs.data(), blk.count, budget);
         if (n <= 0 || !w.Ok()) {
             w.Rewind(mark); // drop this block; the next packet carries it
             continue;
@@ -226,6 +244,12 @@ size_t EncodeGame(const Header& h, const Game& m, uint8_t* buf, size_t cap) {
             const_cast<uint8_t*>(w.Data())[count_at] = uint8_t(n);
         w.PatchU16(len_at, uint16_t(w.Size() - start));
     }
+    PutGameTail(w, m);
+    return w.Ok() ? w.Size() : 0;
+}
+
+// The Game sections after the input blocks.
+static void PutGameTail(Writer& w, const Game& m) {
     for (int i = 0; i < m.num_checks && i < kMaxChecks; ++i) {
         SectionScope s(w, Section::Check);
         w.VarS(m.checks[size_t(i)].frame);
@@ -272,7 +296,6 @@ size_t EncodeGame(const Header& h, const Game& m, uint8_t* buf, size_t cap) {
         SectionScope s(w, Section::Bye);
         w.VarS(m.bye_frame);
     }
-    return w.Ok() ? w.Size() : 0;
 }
 
 size_t EncodeSpecFeed(const Header& h, const SpecFeed& m, uint8_t* buf, size_t cap) {
