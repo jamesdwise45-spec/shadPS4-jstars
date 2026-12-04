@@ -748,6 +748,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/resim/synctest_glue.cpp
             src/jstars/resim/synctest_glue.h
             src/jstars/resim/park.cpp
+            src/jstars/resim/stall_watch.cpp
+            src/jstars/resim/stall_watch.h
             src/jstars/resim/park.h
             src/jstars/resim/resim_driver.cpp
             src/jstars/resim/resim_driver.h

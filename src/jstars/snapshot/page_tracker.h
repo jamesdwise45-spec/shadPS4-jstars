@@ -66,6 +66,10 @@ public:
     void Unlock() {
         lock_flag.clear(std::memory_order_release);
     }
+    /// For diagnostics only (stall dumps): whether some thread holds the lock right now.
+    bool LockedNow() const {
+        return lock_flag.test(std::memory_order_relaxed);
+    }
 
     u64 os_calls = 0;      // protect calls issued
     u64 os_pages = 0;      // pages whose protection changed
