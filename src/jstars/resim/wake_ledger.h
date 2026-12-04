@@ -23,11 +23,20 @@
 // records the tick of the frame it went back to. A stamp is void when a load happened after it
 // whose frame was saved before it: the wait then waits again (the restored object state and
 // the re-run frame decide what it gets).
+//
+// The save side (review of b3cc0ae, B1): a wake-up handed out BEFORE frame F's save whose thread
+// has not left its wait yet when F is saved. F then holds the object without the bits / tokens
+// (taken by the grant) and memory from before the woken thread ran: a rewind to F loses the
+// wake-up for good (the kick happened before F; the re-run never repeats it). So every grant
+// counts as in flight until its thread has left the wait past the parking gate (Grant /
+// Returned), and the boundary does not save while any is (Quiescence::SettleWakes: it opens the
+// gate until the woken threads are through).
 namespace JStars::Park {
 
 struct WakeStamp {
-    uint64_t tick = 0;  // 0: no stamp (never void)
-    uint64_t loads = 0; // loads recorded when the wake-up happened
+    uint64_t tick = 0;    // 0: no stamp (never void)
+    uint64_t loads = 0;   // loads recorded when the wake-up happened
+    bool counted = false; // in flight (Grant) until Returned
 };
 
 class WakeLedger {
@@ -40,6 +49,26 @@ public:
         s.loads = loads.load(std::memory_order_acquire);
         s.tick = tick.load(std::memory_order_acquire);
         return s;
+    }
+    /// Stamp for a wake-up handed to a thread now (set / signal / an immediate take): in flight
+    /// until the thread has left its wait and calls Returned.
+    WakeStamp Grant() {
+        in_flight.fetch_add(1, std::memory_order_acq_rel);
+        WakeStamp s = Now();
+        s.counted = true;
+        return s;
+    }
+    /// The woken thread left its wait (past the parking gate). Idempotent per stamp.
+    void Returned(WakeStamp& s) {
+        if (s.counted) {
+            s.counted = false;
+            in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    /// Grants whose thread has not left its wait yet (a save must wait for 0).
+    uint64_t InFlight() const {
+        const int64_t n = in_flight.load(std::memory_order_acquire);
+        return n > 0 ? static_cast<uint64_t>(n) : 0;
     }
     /// A frame was saved (boundary thread, all guest threads parked): wake-ups from now on carry
     /// the returned tick. Store it with the frame for Loaded().
@@ -84,6 +113,7 @@ public:
 private:
     std::atomic<uint64_t> tick{1};
     std::atomic<uint64_t> loads{0};
+    std::atomic<int64_t> in_flight{0};
     std::array<std::atomic<uint64_t>, kRing> targets{};
 };
 

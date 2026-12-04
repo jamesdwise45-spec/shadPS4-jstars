@@ -237,6 +237,35 @@ void Quiescence::PauseFor(u64 us) const {
     }
 }
 
+Status Quiescence::SettleWakes(u64 (*busy)(), u64 timeout_us, u64 pause_us, Token* token, int* offender,
+                               int self, u32* tries) {
+    const u64 start = Now();
+    u32 n = 0;
+    while (busy() != 0) {
+        if (Now() - start + pause_us >= timeout_us) {
+            Release();
+            if (tries) {
+                *tries = n;
+            }
+            return Status::WorkerNotParked;
+        }
+        ++n;
+        Release();
+        PauseFor(pause_us);
+        const u64 left = timeout_us - std::min(timeout_us, Now() - start);
+        if (const Status st = Begin(left, token, offender, self); st != Status::Ok) {
+            if (tries) {
+                *tries = n;
+            }
+            return st;
+        }
+    }
+    if (tries) {
+        *tries = n;
+    }
+    return Status::Ok;
+}
+
 bool Quiescence::SameSites(const Token& a, const Token& b, int self, bool same_seq) {
     const u32 n = std::max(a.workers, b.workers);
     for (u32 i = 0; i < n; ++i) {

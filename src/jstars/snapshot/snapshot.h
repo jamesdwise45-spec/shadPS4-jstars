@@ -59,6 +59,23 @@ public:
         parked_hook = hook;
         parked_user = user;
     }
+    /// Wake-ups in flight (park.h WakesInFlight): Save does not copy while any is, it opens the
+    /// gate for settle_us at a time until none is (Quiescence::SettleWakes, park_timeout_us).
+    using WakesFn = u64 (*)();
+    void SetWakesInFlight(WakesFn fn) {
+        wakes_in_flight = fn;
+    }
+    /// Reopens of the gate for wake-ups in flight, over all saves.
+    u64 WakeSettles() const {
+        return wake_settles;
+    }
+    /// Called by Load after memory holds the frame (the copy succeeded), threads still parked, before the gate
+    /// opens: side state that must change only with memory (wait objects, park.h SyncLoaded).
+    using LoadedHook = void (*)(void* user, Frame frame);
+    void SetLoadedHook(LoadedHook hook, void* user) {
+        loaded_hook = hook;
+        loaded_user = user;
+    }
     /// The next Save waits (within park_timeout_us) until the parked threads sit still at the same
     /// sites twice in a row: use it for a frame that may be rewound to. True if the last settled
     /// save did settle.
@@ -164,6 +181,10 @@ private:
     std::vector<std::pair<u64, u64>> spans; // region [start, end), sorted (race check)
     ParkedHook parked_hook = nullptr;
     void* parked_user = nullptr;
+    WakesFn wakes_in_flight = nullptr;
+    u64 wake_settles = 0;
+    LoadedHook loaded_hook = nullptr;
+    void* loaded_user = nullptr;
     int self = -1;
     bool hold_after_save = false;
     bool settle_next = false;

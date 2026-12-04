@@ -122,19 +122,41 @@ public:
 protected:
     ~SyncObject() = default;
 };
+/// Not covered yet (review of b3cc0ae, S4; none is on the job-kick path the c2 / pf4 hangs took):
+///   - pthread mutex ownership: a lock granted after the loaded frame's save to a thread still
+///     held at the load keeps the host mutex; the re-run then unlocks / locks it again (EPERM or
+///     a different order);
+///   - pthread cond: a void wake-up becomes a spurious wake-up (legal; safe while the predicate
+///     lives in guest memory);
+///   - equeue user events (sceKernelTriggerUserEvent) and POSIX semaphores (PthreadSem): no
+///     stamp, not a SyncObject;
+///   - timed-out / canceled / deleted results inside rewound frames are never void;
+///   - objects created before parking was turned on are not registered.
 /// The object's constructor / destructor (no-ops while parking is off).
 void RegisterSync(SyncObject* obj);
 void UnregisterSync(SyncObject* obj);
 
 WakeStamp StampWakeSlow();
 bool WakeVoidSlow(const WakeStamp& s);
-/// Stamp for a wake-up the caller hands to a waiter now (set / signal / an immediate take).
+void WakeReturnedSlow(WakeStamp& s);
+/// Stamp for a wake-up the caller hands to a waiter now (set / signal / an immediate take). It
+/// is in flight (no save while any is) until the waiter calls WakeReturned.
 inline WakeStamp StampWake() {
     if (g_on.load(std::memory_order_relaxed)) [[unlikely]] {
         return StampWakeSlow();
     }
     return {};
 }
+/// The woken thread left its wait past the parking gate (the wrapper, after the ScopedWait
+/// scope), or the wait object drops a grant its waiter will not take (error result). Every
+/// stamp from StampWake must get exactly one call; no-op for an empty stamp.
+inline void WakeReturned(WakeStamp& s) {
+    if (s.counted) [[unlikely]] {
+        WakeReturnedSlow(s);
+    }
+}
+/// Wake-ups handed out whose thread has not left its wait yet (Session::SetWakesInFlight).
+u64 WakesInFlight();
 /// After the wait returned (and the gate let the thread go): true when a load since the wake-up
 /// went back to before it. The wait must then wait again. Counted for the stats.
 inline bool WakeVoid(const WakeStamp& s) {
@@ -144,8 +166,11 @@ inline bool WakeVoid(const WakeStamp& s) {
 /// Boundary side (gate closed, every guest thread parked).
 /// Saves the registered objects' values with `frame` and advances the wake ledger.
 void SyncSaved(s64 frame);
-/// A load to `frame`: wake-ups since its save become void, the objects get their values back,
-/// later frames are forgotten. False if `frame` was not saved here (nothing written then).
+/// Whether `frame` was saved here (a load must refuse before memory changes if not).
+bool SyncHas(s64 frame);
+/// A load to `frame` (after memory went back, before the gate opens): wake-ups since its save
+/// become void, the objects get their values back, later frames are forgotten. False if `frame`
+/// was not saved here (nothing written then).
 bool SyncLoaded(s64 frame, u32* objects_restored);
 /// Frames before `frame` are no longer needed.
 void SyncDiscardBefore(s64 frame);

@@ -172,18 +172,21 @@ public:
         if (result)
             *result = waiter.result;
 
+        int ret = ORBIS_OK;
         if (waiter.canceled)
-            return ORBIS_KERNEL_ERROR_ECANCELED;
+            ret = ORBIS_KERNEL_ERROR_ECANCELED;
+        else if (waiter.deleted)
+            ret = ORBIS_KERNEL_ERROR_EACCES;
+        else if (waiter.timed_out)
+            ret = ORBIS_KERNEL_ERROR_ETIMEDOUT;
 
-        if (waiter.deleted)
-            return ORBIS_KERNEL_ERROR_EACCES;
-
-        if (waiter.timed_out)
-            return ORBIS_KERNEL_ERROR_ETIMEDOUT;
-
-        if (stamp)
+        // jstars: a grant the caller takes is returned by it once past the parking gate; any
+        // other grant (error result, no stamp wanted) is returned here (wake_ledger.h).
+        if (stamp && ret == ORBIS_OK)
             *stamp = waiter.stamp;
-        return ORBIS_OK;
+        else
+            JStars::Park::WakeReturned(waiter.stamp);
+        return ret;
     }
 
     int Poll(u64 bits, WaitMode wait_mode, ClearMode clear_mode, u64* result) {
@@ -471,8 +474,10 @@ int PS4_SYSV_ABI sceKernelWaitEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
                                            pTimeout ? sizeof(*pTimeout) : 0);
             result = ef->Wait(bitPattern, wait, clear, pResultPat, pTimeout, &stamp);
         } // a resim boundary can hold the thread here (parking gate) and rewind meanwhile
-        // jstars: the bits were handed over in frames a rewind took back: the restored pattern
-        // and the re-run frames decide (wake_ledger.h).
+        // jstars: past the gate: the grant is no longer in flight (a save may go on). The bits
+        // were handed over in frames a rewind took back: the restored pattern and the re-run
+        // frames decide (wake_ledger.h).
+        JStars::Park::WakeReturned(stamp);
         if (result != ORBIS_OK || !JStars::Park::WakeVoid(stamp)) {
             break;
         }

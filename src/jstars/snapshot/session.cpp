@@ -78,6 +78,20 @@ Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
         st != Status::Ok) {
         return Refuse(st); // Begin released the gate
     }
+    if (wakes_in_flight != nullptr) {
+        // A thread woken before this frame but not yet out of its wait: its grant would be lost
+        // on a rewind here (wake_ledger.h). Let it through first.
+        u32 tries = 0;
+        const Status st = workers.SettleWakes(wakes_in_flight, cfg.park_timeout_us, cfg.settle_us, &token,
+                                              &last_offender, self, &tries);
+        wake_settles += tries;
+        if (tries != 0) {
+            last_settled = false; // the threads moved since the settle
+        }
+        if (st != Status::Ok) {
+            return Refuse(st); // gate released
+        }
+    }
     const auto t1 = TimeClock::now();
     if (const Status st = Parked(false, frame, token); st != Status::Ok) {
         workers.Release();
@@ -185,6 +199,9 @@ Status Session::Load(Frame frame, const BoundaryContext** resume) {
     const auto t4 = TimeClock::now();
     if (dirty != nullptr) {
         dirty->After(true, lr.missed_chunks);
+    }
+    if (loaded_hook != nullptr) {
+        loaded_hook(loaded_user, frame);
     }
     // Memory holds frame `frame` from here on: the resume context is handed out whatever follows.
     const Status end = workers.End(token, &last_offender, &Overlaps, this, &last_woke);
