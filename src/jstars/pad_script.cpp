@@ -13,6 +13,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include "jstars/frame_clock.h"
 #include "jstars/m0/m0.h"
 #include "jstars/telemetry.h"
+#include "video_core/renderdoc.h"
 
 namespace JStars::PadScript {
 
@@ -312,6 +314,16 @@ void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num) {
         }
         if (mark.dump || mark.window) {
             JStars::M0::OnScriptMark(mark.name.c_str(), mark.dump, mark.window);
+        }
+        // JSTARS_MARK_SHOTS=1: the presenter's game-only screenshot (guest output before host
+        // scaling) at every mark, for runs where window captures come out black.
+        static const bool mark_shots = [] {
+            const char* v = std::getenv("JSTARS_MARK_SHOTS");
+            return v != nullptr && *v != '\0' && std::string_view(v) != "0";
+        }();
+        if (mark_shots && mark.name != "FRAMEZERO" && mark.name != "END") {
+            VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::GameOnly);
+            LOG_INFO(Lib_Pad, "jstars pad script: game-only shot requested for mark {}", mark.name);
         }
     }
 
