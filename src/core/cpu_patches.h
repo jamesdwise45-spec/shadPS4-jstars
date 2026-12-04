@@ -53,6 +53,8 @@ struct RedZonePatchResult {
     u64 reciprocal_patched_count{};
     u64 reciprocal_unsupported_count{};
     u64 reciprocal_trapped_count{};
+    // Of those, sites the control-flow decode missed and a linear sweep found (JSTARS_CPU_MATH_DET only).
+    u64 reciprocal_missed_count{};
 
     RedZonePatchResult& operator+=(const RedZonePatchResult& other) {
         function_count += other.function_count;
@@ -77,6 +79,7 @@ struct RedZonePatchResult {
         reciprocal_patched_count += other.reciprocal_patched_count;
         reciprocal_unsupported_count += other.reciprocal_unsupported_count;
         reciprocal_trapped_count += other.reciprocal_trapped_count;
+        reciprocal_missed_count += other.reciprocal_missed_count;
         return *this;
     }
 };
@@ -120,5 +123,16 @@ RedZonePatchResult PatchCpuInstructionsStatically(u64 segment_addr, u64 segment_
 /// Host-side copy of the guest reciprocal estimates (RCPPS/RSQRTPS on four floats) exactly as
 /// patched guest code computes them on this PC. Used for the netplay CPU maths check.
 void AmdReciprocalEstimate(const float in[4], float rcp_out[4], float rsqrt_out[4]);
+
+/// How this PC computes the guest's reciprocal estimates (JSTARS_CPU_MATH_DET, cpu_math_det.h) and how many patch
+/// sites stayed native although the plan patches them (all modules loaded so far).
+struct ReciprocalStatus {
+    bool canonical{};             // JSTARS_CPU_MATH_DET on: results checked against the canonical AMD definition
+    u8 path{};                    // CpuMathDet::Path: 0 native, 1 XOR fix, 2 software table
+    const char* path_name{};
+    u64 sites_left_native{};      // unsupported sites (they compute this CPU's native bits)
+    u64 sites_missed_patched{};   // sites the control-flow decode missed, patched through a trap
+};
+ReciprocalStatus GetReciprocalStatus();
 
 } // namespace Core
