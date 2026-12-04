@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string>
+
 #include "common/types.h"
 
 namespace Libraries::Pad {
@@ -25,6 +27,11 @@ namespace JStars::PadScript {
 // A time written f<N> counts gameplay frames (frame clock, JSTARS_FRAME_LOG) since FRAMEZERO
 // fired; a step starting at f<N> takes its duration in frames ("f120 6 1 CROSS"). Frame times
 // make inputs land on the same frame in every run, which determinism tests need.
+//
+// Several FRAMEZERO lines split the script into segments, each with its own frame 0, and a
+// FRAMEZERO may wait for a game state before it sets frame 0 ("<t> FRAMEZERO quiet 30",
+// "... when <spec> <type> <op> <value>", "... fight", "... now", optional "max <N>"); f<N> times
+// count from the segment of the last FRAMEZERO above them. See pad_script_core.h.
 bool Enabled();
 
 // Applies active steps to `num` entries of pad data read for `handle`.
@@ -40,6 +47,11 @@ void PauseClock(double seconds);
 // ZeroAtNextFrame when the watched guest value matches, so frame 0 is a game event, not a time.
 bool ZeroArmed();
 void ZeroAtNextFrame();
+
+// Latency probe: a step line may end with the word "probe" ("f300 4 1 CROSS probe"): its first frame is a tagged
+// press for the input-latency probe (jstars/latency_probe.h), which then times the pressing player's fighter reaction.
+// "<buttons>" names joined by '+' -> button bits (0 if none is known).
+u32 ParseButtons(const std::string& names);
 
 // A MARK may carry extra words after its name: "dump" (memory dump at that frame boundary) and
 // "window" (per-frame dump window); both feed the netplay M0 probes (jstars/m0/m0.h).

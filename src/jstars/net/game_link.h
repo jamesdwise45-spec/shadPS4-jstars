@@ -24,7 +24,17 @@ class RequestSource;
 //   JSTARS_NETPLAY=join:@<file>    join with the code read from a file
 //   JSTARS_NETPLAY_ONLINE=1        listen on all interfaces (default: this PC only, for two copies
 //                                  on one PC)
-//   JSTARS_NETPLAY_HOST_IP=a.b.c.d the address the join code tells the joiner (default 127.0.0.1)
+//   JSTARS_NETPLAY_HOST_IP=a.b.c.d the address the join code tells the joiner (default 127.0.0.1 offline;
+//                                  online hosting refuses to start without it or JSTARS_NETPLAY_BIND_IP)
+//   JSTARS_NETPLAY_BIND_IP=a.b.c.d online: listen on this adapter only (also the advertised address when
+//                                  HOST_IP is unset)
+//   JSTARS_NETPLAY_SESSION=<hex>   host: use this session nonce (the launcher can then make the join code
+//                                  itself, before the game starts); default random
+//   JSTARS_NETPLAY_END_EXIT_S=N    close the game N s after a match ended (tester profile: 8); 0 = stay
+//   JSTARS_NETPLAY_PROFILE=tester  the shipped settings (jstars/net/netplay_profile.h); unset variables
+//                                  get the profile's values at process start
+//   Session files on every match end: JSTARS_SESSION_DIR or user/jstars/sessions/<stamp>-<side>
+//                                  (jstars/net/match_files.h)
 //   JSTARS_NETPLAY_CODE_FILE=path  where the host writes its join code (default
 //                                  user/jstars/join_code.txt); the code is never logged
 //   JSTARS_NETPLAY_WINDOW=N        resim mode (1..24 frames of prediction; both PCs must use the
@@ -53,6 +63,10 @@ void OnPadRead(int player, bool boundary, Libraries::Pad::OrbisPadData* data, in
 
 /// "Delay-based - delay 2 - 34 ms - sync OK" while linked, empty otherwise.
 std::string StatusLine();
+
+/// The game is closing (window closed): a running match is ended with a notice to the other PC, and this side's
+/// session files are written if the match end did not write them yet. No-op without JSTARS_NETPLAY.
+void OnExit();
 
 // ---- resim mode (JSTARS_NETPLAY_WINDOW > 0), used by the boundary hook in jstars/resim/resim_link.cpp ----
 
@@ -89,5 +103,9 @@ bool ResimNet(ResimNetInfo* out);
 /// Resim mode, every Run handed to the guest (after the driver's requests): the frame-derived clock follows the
 /// session frame; first runs also get the movie window, and in lockstep (no prediction) the load gate.
 void OnResimRun(Netcore::Frame frame, bool resim, bool predicting);
+/// Resim mode, right after OnResimRun once the frame's pad reader is known (`reader` 0/1 = player 1/2): the
+/// frame-paced audio step (audio_gate.h; re-runs consume their budget muted) and, on first runs, the host effects
+/// held during re-runs (host_effects.h).
+void OnResimAudio(Netcore::Frame frame, bool resim, bool predicting, int reader);
 
 } // namespace JStars::Net::GameLink

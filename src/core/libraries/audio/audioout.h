@@ -12,6 +12,11 @@
 #include "core/libraries/kernel/threads.h"
 #include "core/libraries/system/userservice.h"
 
+namespace JStars::Net::AudioRing {
+class Ring;
+class WavWriter;
+} // namespace JStars::Net::AudioRing
+
 namespace Libraries::AudioOut {
 
 class PortBackend;
@@ -348,6 +353,11 @@ struct PortOut {
     /// loaded
     MasteringProcessor mastering;
     u32 mastering_generation = 0;
+    /// JStars netplay (jstars/net/audio_gate.h, JSTARS_NETPLAY_DET_AUDIO): port index for the frame budget, and the
+    /// host ring the output thread plays from while guest audio is frame-paced (null otherwise; offline never set).
+    int det_port = -1;
+    std::shared_ptr<JStars::Net::AudioRing::Ring> det_ring;
+    std::shared_ptr<JStars::Net::AudioRing::WavWriter> det_dump;
 
     [[nodiscard]] u32 BufferSize() const {
         return buffer_frames * format_info.FrameSize();

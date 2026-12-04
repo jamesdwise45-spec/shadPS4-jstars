@@ -48,6 +48,7 @@
 #include "core/memory/kernel.h"
 #include "core/user_settings.h"
 #include "emulator.h"
+#include "jstars/net/game_link.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderdoc.h"
 
@@ -740,6 +741,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         window->WaitEvent();
     }
 
+    JStars::Net::GameLink::OnExit(); // netplay only: tell the other PC, keep this side's match files
     std::quick_exit(0);
 }
 

@@ -103,7 +103,7 @@ State* Load() {
     const char* path = std::getenv("JSTARS_FRAME_LOG");
     const bool log = path != nullptr && *path != '\0';
     if (!log && !EnvSet("JSTARS_NETPLAY") && !EnvSet("JSTARS_SYNCTEST") &&
-        !EnvSet("JSTARS_FRAME_CLOCK")) {
+        !EnvSet("JSTARS_FRAME_CLOCK") && !EnvSet("JSTARS_LATENCY_PROBE")) {
         return nullptr;
     }
     auto* s = new State();

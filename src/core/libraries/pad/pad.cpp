@@ -18,9 +18,12 @@
 
 #include "jstars/pad_script.h"
 #include "jstars/frame_clock.h"
+#include "jstars/latency_probe.h"
 #include "jstars/m0/m0.h"
 #include "jstars/overlay/hub_bridge.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/host_effects.h"
+#include "jstars/resim/present_gate.h"
 #include "jstars/resim/resim_link.h"
 #include "jstars/resim/synctest_glue.h"
 #include "jstars/telemetry.h"
@@ -455,6 +458,17 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     const bool boundary = JStars::FrameClock::OnPadRead(handle);
     if (boundary) {
         JStars::Resim::NoteBoundary(); // synctest hook (no-op unless JSTARS_SYNCTEST is set)
+        // Latency probe (off unless JSTARS_LATENCY_PROBE / a probe pad script): fighter state at the boundary.
+        // The pad index lets it count one game frame per pad 1 + pad 2 read pair under netplay.
+        int pad_index = -1;
+        auto& all = *Common::Singleton<GameControllers>::Instance();
+        for (int i = 0; i < 4; ++i) {
+            if (all[i] == &controller) {
+                pad_index = i;
+                break;
+            }
+        }
+        JStars::LatencyProbe::OnBoundary(pad_index);
     }
     if (result > 0) {
         JStars::PadScript::Apply(handle, pData, result);
@@ -501,6 +515,16 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
                          result);
                 last_before = before;
                 last_after = after;
+            }
+        }
+    }
+    if (result > 0 && JStars::LatencyProbe::Enabled()) {
+        // What the game got from this read (after the pad script and netplay), per controller index.
+        auto& all = *Common::Singleton<GameControllers>::Instance();
+        for (int i = 0; i < 4; ++i) {
+            if (all[i] == &controller) {
+                JStars::LatencyProbe::OnGameInput(i, static_cast<u32>(pData[result - 1].buttons));
+                break;
             }
         }
     }
@@ -559,6 +583,14 @@ int PS4_SYSV_ABI scePadResetLightBar(s32 handle) {
     } else {
         LOG_ERROR(Lib_Pad, "Invalid user colour value {} for controller {}, falling back to blue",
                   colour_index, handle);
+    }
+    if (JStars::Resim::InResim()) [[unlikely]] {
+        // Re-run frame (resim netplay): the newest light bar request runs when the next first-run frame starts.
+        auto* c = &controller;
+        JStars::Net::HostEffects::Global().Put(
+            JStars::Net::HostEffects::Key(JStars::Net::HostEffects::Kind::LightBar, handle),
+            [c, colour] { c->SetLightBarRGB(colour); });
+        return ORBIS_OK;
     }
     controller.SetLightBarRGB(colour);
     return ORBIS_OK;
@@ -648,6 +680,15 @@ int PS4_SYSV_ABI scePadSetLightBar(s32 handle, const OrbisPadLightBarParam* pPar
         }
 
         auto& controllers = *Common::Singleton<GameControllers>::Instance();
+        if (JStars::Resim::InResim()) [[unlikely]] {
+            // Re-run frame (resim netplay): held until the next first-run frame (newest request wins).
+            auto* c = &controller;
+            const u8 r = pParam->r, g = pParam->g, b = pParam->b;
+            JStars::Net::HostEffects::Global().Put(
+                JStars::Net::HostEffects::Key(JStars::Net::HostEffects::Kind::LightBar, handle),
+                [c, r, g, b] { c->SetLightBarRGB(r, g, b); });
+            return ORBIS_OK;
+        }
         controller.SetLightBarRGB(pParam->r, pParam->g, pParam->b);
         return ORBIS_OK;
     }
@@ -726,6 +767,15 @@ int PS4_SYSV_ABI scePadSetVibration(s32 handle, const OrbisPadVibrationParam* pP
     if (pParam != nullptr) {
         LOG_DEBUG(Lib_Pad, "scePadSetVibration called handle = {} data = {} , {}", handle,
                   pParam->smallMotor, pParam->largeMotor);
+        if (JStars::Resim::InResim()) [[unlikely]] {
+            // Re-run frame (resim netplay): no rumble twice; the newest request runs at the next first-run frame.
+            auto* c = &controller;
+            const u8 small = pParam->smallMotor, large = pParam->largeMotor;
+            JStars::Net::HostEffects::Global().Put(
+                JStars::Net::HostEffects::Key(JStars::Net::HostEffects::Kind::Vibration, handle),
+                [c, small, large] { c->SetVibration(small, large); });
+            return ORBIS_OK;
+        }
         controller.SetVibration(pParam->smallMotor, pParam->largeMotor);
         return ORBIS_OK;
     }

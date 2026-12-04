@@ -16,7 +16,8 @@ namespace JStars::Telemetry {
 
 bool Enabled();
 
-/// Game handed a frame to video out (sceVideoOutSubmitFlip or an EOP flip).
+/// Game handed a frame to video out (sceVideoOutSubmitFlip or an EOP flip). Not for resim re-run frames.
+/// This and OnFramePresented also feed the latency probe (jstars/latency_probe.h), which has its own switch.
 void OnFlipSubmitted();
 /// A flip slot came due but the game had no frame ready (the previous frame is shown again).
 void OnMissedSlot();

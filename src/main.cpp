@@ -27,6 +27,7 @@
 #include "imgui/big_picture/big_picture.h"
 #include "jstars/launcher/launcher.h"
 #include "jstars/mode/mode.h"
+#include "jstars/net/netplay_profile.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -172,6 +173,10 @@ int main(int argc, char* argv[]) {
         return JStars::Launcher::Run(argv[0]);
     }
     JStars::Mode::Current(); // reads and logs the game mode once (Base unless chosen)
+    // Netplay only (JSTARS_NETPLAY set): the shipped defaults for unset netplay variables, before anything reads them.
+    for (const auto& [k, v] : JStars::Net::Profile::ApplyDefaults()) {
+        LOG_INFO(Lib_Pad, "jstars netplay: default {}={}", k, v);
+    }
 
     if (bigPicture) {
         BigPictureMode::Launch(argv[0], sameProcess);

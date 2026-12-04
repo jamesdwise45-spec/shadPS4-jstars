@@ -989,6 +989,12 @@ bool StatusVisible() {
     return s.status.show;
 }
 
+StatusLine CurrentStatus() {
+    auto& s = Get();
+    std::scoped_lock lk{s.net_mutex};
+    return s.status;
+}
+
 bool NetplayActive() {
     auto& s = Get();
     std::scoped_lock lk{s.net_mutex};

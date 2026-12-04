@@ -1,0 +1,264 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "netplay_profile.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string_view>
+
+#include "fightstate_v102.h"
+
+namespace JStars::Net::Profile {
+
+namespace {
+
+bool Set(const char* v) {
+    return v != nullptr && *v != '\0';
+}
+
+std::string Hex32(uint64_t h) {
+    char b[16];
+    std::snprintf(b, sizeof b, "%08x", static_cast<unsigned>((h ^ (h >> 32)) & 0xFFFFFFFFu));
+    return b;
+}
+
+// The value with spaces and '=' replaced (one config word), cut to 40 characters.
+std::string Word(const char* v) {
+    std::string s = v != nullptr ? v : "";
+    if (s.size() > 40) {
+        s.resize(40);
+    }
+    for (char& c : s) {
+        if (c == ' ' || c == '=' || static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) >= 0x7F) {
+            c = '_';
+        }
+    }
+    return s.empty() ? "-" : s;
+}
+
+long ToLong(const char* v, long fallback) {
+    if (!Set(v)) {
+        return fallback;
+    }
+    char* end = nullptr;
+    const long x = std::strtol(v, &end, 10);
+    return end == v ? fallback : x;
+}
+
+#ifdef _WIN32
+void PutEnv(const std::string& k, const std::string& v) {
+    _putenv_s(k.c_str(), v.c_str());
+}
+#else
+void PutEnv(const std::string& k, const std::string& v) {
+    setenv(k.c_str(), v.c_str(), 1);
+}
+#endif
+
+} // namespace
+
+Settings Tester() {
+    return Settings{};
+}
+
+EnvList TesterEnv() {
+    const Settings s = Tester();
+    EnvList e;
+    e.emplace_back(kProfileVar, kTesterName);
+    e.emplace_back("JSTARS_NETPLAY_WINDOW", std::to_string(s.window));
+    e.emplace_back("JSTARS_NETPLAY_DET_TIME", s.det_time ? "1" : "0");
+    e.emplace_back("JSTARS_NETPLAY_LOAD_SYNC", std::to_string(s.load_sync));
+    e.emplace_back("JSTARS_NETPLAY_EPOCH", std::to_string(s.epoch_s));
+    e.emplace_back("JSTARS_NETPLAY_RESIM_SETTLE", s.settle ? "1" : "0");
+    e.emplace_back("JSTARS_NETPLAY_RESIM_GPU", s.gpu_journal ? "1" : "0");
+    e.emplace_back("JSTARS_NETPLAY_DET_VOICE", s.det_voice ? "1" : "0");
+    e.emplace_back("JSTARS_NETPLAY_END_EXIT_S", std::to_string(s.end_exit_s));
+    e.emplace_back("JSTARS_FIGHTSTATE", s.fightstate);
+    return e;
+}
+
+bool NetplayRole(const char* value) {
+    if (!Set(value)) {
+        return false;
+    }
+    const std::string_view v(value);
+    return v == "host" || (v.size() > 5 && (v.substr(0, 5) == "host:" || v.substr(0, 5) == "join:"));
+}
+
+bool TesterActive(const GetEnvFn& get) {
+    const char* p = get ? get(kProfileVar) : nullptr;
+    return Set(p) && std::string_view(p) == kTesterName;
+}
+
+EnvList Defaults(const GetEnvFn& get) {
+    EnvList out;
+    if (!get || !NetplayRole(get("JSTARS_NETPLAY"))) {
+        return out;
+    }
+    const auto want = [&](const std::string& k, const std::string& v) {
+        if (!Set(get(k.c_str()))) {
+            out.emplace_back(k, v);
+        }
+    };
+    if (TesterActive(get)) {
+        for (const auto& [k, v] : TesterEnv()) {
+            if (k != kProfileVar) {
+                want(k, v);
+            }
+        }
+    } else {
+        want("JSTARS_FIGHTSTATE", kBuiltinFightState);
+    }
+    return out;
+}
+
+EnvList ApplyDefaults() {
+    const EnvList d = Defaults([](const char* n) -> const char* { return std::getenv(n); });
+    for (const auto& [k, v] : d) {
+        PutEnv(k, v);
+    }
+    return d;
+}
+
+uint64_t Fnv64(const std::string& text) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const char c : text) {
+        h = (h ^ static_cast<uint8_t>(c)) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+bool LoadFightStateList(const std::string& value, std::string& text, std::string& label, std::string& err) {
+    text.clear();
+    label.clear();
+    if (value.empty()) {
+        err = "no fight-state list (JSTARS_FIGHTSTATE is empty)";
+        return false;
+    }
+    bool builtin = false;
+    if (value == "builtin" || value == kBuiltinFightState) {
+        text = std::string(FightState::kBuiltinV102);
+        builtin = true;
+    } else if (value.rfind("builtin:", 0) == 0) {
+        err = "unknown built-in fight-state list '" + value.substr(8) + "' (this build has " +
+              std::string(FightState::kBuiltinName) + ")";
+        return false;
+    } else {
+        const std::filesystem::path p(std::u8string(value.begin(), value.end()));
+        std::ifstream in(p, std::ios::binary);
+        if (!in) {
+            err = "cannot read the fight-state list file";
+            return false;
+        }
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        text = ss.str();
+    }
+    std::string canon;
+    canon.reserve(text.size());
+    for (const char c : text) {
+        if (c != '\r') {
+            canon.push_back(c);
+        }
+    }
+    if (!builtin) {
+        // A file: hand out the CR-free text, so everything digested from it (the label here, the manifest's region
+        // list hash, the parsed list) is the same for a CRLF copy and an LF copy. The builtin text is used as is.
+        text = canon;
+    }
+    label = (builtin ? "builtin-" + std::string(FightState::kBuiltinName) + "-" : std::string("file-")) +
+            Hex32(Fnv64(canon));
+    return true;
+}
+
+std::string ConfigText(const GetEnvFn& get, const std::string& mode, const std::string& build_label,
+                       const std::string& fightstate_label) {
+    const auto g = [&](const char* k) -> const char* { return get ? get(k) : nullptr; };
+    const auto on_unless_0 = [&](const char* k) { const char* v = g(k); return (Set(v) && v[0] == '0') ? "0" : "1"; };
+    const int window = std::clamp(static_cast<int>(ToLong(g("JSTARS_NETPLAY_WINDOW"), 0)), 0, 24);
+    std::string t;
+    const auto add = [&](const char* k, const std::string& v) {
+        if (!t.empty()) {
+            t += ' ';
+        }
+        t += k;
+        t += '=';
+        t += v;
+    };
+    add("mode", Word(mode.c_str()));
+    add("build", Word(build_label.c_str()));
+    add("window", std::to_string(window));
+    const char* dt = g("JSTARS_NETPLAY_DET_TIME");
+    add("det_time", Set(dt) && dt[0] == '1' ? "1" : "0");
+    add("det_us", std::to_string(std::clamp<long>(ToLong(g("JSTARS_NETPLAY_DET_TIME_US"), 33333), 1000, 1000000)));
+    add("load_sync", std::to_string(std::clamp<long>(ToLong(g("JSTARS_NETPLAY_LOAD_SYNC"), 1), 0, 2)));
+    add("epoch", Set(g("JSTARS_NETPLAY_EPOCH")) ? Word(g("JSTARS_NETPLAY_EPOCH")) : std::string("default"));
+    add("wall", on_unless_0("JSTARS_NETPLAY_DET_WALL"));
+    add("layout", on_unless_0("JSTARS_NETPLAY_FIXED_LAYOUT"));
+    if (Set(g("JSTARS_NETPLAY_LAYOUT_FLOOR"))) {
+        add("layout_floor", Word(g("JSTARS_NETPLAY_LAYOUT_FLOOR")));
+    }
+    add("movie", on_unless_0("JSTARS_NETPLAY_DET_MOVIE"));
+    add("voice", on_unless_0("JSTARS_NETPLAY_DET_VOICE")); // voice-line agreement (Input8.aux) must match
+    add("max_delay", Set(g("JSTARS_NETPLAY_MAX_DELAY")) ? Word(g("JSTARS_NETPLAY_MAX_DELAY")) : std::string("0"));
+    if (window == 0) {
+        add("state_sync", on_unless_0("JSTARS_NETPLAY_STATE_SYNC"));
+        add("sync_every", Set(g("JSTARS_NETPLAY_SYNC_EVERY")) ? Word(g("JSTARS_NETPLAY_SYNC_EVERY")) : "60");
+        if (Set(g("JSTARS_NETPLAY_SEED_LIST"))) {
+            add("seed_list", "file");
+        }
+    } else {
+        add("fightstate", Word(fightstate_label.c_str()));
+        add("resim_gpu", on_unless_0("JSTARS_NETPLAY_RESIM_GPU"));
+        add("resim_park", on_unless_0("JSTARS_NETPLAY_RESIM_PARK"));
+        add("resim_settle", on_unless_0("JSTARS_NETPLAY_RESIM_SETTLE"));
+        add("clock_stop", Set(g("JSTARS_NETPLAY_RESIM_CLOCK_STOP")) ? Word(g("JSTARS_NETPLAY_RESIM_CLOCK_STOP"))
+                                                                     : std::string("60"));
+    }
+    return t;
+}
+
+std::string BuildLabel(const std::string& build_json, const std::string& scm_rev) {
+    // A tiny reader for "build_id": "<value>" (the release's BUILD.json; written by the packager).
+    const size_t k = build_json.find("\"build_id\"");
+    if (k != std::string::npos) {
+        size_t i = build_json.find(':', k);
+        if (i != std::string::npos) {
+            i = build_json.find('"', i);
+            const size_t j = i == std::string::npos ? i : build_json.find('"', i + 1);
+            if (i != std::string::npos && j != std::string::npos && j > i + 1 && j - i - 1 <= 31) {
+                std::string v = build_json.substr(i + 1, j - i - 1);
+                bool ok = true;
+                for (const char c : v) {
+                    ok = ok && c > 0x20 && c < 0x7F && c != '\\';
+                }
+                if (ok) {
+                    return v;
+                }
+            }
+        }
+    }
+    return "dev-" + scm_rev.substr(0, std::min<size_t>(7, scm_rev.size()));
+}
+
+std::string BuildLabelInDir(const std::string& exe_dir, const std::string& scm_rev) {
+    std::string text;
+    if (!exe_dir.empty()) {
+        const std::filesystem::path p =
+            std::filesystem::path(std::u8string(exe_dir.begin(), exe_dir.end())) / "BUILD.json";
+        if (std::ifstream in(p, std::ios::binary); in) {
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            text = ss.str();
+        }
+    }
+    return BuildLabel(text, scm_rev);
+}
+
+} // namespace JStars::Net::Profile

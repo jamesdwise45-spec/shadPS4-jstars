@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// netplay_profile.h -- the one place that defines the shipped (tester) netplay settings, the built-in fight-state list,
+// and the readable config text both PCs compare in the handshake. Standard library only (host-testable).
+//
+// The netplay code reads its switches from environment variables (game_link.cpp, det_time.cpp, load_sync.cpp,
+// media_gate.cpp, resim_link.cpp, gpu_cow.cpp; each reads once, at first use). ApplyDefaults() runs at process start,
+// before any of them, and fills in the variables that are NOT set, so:
+//   * JSTARS_NETPLAY_PROFILE=tester (the launcher sets it, TesterEnv()) gives the tested match settings: prediction
+//     window 8, frame clock on, load sync 1, a fixed in-game date, the built-in fight-state list, resim with settle
+//     and GPU-mapped memory rewound, and the game closing itself a few seconds after a match ends;
+//   * any variable set explicitly (tests, A/B runs) still wins;
+//   * under JSTARS_NETPLAY without a profile only the fight-state list is defaulted (builtin:v102);
+//   * without JSTARS_NETPLAY nothing is set: offline play is untouched.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace JStars::Net::Profile {
+
+inline constexpr const char* kProfileVar = "JSTARS_NETPLAY_PROFILE";
+inline constexpr const char* kTesterName = "tester";
+/// JSTARS_FIGHTSTATE value of the list built into the exe (fightstate_v102.h).
+inline constexpr const char* kBuiltinFightState = "builtin:v102";
+/// The tester profile's in-game date (UTC seconds; 2025-12-03 23:46:40). Both PCs must use the same one.
+inline constexpr uint64_t kTesterEpochS = 1764800000;
+
+/// The tester match settings (what TesterEnv() turns into variables).
+struct Settings {
+    int window = 8;                        // JSTARS_NETPLAY_WINDOW: frames of prediction (resim on when > 0)
+    bool det_time = true;                  // JSTARS_NETPLAY_DET_TIME
+    int load_sync = 1;                     // JSTARS_NETPLAY_LOAD_SYNC
+    uint64_t epoch_s = kTesterEpochS;      // JSTARS_NETPLAY_EPOCH
+    bool settle = true;                    // JSTARS_NETPLAY_RESIM_SETTLE
+    bool gpu_journal = true;               // JSTARS_NETPLAY_RESIM_GPU: GPU-mapped memory rewound too
+    bool det_voice = true;                 // JSTARS_NETPLAY_DET_VOICE: voice-line ends agreed by both PCs
+    int end_exit_s = 8;                    // JSTARS_NETPLAY_END_EXIT_S: the game closes this long after a match
+                                           // ended (the end line stays on screen meanwhile); 0 = keeps running
+    std::string fightstate = kBuiltinFightState; // JSTARS_FIGHTSTATE
+};
+Settings Tester();
+
+using EnvList = std::vector<std::pair<std::string, std::string>>;
+using GetEnvFn = std::function<const char*(const char*)>;
+
+/// For the launcher: the variables of the tester profile, JSTARS_NETPLAY_PROFILE=tester first. Put them into the
+/// game's environment together with JSTARS_NETPLAY (host / join:<code>), JSTARS_NETPLAY_ONLINE=1,
+/// JSTARS_NETPLAY_HOST_IP (host) and JSTARS_NETPLAY_CODE_FILE. Setting only JSTARS_NETPLAY_PROFILE=tester is enough:
+/// the game fills in the rest itself (ApplyDefaults).
+EnvList TesterEnv();
+
+/// True for a JSTARS_NETPLAY value GameLink accepts (host, host:<port>, join:<code>).
+bool NetplayRole(const char* value);
+
+/// Pure: the (name, value) pairs ApplyDefaults() would set for this environment.
+EnvList Defaults(const GetEnvFn& get);
+
+/// Process start (main(), before the emulator runs): sets every default from Defaults() whose variable is unset.
+/// Returns what it set (for the log). No-op without JSTARS_NETPLAY.
+EnvList ApplyDefaults();
+
+/// True when JSTARS_NETPLAY_PROFILE names the tester profile.
+bool TesterActive(const GetEnvFn& get);
+
+// ---- the fight-state list ----
+
+/// The text of the list a JSTARS_FIGHTSTATE value names: "builtin:v102" (or "builtin") = the list in the exe, else a
+/// file path (UTF-8). `label` = "builtin-v102-xxxxxxxx" or "file-xxxxxxxx" (FNV of the text, CR ignored): what the
+/// handshake compares. A file's `text` comes back with CR removed (line endings normalised), so a CRLF copy and an LF
+/// copy give the same text and digests. False with a plain `err` when the value is empty or the file can't be read.
+bool LoadFightStateList(const std::string& value, std::string& text, std::string& label, std::string& err);
+
+// ---- what both PCs compare ----
+
+/// The determinism-relevant settings as "key=value" words (handshake config text): mode (base /
+/// enhanced), build label, fight-state list label, and the effective values of every netplay switch that changes the
+/// simulation (unset = its default). Equal on two PCs exactly when their matches run the same way.
+std::string ConfigText(const GetEnvFn& get, const std::string& mode, const std::string& build_label,
+                       const std::string& fightstate_label);
+
+/// 64-bit FNV-1a of a text.
+uint64_t Fnv64(const std::string& text);
+
+/// The build label shown to players ("tb1-1a2b3c4"): "build_id" from the release's BUILD.json text, else
+/// "dev-" + the first 7 characters of the source revision.
+std::string BuildLabel(const std::string& build_json, const std::string& scm_rev);
+
+/// BuildLabel of the BUILD.json in `exe_dir` (UTF-8; the folder of the running exe, not the working directory, so a
+/// shortcut with another "Start in" gets the same label). Missing or unreadable file: the "dev-" fallback.
+std::string BuildLabelInDir(const std::string& exe_dir, const std::string& scm_rev);
+
+} // namespace JStars::Net::Profile

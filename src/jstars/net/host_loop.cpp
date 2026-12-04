@@ -212,8 +212,12 @@ void HostLoop::StartSession(int64_t now) {
     Manifest& m = sc.manifest;
     m.game_version = cfg_.info.game_version;
     m.build_id = cfg_.info.build_id;
-    m.region_list_hash =
-        HashCombine(cfg_.region_list_hash, HashBytes(cfg_.info.eboot_sha256.data(), cfg_.info.eboot_sha256.size()));
+    // The eboot hash joins the manifest only when both PCs know theirs (the handshake skipped the check otherwise, and
+    // both PCs see both hashes here, so they fold the same way).
+    const bool eboot_both =
+        EbootKnown(cfg_.info.eboot_sha256) && hs_.HaveRemote() && EbootKnown(hs_.Remote().eboot_sha256);
+    const std::array<uint8_t, 32>& eboot = eboot_both ? cfg_.info.eboot_sha256 : kEbootUnknown;
+    m.region_list_hash = HashCombine(cfg_.region_list_hash, HashBytes(eboot.data(), eboot.size()));
     m.settings_hash = cfg_.info.config_digest;
     m.float_digest = cfg_.info.determinism_digest;
     m.mxcsr = cfg_.info.mxcsr;
