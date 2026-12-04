@@ -80,6 +80,19 @@ int main(int argc, char** argv) {
         CHECK(Find(td, "JSTARS_NETPLAY_DET_VOICE") == "1", "tester voice-line agreement");
         CHECK(Find(td, "JSTARS_NETPLAY_DET_AUDIO") == "0", "tester frame-paced audio off");
         CHECK(Find(td, "JSTARS_NETPLAY_PROFILE") == "<unset>", "profile var itself not re-set");
+        CHECK(Find(td, "JSTARS_NETPLAY_DESYNC_ITEMS") == "180", "tester desync item ring");
+        FakeEnv plain;
+        plain.v["JSTARS_NETPLAY"] = "host";
+        CHECK(Find(Profile::Defaults(plain.Fn()), "JSTARS_NETPLAY_DESYNC_ITEMS") == "<unset>",
+              "no item ring without the tester profile");
+        // session diagnostics (launcher, every game start)
+        const auto se = Profile::TesterSessionEnv(true);
+        CHECK(Find(se, "JSTARS_PERF_THREADS_S") == "10" && Find(se, "JSTARS_CRASH_REPORT") == "1",
+              "session diagnostics with a perf file");
+        const auto se0 = Profile::TesterSessionEnv(false);
+        CHECK(Find(se0, "JSTARS_PERF_THREADS_S") == "<unset>" && Find(se0, "JSTARS_CRASH_REPORT") == "1",
+              "no thread sampling without a perf file");
+        CHECK(Profile::Defaults(e.Fn()).empty(), "offline ApplyDefaults still sets nothing");
         t.v["JSTARS_NETPLAY_WINDOW"] = "4";
         t.v["JSTARS_NETPLAY_DET_TIME"] = "0";
         const auto td2 = Profile::Defaults(t.Fn());

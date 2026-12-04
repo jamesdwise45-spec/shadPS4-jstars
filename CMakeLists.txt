@@ -653,6 +653,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/pad_script_core.h
             src/jstars/telemetry.cpp
             src/jstars/telemetry.h
+            src/jstars/crash_report.cpp
+            src/jstars/crash_report.h
             src/jstars/latency_probe.cpp
             src/jstars/latency_probe.h
             src/jstars/latency_probe_core.cpp
