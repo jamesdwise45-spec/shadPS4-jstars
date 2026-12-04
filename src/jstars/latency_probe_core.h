@@ -22,6 +22,13 @@
 // Which fighter: Config::fighter_of_player, or auto (default): the first fighter that was idle at the press and
 // reacts, until a player's presses agree on one fighter, which is then the only one watched (see Config).
 //
+// Game frames: offline a boundary is the first main-thread pad read after a flip, one per game frame. Under netplay
+// every main-thread pad read is a boundary, and in 2P the game reads pad 1 then pad 2 each frame, so there are two
+// boundaries per game frame. With Config::group_pad_reads, a boundary whose pad index (Sample::read_pad) is higher
+// than the previous boundary's continues the same game frame and is not sampled: frame counts (press_frame,
+// latency_frames, timeouts, quiet windows) are game frames. reads_per_frame reports the reads seen per game frame.
+// The ms columns come from the clock and the presents only and do not depend on this.
+//
 // Robustness: a press counts only if the fighter was quiet (no signal over `quiet_frames` presented samples before
 // the press) -- `quiet` column; the analyzer drops unquiet presses. Every on-field fighter is checked too, and the
 // first one(s) to react are written (`first_fighters`), so a control swap (own pad moves the other fighter) shows.
@@ -70,6 +77,7 @@ struct NetInfo {
 struct Sample {
     double t_ms = 0;  // probe clock
     bool rerun = false; // the frame that produced this state was a resim re-run (never presented)
+    int read_pad = -1;  // controller index (0 = pad 1) of the pad read that made this boundary; -1 unknown
     std::array<FighterSample, kMaxFighters> fighters{};
     NetInfo net;
 };
@@ -89,8 +97,19 @@ struct Config {
     // and reacts ("first"), and once a player's presses agree (learn_votes reactions, a strict majority on one
     // fighter) that fighter is watched ("learned"). The roster order differs between modes (1P: P1 = 0; 2P: P2 has
     // been 3 or 4), so a fixed default would be wrong somewhere.
+    //
+    // Once two or more players have pressed (2P), the learned owner is chosen from who reacts FIRST instead: a
+    // press whose first reaction (any fighter) comes within learn_window frames credits every fighter that fired
+    // first. A player's owner is the fighter with the best score (own firsts minus the other players' firsts on that
+    // fighter) if that score is at least learn_votes and beats every other fighter's, and the fighter was first on
+    // at least a third of that player's credited presses (in a fight the owner is often hit or busy). A
+    // COM partner, a support or an effect slot that reacts to everybody's presses scores near zero, and the owner
+    // is busy so often in a fight that "quiet at the press" alone picks the wrong fighter. 1P keeps the quiet vote.
     std::array<int, kMaxPlayers> fighter_of_player{-1, -1, -1, -1};
     int learn_votes = 3;
+    int learn_window = 4;
+    // Group consecutive boundaries with rising pad index into one game frame (on under netplay's per-read boundary).
+    bool group_pad_reads = false;
 };
 
 struct Row {
@@ -118,7 +137,8 @@ struct Row {
     double present_abs_ms = -1;
     int64_t latency_frames = -1;
     double latency_ms = -1;     // present_ms - press_ms
-    double frame_ms = -1;       // mean presented-boundary interval from press to reaction
+    double frame_ms = -1;       // mean presented game-frame interval from press to reaction
+    int reads_per_frame = 1;    // boundaries (pad reads) per game frame at the press (1 offline, 2 in 2P netplay)
     int rerun_samples = 0;      // re-run boundaries between press and reaction (frames corrected by rewinds)
     NetInfo net;                // at the reaction frame (at timeout if none)
 };
@@ -150,6 +170,10 @@ public:
     bool Watching() const;
     /// Presented-frame index of the next sample.
     int64_t Frame() const { return frame_; }
+    /// Boundaries per game frame (the most common count over the recent game frames; 1 until known).
+    int ReadsPerFrame() const;
+    /// The fighter the auto owner currently picks for `player` (-1: not learned yet). Configured owners not included.
+    int LearnedOwner(int player) const;
 
     static std::string CsvHeader();
     static std::string CsvLine(const Row& r);
@@ -171,7 +195,8 @@ private:
     void Finish(Watch& w);
     bool TryPresent(Watch& w);
     bool QuietBefore(int fighter) const;
-    int LearnedOwner(int player) const;
+    int LearnedOwnerFirsts(int player) const;
+    void EndGameFrame();
 
     Config cfg_;
     int64_t frame_ = 0;       // presented samples so far
@@ -187,6 +212,12 @@ private:
     std::array<uint32_t, kMaxPlayers> last_input_{};
     std::array<int64_t, kMaxPlayers> last_watch_frame_{-1000000, -1000000, -1000000, -1000000};
     std::array<std::array<int, kMaxFighters>, kMaxPlayers> votes_{}; // auto owner: quiet reactions per fighter
+    std::array<std::array<int, kMaxFighters>, kMaxPlayers> firsts_{}; // auto owner 2P: first to react per fighter
+    std::array<int, kMaxPlayers> credited_{};  // presses with a first reaction within learn_window
+    // Game-frame grouping of boundaries.
+    int last_read_pad_ = -1;
+    int reads_in_frame_ = 0;
+    std::deque<int> reads_hist_; // reads of the recent completed game frames
 };
 
 } // namespace JStars::LatencyProbe
