@@ -110,7 +110,12 @@ void ShowLinkStatus(int ping_ms, int delay_frames, bool interrupted) {
     Overlay::HubPainter::SetStatus(st);
 }
 
+void ShowPing(int ms) {
+    Overlay::HubPainter::SetPing(ms);
+}
+
 void ShowEnd(const std::string& text, bool warn) {
+    Overlay::HubPainter::SetPing(-1); // the match is over: no ping under the end line
     Overlay::HubPainter::StatusLine st;
     st.show = true;
     st.quality = 0;

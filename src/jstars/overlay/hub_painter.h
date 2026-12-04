@@ -88,6 +88,13 @@ bool NetplayActive();
 void PaintNetplay(double now);
 /// Paints the in-match status line (top right), if set to show.
 void PaintStatus(double now);
+/// The in-match ping readout ("Ping 42 ms", online/ping_meter.h): the 1 s average in ms, or -1 to hide it. Set by the
+/// netplay glue only while a linked match's link runs; never offline. Any thread.
+void SetPing(int ms);
+/// The ping as set (-1 = hidden).
+int CurrentPing();
+/// Paints the ping readout (top left, above the team bars), if set.
+void PaintPing(double now);
 /// Paints a one-line hint in the game's gold strip (bottom right): the main menu's "Online lobby" hint.
 void PaintHint(const std::string& text, double now);
 
