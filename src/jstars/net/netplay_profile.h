@@ -12,6 +12,8 @@
 //     and GPU-mapped memory rewound, and the game closing itself a few seconds after a match ends;
 //   * any variable set explicitly (tests, A/B runs) still wins;
 //   * under JSTARS_NETPLAY without a profile only the fight-state list is defaulted (builtin:v102);
+//   * JSTARS_NETPLAY_NO_PAUSE=1 (no pause menu in online fights) comes from Defaults() only, never from TesterEnv(), so
+//     a value in the launcher's own environment reaches the game (=0 for tests that need the pause menu);
 //   * without JSTARS_NETPLAY nothing is set: offline play is untouched.
 #pragma once
 
@@ -50,6 +52,10 @@ struct Settings {
                                            // run frames kept in memory, written (fight_items.csv) on a desync only;
                                            // 0 = off. Not a simulation setting (not in ConfigText).
     bool record_replay = true;             // JSTARS_REPLAY_RECORD: session replay + event log (game_link.h)
+    bool no_pause = true;                  // JSTARS_NETPLAY_NO_PAUSE: no pause menu in online fights (no_pause.h).
+                                           // Defaults() only, not TesterEnv(): the launcher passes its own
+                                           // environment through, so JSTARS_NETPLAY_NO_PAUSE=0 there (tests that
+                                           // use Pause -> Re-select) reaches the game on every start path.
 };
 Settings Tester();
 

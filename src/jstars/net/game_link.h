@@ -34,6 +34,9 @@ class RequestSource;
 //   JSTARS_NETPLAY_END_EXIT_S=N    close the game N s after a match ended (tester profile: 8); 0 = stay
 //   JSTARS_NETPLAY_PROFILE=tester  the shipped settings (jstars/net/netplay_profile.h); unset variables
 //                                  get the profile's values at process start
+//   JSTARS_NETPLAY_NO_PAUSE=1      no pause menu in online fights: OPTIONS cleared from this PC's input
+//                                  in the battle scene (jstars/net/no_pause.h); the tester profile's default,
+//                                  =0 keeps the pause menu (tests); both PCs must agree (config text)
 //   Session files on every match end: JSTARS_SESSION_DIR or user/jstars/sessions/<stamp>-<side>
 //                                  (jstars/net/match_files.h)
 //   JSTARS_NETPLAY_CODE_FILE=path  where the host writes its join code (default

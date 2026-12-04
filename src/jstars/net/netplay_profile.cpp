@@ -149,6 +149,8 @@ EnvList Defaults(const GetEnvFn& get) {
                 want(k, v);
             }
         }
+        // Not in TesterEnv(): the launcher does not set it, so its own environment's value passes through to here.
+        want("JSTARS_NETPLAY_NO_PAUSE", Tester().no_pause ? "1" : "0");
     } else {
         want("JSTARS_FIGHTSTATE", kBuiltinFightState);
     }
@@ -262,6 +264,12 @@ std::string ConfigText(const GetEnvFn& get, const std::string& mode, const std::
         add("resim_settle", on_unless_0("JSTARS_NETPLAY_RESIM_SETTLE"));
         add("clock_stop", Set(g("JSTARS_NETPLAY_RESIM_CLOCK_STOP")) ? Word(g("JSTARS_NETPLAY_RESIM_CLOCK_STOP"))
                                                                      : std::string("60"));
+    }
+    if (const char* np = g("JSTARS_NETPLAY_NO_PAUSE"); Set(np) && np[0] != '0') {
+        // No pause menu in online fights (no_pause.h): each PC masks only its own input, so two PCs that disagree
+        // would still run alike, but one player could pause both games; refuse the link instead. Only when on, so
+        // the texts (digests) of sessions without it stay as they were.
+        add("no_pause", "1");
     }
     if (Set(g("JSTARS_NETPLAY_SAVE_ID"))) {
         // The session save both PCs boot from (online/session_save.h SaveId; the launcher sets it for every linked

@@ -51,6 +51,7 @@
 #include "jstars/net/glue/match_glue.h"
 #include "jstars/net/match_files.h"
 #include "jstars/net/netplay_profile.h"
+#include "jstars/net/no_pause.h"
 #include "jstars/net/replay_file.h"
 #include "jstars/net/session_trace.h"
 #include "jstars/net/state_sync.h"
@@ -146,6 +147,9 @@ struct Options {
     std::string replay_path;
     bool replay_stop = false;    // JSTARS_REPLAY_STOP=1: end at the first mismatch
     int replay_exit_s = 5;       // JSTARS_REPLAY_EXIT_S: close the game this long after the replay ended (0 = stay)
+    // JSTARS_NETPLAY_NO_PAUSE (no_pause.h; the tester profile defaults it to 1): OPTIONS cleared from this PC's input
+    // in the battle scene, so the pause menu never opens in an online fight. Linked matches only (not the replay player).
+    bool no_pause = false;
 };
 
 constexpr s64 kWaitTimeoutUs = 2000; // event wait: wake at least this often (sends, timeouts, the load gate)
@@ -258,6 +262,11 @@ struct State {
     // Offline recording (JSTARS_REPLAY_RECORD=1 without JSTARS_NETPLAY): each pad's newest boundary read.
     Netcore::InputFrame offline_in{};
     bool offline_tried = false;
+    // No pause in online fights (no_pause.h): the fight gate (game thread, first-run boundaries) and whether it masks
+    // now (read by the keep-alive thread's suggestions).
+    NoPause::Gate pause_gate;
+    std::atomic<bool> pause_masking{false};
+    u64 pause_gate_logs = 0;
 };
 
 // How long the exit path waits for a session-file writer busy on the game thread.
@@ -416,6 +425,7 @@ Options ParseOptions() {
     }
     ParseTesterOptions(o);
     ParseTraceOptions(o);
+    o.no_pause = !o.replay && NoPause::SettingOn(std::getenv(NoPause::kEnvVar));
     const char* f = std::getenv("JSTARS_NETPLAY_CODE_FILE");
     o.code_file = f != nullptr ? f : "user/jstars/join_code.txt";
     ParseLadderOptions(o);
@@ -1297,6 +1307,9 @@ Netcore::Input8 LivePad(State& s) {
     if (pad != nullptr && !AutostartGlue::MaskingLocalPad()) {
         const u32 live = static_cast<u32>(pad->ReadState().buttonsState) & 0xFFFF;
         in.buttons = static_cast<u16>(in.buttons | live);
+    }
+    if (s.pause_masking.load(std::memory_order_relaxed)) {
+        in.buttons = static_cast<u16>(in.buttons & ~NoPause::kOptions); // no early pause press either
     }
     return in;
 }
@@ -2689,6 +2702,36 @@ bool Enabled() {
     return on;
 }
 
+// No pause in online fights: this boundary's fight facts (no_pause.h Sample), guest reads only.
+NoPause::Sample PauseSample() {
+    u64 eboot = 0;
+    if (!ModuleBase("eboot", eboot)) {
+        return {};
+    }
+    return NoPause::ReadSample(
+        [](u64 addr, u64* v) {
+            *v = 0;
+            return GuestRead(addr, v, sizeof(*v));
+        },
+        eboot);
+}
+
+// First-run boundaries of a linked match: battle scene and fight state (no_pause.h Gate). Changes are logged (64 at
+// most).
+void UpdatePauseGate(State& s) {
+    const bool was = s.pause_gate.InFight();
+    s.pause_gate.Update(PauseSample());
+    const bool now = s.pause_gate.InFight();
+    s.pause_masking.store(now, std::memory_order_relaxed);
+    if (was != now && s.pause_gate_logs < 64) {
+        ++s.pause_gate_logs;
+        LOG_INFO(Lib_Pad, "jstars netplay: no pause: {} at frame {}",
+                 now ? "battle, OPTIONS masked"
+                     : (s.pause_gate.Ended() ? "fight ended, OPTIONS back (post-fight menu)" : "no battle"),
+                 JStars::FrameClock::Frame());
+    }
+}
+
 void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
     if (!Enabled()) {
         return;
@@ -2697,8 +2740,20 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
         count = 0;
     }
     auto& s = Get();
+    if (s.opt.no_pause && boundary && s.phase == Phase::Linked && !Resim::InResim()) {
+        UpdatePauseGate(s);
+    }
     if (player == 0 && count > 0) {
         s.local = ToInput(data[count - 1]);
+        if (s.opt.no_pause) {
+            // Before anything reads s.local (delay-based Tick, resim LocalInput, suggestions): the input is sent, run
+            // and recorded masked, so both PCs see the same value.
+            if (s.pause_gate.NoteBlocked(s.local.buttons)) {
+                LOG_INFO(Lib_Pad, "jstars netplay: pause blocked in online fight (frame {})",
+                         JStars::FrameClock::Frame());
+            }
+            s.local.buttons = s.pause_gate.Mask(s.local.buttons);
+        }
         u8 b[8];
         s.local.ToBytes(b);
         u64 v = 0;
