@@ -30,6 +30,15 @@ bool RunAheadEnabled();
 /// run-ahead off: false (stock).
 bool RunAheadWantsRedZonePatching();
 
+/// JSTARS_NETPLAY_RESIM_DIRTY=1 (the dirty-page hint, netplay resim and run-ahead). Read once.
+bool DirtyHintRequested();
+
+/// The dirty-page hint is requested (and JSTARS_RUNAHEAD_REDZONE is not 0 with run-ahead on): the emulator turns on
+/// Windows guest red-zone patching before the eboot loads. The hint write-protects CPU pages, so any guest thread
+/// takes write faults, and a Windows exception frame lands in the red zone of the leaf function that faulted. Without
+/// the patching the hint stays off (resim_link Configure).
+bool DirtyHintWantsRedZonePatching();
+
 /// Registers the pad-read imports through the boundary thunk with the netplay hook (replaces the
 /// plain registrations; call instead of LIB_FUNCTION for scePadRead / ReadState / ReadStateExt).
 void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns);

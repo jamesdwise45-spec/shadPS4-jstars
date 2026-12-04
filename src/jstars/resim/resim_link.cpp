@@ -251,6 +251,18 @@ bool EnvOff(const char* name) {
     return v != nullptr && v[0] == '0';
 }
 
+// Write faults on tracked pages are safe for guest code only with the guest red-zone static patching on Windows:
+// the kernel builds the exception frame right below the faulting thread's rsp (with live AVX state from rsp-0x10),
+// over the System V red zone a leaf function keeps its locals in (CRI's HCA decoder, eboot .text+0x526170).
+// Elsewhere the kernel skips the red zone for signal frames.
+bool RedZoneSafe() {
+#ifdef _WIN32
+    return Core::WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
+#else
+    return true;
+#endif
+}
+
 bool EnvOn(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1';
@@ -265,7 +277,7 @@ Options ParseOptions() {
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_CLOCK_STOP"); v != nullptr && *v != '\0') {
         o.clock_stop = std::strtoull(v, nullptr, 10);
     }
-    o.dirty = EnvOn("JSTARS_NETPLAY_RESIM_DIRTY");
+    o.dirty = DirtyHintRequested();
     o.settle_fast = !EnvOff("JSTARS_NETPLAY_RESIM_SETTLE_FAST");
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_VERIFY"); v != nullptr && *v != '\0') {
         o.verify = static_cast<u32>(std::strtoul(v, nullptr, 10));
@@ -514,6 +526,9 @@ bool Configure(State& s, u64 boundary_rsp) {
         dirty_off = "off (needs parking)";
     } else if (Snapshot::ActiveGuestArbiter() == nullptr) {
         dirty_off = "off (no guest arbiter)";
+    } else if (!RedZoneSafe()) {
+        // Every handled write fault in a guest leaf function could overwrite its red-zone locals.
+        dirty_off = "OFF (needs the Windows guest red-zone patching, which was not on when the game loaded)";
     }
     if (dirty_off == nullptr) {
         if (!s.dirty) {
@@ -1479,6 +1494,16 @@ bool Enabled() {
 
 bool RunAheadEnabled() {
     return RaDecision().gate == RunAhead::Gate::On;
+}
+
+bool DirtyHintRequested() {
+    static const bool on = EnvOn("JSTARS_NETPLAY_RESIM_DIRTY");
+    return on;
+}
+
+bool DirtyHintWantsRedZonePatching() {
+    // JSTARS_RUNAHEAD_REDZONE=0 with run-ahead on: never (Configure then keeps the hint off).
+    return DirtyHintRequested() && !(RunAheadEnabled() && RaDecision().opt.red_zone == 0);
 }
 
 bool RunAheadWantsRedZonePatching() {

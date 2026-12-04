@@ -583,6 +583,13 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
             WindowsGuestRedZoneProtectionMode::StaticPatching);
         LOG_INFO(Config, "jstars run-ahead: guest red-zone patching on (page-protection faults must not overwrite "
                          "a leaf function's locals below rsp)");
+    } else if (JStars::Resim::Link::DirtyHintWantsRedZonePatching()) {
+        // jstars dirty-page hint (JSTARS_NETPLAY_RESIM_DIRTY=1): the same write faults on every guest thread.
+        WindowsGuestRedZoneProtection::SetActiveMode(
+            WindowsGuestRedZoneProtectionMode::StaticPatching);
+        LOG_INFO(Config, "jstars resim: guest red-zone patching on for the dirty-page hint "
+                         "(JSTARS_NETPLAY_RESIM_DIRTY=1; its write faults must not overwrite a leaf function's "
+                         "locals below rsp)");
     }
 #endif
 
