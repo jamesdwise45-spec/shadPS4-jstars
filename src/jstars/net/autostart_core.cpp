@@ -185,7 +185,6 @@ Output Route::StepProbe(const Observation& obs) {
         if (s == Screen::Save) {
             saw_save_ = true;
         }
-        after_save_ = s == Screen::Press && saw_save_;
         if (s == Screen::Press && std::exchange(saw_save_, false) && ++save_bounces_ >= t_.max_save_bounces) {
             screen_ = s;
             Fail("the game keeps asking to create save data (it went back to Press any button " +
@@ -304,23 +303,19 @@ Output Route::StepProbe(const Observation& obs) {
     };
     switch (s) {
     case Screen::Title:
-        confirm();
-        break;
     case Screen::Press:
-        // straight after the save screen: wait for the new save to be written before moving on (save_settle_frames)
-        if (!after_save_ || FramesPassed(obs, screen_since_, screen_flips_, t_.save_settle_frames)) {
-            confirm();
-        }
+        confirm();
         break;
     case Screen::Save:
         // "Save data loaded successfully" (OK only: Left does nothing) or, with no save, "create save data?" whose
         // cursor starts on No (tests/pad/boot_to_menu.txt: LEFT, then CROSS). The probe cannot read that dialog's
         // cursor (press/save +0x60 is all it knows), so timing stands in: the Left only once the screen has been up
-        // save_yes_frames game frames, a second Left save_yes_frames later (a first one the dialog was not taking yet), the
-        // Cross save_yes_frames after that; the same again before a repeat.
-        if (save_lefts_ == 0 ? FramesPassed(obs, screen_since_, screen_flips_, t_.save_yes_frames)
+        // save_yes_frames game frames, the Cross save_yes_frames after it; the same again before a repeat. ONE Left only:
+        // the cursor wraps, so a second Left on Yes goes back to No (pair 20261204-155017, shot after_left2). A Left the
+        // dialog was not taking yet shows as a return to the prompt: each return waits save_yes_frames longer.
+        if (save_lefts_ == 0 ? FramesPassed(obs, screen_since_, screen_flips_, t_.save_yes_frames * (1 + save_bounces_))
                              : FramesPassed(obs, left_at_, left_flips_, t_.save_yes_frames)) {
-            if (save_lefts_ < 2) {
+            if (save_lefts_ < 1) {
                 ++save_lefts_;
                 left_at_ = b, left_flips_ = obs.flips;
                 move(kLeft);

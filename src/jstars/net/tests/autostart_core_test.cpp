@@ -49,11 +49,9 @@ struct ToyOptions {
     bool new_save = false;       // no save: the save screen is "create save data?" (Yes / No, cursor on No); Cross
                                  // on No goes back to "Press any button", Yes saves and shows an OK dialog
     bool left_works = true;      // false: the cursor never reaches Yes (the prompt keeps coming back)
+    bool left_wraps = true;      // a Left on Yes goes back to No (the cursor wraps; pair 20261204-155017)
     int yes_settle = 50;         // the cursor reaches Yes this many boundaries after the Left (a Cross before that is No;
                                  // pair 9155107: Cross 20 boundaries after the Left was No)
-    int save_write = 0;          // > 0: Yes goes back to "Press any button" while the save is written for this many
-                                 // boundaries; a Cross there before that cancels it and the prompt comes back
-                                 // (pairs 20261204-152035 / 153602)
 };
 
 struct Toy {
@@ -66,7 +64,6 @@ struct Toy {
     int save_cursor = 1;      // new-save prompt: 0 Yes, 1 No
     int left_t = -1;          // the boundary (t) the Left was taken
     bool save_created = false;
-    bool save_pending = false; // save_write: Yes taken, the save not written yet
     int save_prompts = 0;
     bool p2_joined = false;
     uint64_t reads = 0;
@@ -150,12 +147,7 @@ struct Toy {
             }
             break;
         case S::Press:
-            if (save_pending && t >= o.save_write) {
-                save_pending = false;
-                save_created = true;
-            }
             if (Ready() && (e1 & kCross)) {
-                save_pending = false;
                 save_cursor = 1;
                 left_t = -1;
                 if (o.new_save && !save_created) ++save_prompts;
@@ -165,13 +157,17 @@ struct Toy {
         case S::Save:
             if (!Ready() || t < o.save_deaf) break;
             if (o.new_save && !save_created) {
-                if ((e1 & kLeft) && o.left_works && left_t < 0) left_t = t;
-                if (left_t >= 0 && t - left_t >= o.yes_settle) save_cursor = 0;
+                if ((e1 & kLeft) && o.left_works) {
+                    if (save_cursor == 0 && o.left_wraps) {
+                        save_cursor = 1; // wraps back to No
+                        left_t = -1;
+                    } else if (left_t < 0) {
+                        left_t = t;
+                    }
+                }
+                if (left_t >= 0 && t - left_t >= o.yes_settle) { save_cursor = 0; left_t = -2; }
                 if (e1 & kCross) {
-                    if (save_cursor == 0 && o.save_write > 0) {
-                        save_pending = true;
-                        Load(S::Press); // the game's own order: "Press any button" while the save is written
-                    } else if (save_cursor == 0) {
+                    if (save_cursor == 0) {
                         save_created = true;
                         Load(S::Save); // "saving", then the "save data created" OK
                     } else {
@@ -417,7 +413,10 @@ void TestNewSavePrompt() {
         char what[64];
         std::snprintf(what, sizeof(what), "new-save prompt, deaf %d", deaf);
         ExpectCharsel(r, what);
-        CHECK(r.history.find("save load press") == std::string::npos, "%s: never No (%s)", what, r.history.c_str());
+        // deaf 100: the one Left is lost on the first prompt (No once); the second prompt waits longer and takes Yes
+        if (deaf == 0) {
+            CHECK(r.history.find("save load press") == std::string::npos, "%s: never No (%s)", what, r.history.c_str());
+        }
         CHECK(r.presses_not_ready == 0 && r.other_visits == 0, "%s: clean (%d, %d)", what, r.presses_not_ready,
               r.other_visits);
     }
@@ -433,19 +432,6 @@ void TestNewSavePrompt() {
         const Result r = Run(o, true, true, 4, 20000, quick);
         CHECK(r.host_failed && r.fail.find("keeps asking") != std::string::npos, "too quick a Cross lands on No (%s)",
               r.fail.c_str());
-    }
-    // Yes goes back to "Press any button" while the save is written (the real game): the route leaves that screen
-    // alone until the save exists; a route that pressed Cross there at once (27e0ed6) never gets a save
-    {
-        ToyOptions o;
-        o.new_save = true;
-        o.save_write = 150;
-        ExpectCharsel(Run(o, true, true), "new-save prompt, save written behind Press any button");
-        Tuning eager;
-        eager.save_settle_frames = 0;
-        const Result r = Run(o, true, true, 4, 20000, eager);
-        CHECK(r.host_failed && r.fail.find("keeps asking") != std::string::npos,
-              "a Cross on Press any button before the save is written cancels it (%s)", r.fail.c_str());
     }
     // the prompt keeps coming back (Yes never taken): give up after the second return, long before the timeout
     ToyOptions o;
