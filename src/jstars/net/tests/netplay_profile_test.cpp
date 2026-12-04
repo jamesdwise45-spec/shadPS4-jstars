@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
               "tester resim settle + GPU journal");
         CHECK(Find(td, "JSTARS_FIGHTSTATE") == Profile::kBuiltinFightState, "tester list");
         CHECK(Find(td, "JSTARS_NETPLAY_END_EXIT_S") == "8", "tester close after end");
+        CHECK(Find(td, "JSTARS_NETPLAY_DET_VOICE") == "1", "tester voice-line agreement");
         CHECK(Find(td, "JSTARS_NETPLAY_PROFILE") == "<unset>", "profile var itself not re-set");
         t.v["JSTARS_NETPLAY_WINDOW"] = "4";
         t.v["JSTARS_NETPLAY_DET_TIME"] = "0";

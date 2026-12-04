@@ -77,6 +77,7 @@ EnvList TesterEnv() {
     e.emplace_back("JSTARS_NETPLAY_EPOCH", std::to_string(s.epoch_s));
     e.emplace_back("JSTARS_NETPLAY_RESIM_SETTLE", s.settle ? "1" : "0");
     e.emplace_back("JSTARS_NETPLAY_RESIM_GPU", s.gpu_journal ? "1" : "0");
+    e.emplace_back("JSTARS_NETPLAY_DET_VOICE", s.det_voice ? "1" : "0");
     e.emplace_back("JSTARS_NETPLAY_END_EXIT_S", std::to_string(s.end_exit_s));
     e.emplace_back("JSTARS_FIGHTSTATE", s.fightstate);
     return e;
@@ -204,6 +205,7 @@ std::string ConfigText(const GetEnvFn& get, const std::string& mode, const std::
         add("layout_floor", Word(g("JSTARS_NETPLAY_LAYOUT_FLOOR")));
     }
     add("movie", on_unless_0("JSTARS_NETPLAY_DET_MOVIE"));
+    add("voice", on_unless_0("JSTARS_NETPLAY_DET_VOICE")); // voice-line agreement (Input8.aux) must match
     add("max_delay", Set(g("JSTARS_NETPLAY_MAX_DELAY")) ? Word(g("JSTARS_NETPLAY_MAX_DELAY")) : std::string("0"));
     if (window == 0) {
         add("state_sync", on_unless_0("JSTARS_NETPLAY_STATE_SYNC"));

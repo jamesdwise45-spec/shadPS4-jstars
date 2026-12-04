@@ -108,6 +108,13 @@ int Detector::LearnedOwner(int player) const {
     if (player < 0 || player >= kMaxPlayers) {
         return -1;
     }
+    int pressing = 0;
+    for (const int c : credited_) {
+        pressing += c > 0 ? 1 : 0;
+    }
+    if (pressing >= 2) {
+        return LearnedOwnerFirsts(player);
+    }
     const auto& v = votes_[size_t(player)];
     int total = 0, best = -1;
     for (int f = 0; f < kMaxFighters; ++f) {
@@ -122,10 +129,64 @@ int Detector::LearnedOwner(int player) const {
     return best;
 }
 
+int Detector::LearnedOwnerFirsts(int player) const {
+    const auto& own = firsts_[size_t(player)];
+    std::array<int, kMaxFighters> net{};
+    int best = 0;
+    for (int f = 0; f < kMaxFighters; ++f) {
+        net[size_t(f)] = own[size_t(f)];
+        for (int q = 0; q < kMaxPlayers; ++q) {
+            if (q != player) {
+                net[size_t(f)] -= firsts_[size_t(q)][size_t(f)];
+            }
+        }
+        if (net[size_t(f)] > net[size_t(best)]) {
+            best = f;
+        }
+    }
+    const int best_net = net[size_t(best)];
+    int second_net = 0;
+    for (int f = 0; f < kMaxFighters; ++f) {
+        if (f != best) {
+            second_net = std::max(second_net, net[size_t(f)]);
+        }
+    }
+    if (best_net < cfg_.learn_votes || best_net <= second_net || own[size_t(best)] < cfg_.learn_votes ||
+        3 * own[size_t(best)] < credited_[size_t(player)]) {
+        return -1;
+    }
+    return best;
+}
+
+int Detector::ReadsPerFrame() const {
+    if (reads_hist_.empty()) {
+        return 1;
+    }
+    std::array<int, 9> n{};
+    for (const int r : reads_hist_) {
+        ++n[size_t(std::clamp(r, 1, 8))];
+    }
+    int best = 1;
+    for (int r = 2; r <= 8; ++r) {
+        if (n[size_t(r)] > n[size_t(best)]) {
+            best = r;
+        }
+    }
+    return best;
+}
+
+void Detector::EndGameFrame() {
+    reads_hist_.push_back(reads_in_frame_);
+    while (reads_hist_.size() > 64) {
+        reads_hist_.pop_front();
+    }
+}
+
 void Detector::StartWatch(Watch& w, int player) {
     w.row.id = next_id_++;
     w.row.player = player;
     w.row.press_frame = have_last_ ? frame_ - 1 : -1;
+    w.row.reads_per_frame = ReadsPerFrame();
     uint32_t quiet = 0, valid = 0;
     for (int f = 0; f < kMaxFighters; ++f) {
         w.base[f] = have_last_ ? last_.fighters[size_t(f)] : FighterSample{};
@@ -210,6 +271,18 @@ void Detector::OnGameInput(int player, uint32_t buttons, bool rerun, double t_ms
 }
 
 void Detector::OnSample(const Sample& s) {
+    // A later pad's read in the same game frame (2P netplay: pad 1, then pad 2): no simulation ran since the
+    // previous boundary, so it is not a new frame.
+    if (cfg_.group_pad_reads && s.read_pad >= 0 && last_read_pad_ >= 0 && s.read_pad > last_read_pad_) {
+        last_read_pad_ = s.read_pad;
+        ++reads_in_frame_;
+        return;
+    }
+    if (reads_in_frame_ > 0) {
+        EndGameFrame();
+    }
+    reads_in_frame_ = 1;
+    last_read_pad_ = s.read_pad;
     if (s.rerun) {
         for (auto& w : watches_) {
             if (w.sampling) {
@@ -332,16 +405,26 @@ void Detector::Finish(Watch& w) {
     if (r.fired.empty()) {
         r.fired = "-";
     }
-    // Auto owner: a quiet press whose reaction was found votes for its fighter.
-    if (r.reaction_frame >= 0 && r.quiet && r.fighter >= 0 && r.player >= 0 && r.player < kMaxPlayers &&
-        r.owner_source != "set") {
-        ++votes_[size_t(r.player)][size_t(r.fighter)];
-    }
     int64_t first = -1;
     for (int f = 0; f < kMaxFighters; ++f) {
         if (w.fighter_fired[f] >= 0 && (first < 0 || w.fighter_fired[f] < first)) {
             first = w.fighter_fired[f];
         }
+    }
+    // Auto owner (2P): the fighters that reacted first, soon after the press, get credit for this player.
+    if (first >= 0 && r.press_frame >= 0 && first - r.press_frame <= cfg_.learn_window && r.player >= 0 &&
+        r.player < kMaxPlayers) {
+        ++credited_[size_t(r.player)];
+        for (int f = 0; f < kMaxFighters; ++f) {
+            if (w.fighter_fired[f] == first) {
+                ++firsts_[size_t(r.player)][size_t(f)];
+            }
+        }
+    }
+    // Auto owner: a quiet press whose reaction was found votes for its fighter.
+    if (r.reaction_frame >= 0 && r.quiet && r.fighter >= 0 && r.player >= 0 && r.player < kMaxPlayers &&
+        r.owner_source != "set") {
+        ++votes_[size_t(r.player)][size_t(r.fighter)];
     }
     r.first_fighters.clear();
     r.owner_first = false;
@@ -385,7 +468,7 @@ std::string Detector::CsvHeader() {
     return "kind,id,player,fighter,owner_source,buttons,press_frame,press_ms,press_abs_ms,seen_frame,seen_in_rerun,"
            "reaction_frame,latency_frames,signals,state_frame,jump_frame,move_frame,anim_frame,first_fighters,fired,"
            "owner_first,quiet,reaction_ms,present_lo_ms,present_ms,present_abs_ms,latency_ms,frame_ms,rerun_samples,"
-           "netplay,delay,rtt_ms,resims,max_depth,mispredicted";
+           "netplay,delay,rtt_ms,resims,max_depth,mispredicted,reads_per_frame";
 }
 
 std::string Detector::CsvLine(const Row& r) {
@@ -400,7 +483,7 @@ std::string Detector::CsvLine(const Row& r) {
       << ',' << Num(r.reaction_ms) << ',' << Num(r.present_lo_ms) << ',' << Num(r.present_ms) << ','
       << Num(r.present_abs_ms) << ',' << Num(r.latency_ms) << ',' << Num(r.frame_ms) << ',' << r.rerun_samples
       << ',' << (r.net.netplay ? 1 : 0) << ',' << r.net.delay << ',' << Num(r.net.rtt_ms) << ',' << r.net.resims
-      << ',' << r.net.max_depth << ',' << r.net.mispredicted;
+      << ',' << r.net.max_depth << ',' << r.net.mispredicted << ',' << r.reads_per_frame;
     return o.str();
 }
 

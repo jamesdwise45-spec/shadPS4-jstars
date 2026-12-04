@@ -48,10 +48,11 @@ struct State {
             out << Detector::CsvLine(r) << '\n';
             ++rows;
             LOG_INFO(Lib_Pad,
-                     "jstars latency: {} press {} player {} fighter {}: reaction frame {} ({} frames, {}), {:.1f} ms "
-                     "press to present{}",
-                     r.kind, r.id, r.player + 1, r.fighter, r.reaction_frame, r.latency_frames,
-                     SignalNames(r.signals), r.latency_ms, r.quiet ? "" : " (fighter not idle at the press)");
+                     "jstars latency: {} press {} player {} fighter {} ({}): reaction game frame {} ({} frames, {}), "
+                     "{:.1f} ms press to present, {} pad reads per frame{}",
+                     r.kind, r.id, r.player + 1, r.fighter, r.owner_source, r.reaction_frame, r.latency_frames,
+                     SignalNames(r.signals), r.latency_ms, r.reads_per_frame,
+                     r.quiet ? "" : " (fighter not idle at the press)");
         }
         out.flush();
     }
@@ -112,6 +113,11 @@ void Decide() {
             cfg.triggers = m;
         }
     }
+    // Netplay's frame clock makes every main-thread pad read a boundary (unless JSTARS_NETPLAY_BOUNDARY=flip): group
+    // one game frame's reads (pad 1, pad 2) into one sample. Offline boundaries are one per frame already.
+    if (const std::string np = Env("JSTARS_NETPLAY"); !np.empty() && np != "0") {
+        cfg.group_pad_reads = Env("JSTARS_NETPLAY_BOUNDARY") != "flip";
+    }
     cfg.probe_buttons = g_probe_buttons;
     if (const std::string b = Env("JSTARS_LATENCY_BUTTONS"); !b.empty()) {
         cfg.probe_buttons = PadScript::ParseButtons(b);
@@ -137,7 +143,8 @@ void Decide() {
     s->out << "# jstars latency probe: fighters " << owner(0) << ',' << owner(1)
            << "; triggers " << SignalNames(cfg.triggers) << "; seen buttons 0x" << std::hex << cfg.probe_buttons
            << std::dec << "; script probe steps " << g_probe_steps << "; local player "
-           << (s->local_player < 0 ? std::string("pad") : std::to_string(s->local_player + 1)) << '\n';
+           << (s->local_player < 0 ? std::string("pad") : std::to_string(s->local_player + 1))
+           << "; frames are game frames" << (cfg.group_pad_reads ? " (pad reads of one frame grouped)" : "") << '\n';
     s->out << Detector::CsvHeader() << '\n';
     s->out.flush();
     LOG_INFO(Lib_Pad, "jstars latency: probe on, writing {} ({} probe steps in the pad script; triggers {})", path,
@@ -173,7 +180,7 @@ void OnScriptPress(int pad, u32 buttons) {
     s->det.OnPress(player, buttons, s->Ms(now), State::AbsMs(now));
 }
 
-void OnBoundary() {
+void OnBoundary(int pad) {
     if (!g_decided.load(std::memory_order_acquire)) {
         (void)PadScript::Enabled(); // loads the script first (its probe steps decide the default)
         Decide();
@@ -184,6 +191,7 @@ void OnBoundary() {
     }
     Sample smp;
     smp.rerun = Resim::InResim(); // still true at the boundary that ends a re-run frame
+    smp.read_pad = pad;
     Resim::Rewind::BeginReads();
     for (int i = 0; i < kMaxFighters; ++i) {
         Resim::Rewind::FighterProbe fp;
