@@ -23,6 +23,39 @@ bool On(const std::string& v) {
     return l == "1" || l == "on" || l == "true" || l == "yes";
 }
 
+// "<ms>" -> value, "off"/"none"/negative -> -1, unset/junk -> fallback.
+double Millis(const std::string& v, double fallback) {
+    const std::string l = Lower(v);
+    if (l.empty()) {
+        return fallback;
+    }
+    if (l == "off" || l == "none" || l == "no" || l == "false") {
+        return -1.0;
+    }
+    try {
+        size_t used = 0;
+        const double d = std::stod(l, &used);
+        if (used != l.size() || !(d == d) || d > 1000.0) {
+            return fallback;
+        }
+        return d < 0 ? -1.0 : d;
+    } catch (...) {
+        return fallback;
+    }
+}
+
+std::string MsName(double v) {
+    if (v < 0) {
+        return "off";
+    }
+    std::string s = std::to_string(v);
+    s.erase(s.find_last_not_of('0') + 1);
+    if (!s.empty() && s.back() == '.') {
+        s.pop_back();
+    }
+    return s;
+}
+
 std::uint32_t StockImages(std::uint32_t min_count, std::uint32_t max_count) {
     std::uint32_t n = min_count + 1;
     if (max_count > 0) {
@@ -45,6 +78,13 @@ Config Parse(const std::function<std::string(const char*)>& env) {
         c.present_mode = PresentMode::Fifo;
     } else if (pm == "fifo_relaxed" || pm == "fiforelaxed") {
         c.present_mode = PresentMode::FifoRelaxed;
+    }
+    c.pace_margin_ms = Millis(env("JSTARS_LOWLAT_PACE_MARGIN"), c.pace_margin_ms);
+    c.pace_lead_ms = Millis(env("JSTARS_LOWLAT_PACE_LEAD"), c.pace_lead_ms);
+    if (const std::string pace = Lower(env("JSTARS_LOWLAT_PACE"));
+        pace == "0" || pace == "off" || pace == "false" || pace == "no") {
+        c.pace_margin_ms = -1.0;
+        c.pace_lead_ms = -1.0;
     }
     const std::string im = Lower(env("JSTARS_LOWLAT_IMAGES"));
     if (im == "min" || im == "1") { // "1" = the switch's on value: the minimum
@@ -87,7 +127,26 @@ std::string Describe(const Config& c) {
     s += PresentModeName(c.present_mode);
     s += " images=";
     s += c.images_min ? std::string("min") : c.images > 0 ? std::to_string(c.images) : std::string("stock");
+    s += " pace=" + MsName(c.pace_margin_ms) + "/" + MsName(c.pace_lead_ms);
     return s;
+}
+
+double PacedPresentTime(const Config& c, double ready, double last_present, double last_slot, double period) {
+    double t = ready;
+    if (period <= 0) {
+        return t;
+    }
+    if (c.pace_margin_ms >= 0 && last_present >= 0) {
+        // No sooner than one flip period (minus the margin) after the previous present: a late frame is not followed
+        // by a short one.
+        t = std::max(t, last_present + period - std::min(c.pace_margin_ms, period));
+    }
+    if (c.pace_lead_ms >= 0 && last_slot >= 0) {
+        // No sooner than LEAD ms before this frame's own slot (last_slot + period): the present keeps a fixed phase
+        // ahead of the slot grid, so submit jitter up to (slot - LEAD - ready) does not reach the screen.
+        t = std::max(t, last_slot + period - std::min(c.pace_lead_ms, period));
+    }
+    return t;
 }
 
 bool PresentEarly(const Config& c, std::int32_t index, std::size_t queued, bool resim) {
@@ -139,8 +198,10 @@ void StageLog::GpuDone(std::uint64_t seq, double t) {
     At(seq).gpu_done = t;
 }
 
-FrameStage& StageLog::Present(std::uint64_t seq, double t, double cpu_ms, std::uint64_t vblank, bool early) {
+FrameStage& StageLog::Present(std::uint64_t seq, double t, double cpu_ms, std::uint64_t vblank, bool early,
+                              double hold_ms) {
     FrameStage& f = At(seq);
+    f.hold = hold_ms;
     f.present = t;
     f.present_cpu = cpu_ms;
     f.vblank = vblank;

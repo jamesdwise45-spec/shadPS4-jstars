@@ -45,10 +45,11 @@ struct State {
         const double present = f.present - t0ms;
         const double submit = f.submit >= 0 ? f.submit - t0ms : present;
         const double interval = frame == 0 ? 0.0 : present - last_present;
-        out << fmt::format("{},{},{:.3f},{:.3f},{:.3f},{:.3f},{},{},{},{:.3f},{:.3f},{:.3f},{:.3f},{}\n", frame,
+        out << fmt::format("{},{},{:.3f},{:.3f},{:.3f},{:.3f},{},{},{},{:.3f},{:.3f},{:.3f},{:.3f},{},{:.3f}\n", frame,
                            f.vblank, submit, present, interval, present - submit, f.missed, f.compiles,
                            f.pad_reads, f.pad_to_present, f.gpu_done >= 0 ? f.gpu_done - t0ms : -1.0,
-                           f.slotted ? f.slot - t0ms : -1.0, f.present_cpu, f.early ? 1 : 0);
+                           f.slotted ? f.slot - t0ms : -1.0, f.present_cpu, f.early ? 1 : 0,
+                           f.hold);
         last_present = present;
         if (++frame % 30 == 0) {
             out.flush();
@@ -83,7 +84,7 @@ State* Load() {
         return nullptr;
     }
     s->out << "frame,vblank,submit_ms,present_ms,interval_ms,submit_to_present_ms,missed_slots,"
-              "shader_compiles,pad_reads,pad_to_present_ms\n";
+              "shader_compiles,pad_reads,pad_to_present_ms,gpu_done_ms,slot_ms,present_cpu_ms,early,hold_ms\n";
     LOG_INFO(Lib_VideoOut, "jstars telemetry: writing {}", path);
     return s;
 }
@@ -158,7 +159,7 @@ void OnMark(const char* name) {
     }
 }
 
-void OnFramePresented(u64 seq, u64 vblank, bool early, double present_cpu_ms) {
+void OnFramePresented(u64 seq, u64 vblank, bool early, double present_cpu_ms, double hold_ms) {
     LatencyProbe::OnFramePresented();
     auto* s = Get();
     if (s == nullptr) {
@@ -170,7 +171,7 @@ void OnFramePresented(u64 seq, u64 vblank, bool early, double present_cpu_ms) {
         s->started = true;
         s->t0 = now;
     }
-    LowLat::FrameStage& f = s->stages.Present(seq, State::Abs(now), present_cpu_ms, vblank, early);
+    LowLat::FrameStage& f = s->stages.Present(seq, State::Abs(now), present_cpu_ms, vblank, early, hold_ms);
     f.missed = s->missed;
     f.compiles = s->compiles.exchange(0, std::memory_order_relaxed);
     f.pad_reads = s->pad_reads;
