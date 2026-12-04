@@ -14,6 +14,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <intrin.h>
 #else
 #include <pthread.h>
 #include <time.h>
@@ -36,16 +37,34 @@ u64 ThisThreadId() {
 #endif
 }
 
+#ifdef _WIN32
+// QueryThreadCycleTime counts in timestamp-counter ticks; GetThreadTimes only moves in 15.6 ms
+// steps, far too coarse for one 33 ms frame. Calibrate ticks per millisecond once against the
+// performance counter.
+double TicksPerMs() {
+    static const double ticks_per_ms = [] {
+        LARGE_INTEGER f, q0, q1;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&q0);
+        const u64 t0 = __rdtsc();
+        do {
+            QueryPerformanceCounter(&q1);
+        } while (static_cast<double>(q1.QuadPart - q0.QuadPart) * 1000.0 / f.QuadPart < 20.0);
+        const u64 t1 = __rdtsc();
+        const double ms = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1000.0 / f.QuadPart;
+        return static_cast<double>(t1 - t0) / ms;
+    }();
+    return ticks_per_ms;
+}
+#endif
+
 double ThisThreadCpuMs() {
 #ifdef _WIN32
-    FILETIME create, exit, kernel, user;
-    if (!GetThreadTimes(GetCurrentThread(), &create, &exit, &kernel, &user)) {
+    ULONG64 cycles = 0;
+    if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) {
         return 0.0;
     }
-    const auto to_u64 = [](FILETIME f) {
-        return (static_cast<u64>(f.dwHighDateTime) << 32) | f.dwLowDateTime;
-    };
-    return static_cast<double>(to_u64(kernel) + to_u64(user)) / 10000.0; // 100 ns units
+    return static_cast<double>(cycles) / TicksPerMs();
 #else
     timespec ts{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -80,6 +99,9 @@ State* Load() {
     }
     s->out << "frame,wall_ms,flips,pad_reads,other_thread_reads,main_cpu_ms,flip_thread\n";
     LOG_INFO(Lib_Pad, "jstars frame clock: writing {}", path);
+#ifdef _WIN32
+    LOG_INFO(Lib_Pad, "jstars frame clock: {:.0f} cycle-counter ticks per ms", TicksPerMs());
+#endif
     return s;
 }
 
