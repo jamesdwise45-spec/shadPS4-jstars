@@ -202,6 +202,13 @@ void Paint(const View& v, double now, HubPainter::PageHits* hits) {
         return Art::TextWidth(t, st);
     };
 
+    if (!(io.DisplaySize.x >= 1 && io.DisplaySize.y >= 1)) { // minimised: nothing to paint or click
+        if (hits != nullptr) {
+            hits->rows.clear();
+            hits->buttons.clear();
+        }
+        return;
+    }
     std::size_t focus = 0;
     L::Input in;
     in.window_w = io.DisplaySize.x;

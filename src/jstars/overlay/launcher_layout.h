@@ -159,15 +159,30 @@ inline std::vector<std::string> Wrap(std::string_view text, float size, float ma
     return lines;
 }
 
-/// The text shortened from the left with "..." until it fits (a folder keeps its last parts).
-inline std::string FitFromLeft(std::string text, float size, float max_w, const Measure& m) {
+/// The text shortened from the left with "..." until it fits (a folder keeps its last parts). It
+/// is cut only where a UTF-8 character starts, and the cut is found by halving (a few measures).
+inline std::string FitFromLeft(const std::string& text, float size, float max_w, const Measure& m) {
     if (m(text, size) <= max_w) {
         return text;
     }
-    while (!text.empty() && m("..." + text, size) > max_w) {
-        text.erase(0, 1);
+    std::vector<std::size_t> starts; // where each character starts, then the end
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) {
+            starts.push_back(i);
+        }
     }
-    return "..." + text;
+    starts.push_back(text.size());
+    // the first start whose tail fits (the empty tail always counts as fitting)
+    std::size_t lo = 0, hi = starts.size() - 1;
+    while (lo < hi) {
+        const std::size_t mid = (lo + hi) / 2;
+        if (m("..." + text.substr(starts[mid]), size) <= max_w) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return "..." + text.substr(starts[lo]);
 }
 
 inline float GuideWidth(const std::vector<GuideItem>& items, float size, const Grid& g, const Measure& m) {
@@ -186,6 +201,10 @@ inline float GuideWidth(const std::vector<GuideItem>& items, float size, const G
 
 inline Output Compute(const Input& in, const Measure& m, const Grid& g = kGrid) {
     Output o;
+    if (!(in.window_w >= 1 && in.window_h >= 1)) { // minimised (0 x 0): nothing to place
+        o.scale = 0;
+        return o;
+    }
     o.scale = std::min(in.window_w / 1920.0f, in.window_h / 1080.0f);
     o.offset_x = (in.window_w - 1920.0f * o.scale) / 2;
     o.offset_y = (in.window_h - 1080.0f * o.scale) / 2;

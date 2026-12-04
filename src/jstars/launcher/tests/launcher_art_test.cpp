@@ -8,10 +8,14 @@
 // of the game font; with JSTARS_FONT_METRICS=<font_metrics.json from the art folder> the real
 // metrics are used as well. No game data is needed.
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <new>
+#include <stdexcept>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -19,6 +23,7 @@
 
 #include "jstars/launcher/launcher_model.h"
 #include "jstars/netcore/tests/check.h"
+#include "jstars/overlay/async_decoder.h"
 #include "jstars/overlay/launcher_layout.h"
 
 namespace L = JStars::Overlay::LauncherLayout;
@@ -249,6 +254,114 @@ int main(int argc, char** argv) {
               "art for %s", key);
     }
     CHECK(L::FindRowArt("unknown") == nullptr, "no art for unknown rows");
+
+    // minimised (0 x 0, review item 9): nothing laid out, nothing NaN
+    for (const auto& [w, h] : std::vector<std::pair<float, float>>{{0, 0}, {0, 540}, {960, 0}, {0.5f, 0.5f},
+                                                                    {std::nanf(""), 540}}) {
+        const L::Output o = L::Compute(MainPage(w, h, 1, "Enhanced", long_path), Wide);
+        CHECK(o.rows.empty() && o.scale == 0 && o.help_lines.empty() && o.window.w == 0 && o.guide.w == 0,
+              "%gx%g: nothing laid out", w, h);
+    }
+    CHECK(L::Compute(MainPage(1, 1, 1, "Enhanced", long_path), Wide).rows.size() == 6, "1x1 still laid out");
+
+    // a path is cut only where a UTF-8 character starts (review item 11), keeping the longest tail that fits
+    {
+        // a 2, 3 and 4 byte character each: Zoe and Muller with accents, a katakana folder, an emoji
+        const std::string p = "C:\\Users\\Zo\xC3\xAB M\xC3\xBCller\\\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0\\"
+                              "\xF0\x9F\x8E\xAE J-Stars\\CUSA01593";
+        int cuts = 0;
+        bool good = true;
+        for (float max_w = 0; max_w <= 1400; max_w += 3) {
+            const std::string v = L::FitFromLeft(p, 26, max_w, Wide);
+            if (v == p) {
+                good = good && Wide(p, 26) <= max_w;
+                continue;
+            }
+            ++cuts;
+            const std::string tail = v.substr(3);
+            const bool starts_char = tail.empty() || (static_cast<unsigned char>(tail[0]) & 0xC0) != 0x80;
+            const bool suffix = v.rfind("...", 0) == 0 && p.ends_with(tail);
+            const bool fits = tail.empty() || Wide(v, 26) <= max_w;
+            // one more character would not fit
+            std::size_t k = p.size() - tail.size();
+            bool longest = k == 0;
+            if (k > 0) {
+                do {
+                    --k;
+                } while (k > 0 && (static_cast<unsigned char>(p[k]) & 0xC0) == 0x80);
+                longest = Wide("..." + p.substr(k), 26) > max_w;
+            }
+            if (!(starts_char && suffix && fits && longest)) {
+                good = false;
+                std::printf("   cut at %.0f: '%s'\n", max_w, v.c_str());
+            }
+        }
+        CHECK(good && cuts > 100, "UTF-8 path cuts (%d widths)", cuts);
+    }
+
+    // the image decoder (review item 8): a throw drops only that piece, a stop does not decode the rest
+    {
+        using D = JStars::Overlay::AsyncDecoder;
+        const auto wait_for = [](D& d, std::size_t n) {
+            std::vector<D::Done> got;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (got.size() < n && std::chrono::steady_clock::now() < until) {
+                for (auto& x : d.Take(64)) {
+                    got.push_back(std::move(x));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return got;
+        };
+        D d([](const std::filesystem::path& path, D::Done& out) {
+            const std::string n = path.string();
+            if (n == "huge") {
+                throw std::bad_alloc();
+            }
+            if (n == "odd") {
+                throw std::runtime_error("damaged");
+            }
+            if (n == "int") {
+                throw 7;
+            }
+            out.w = out.h = 2;
+            out.rgba.assign(n == "short" ? 5 : 16, 0xAB);
+        });
+        for (const char* f : {"a", "huge", "b", "odd", "int", "short", "c"}) {
+            d.Queue(1, f, f);
+        }
+        const auto got = wait_for(d, 7);
+        int good = 0, empty = 0;
+        for (const auto& x : got) {
+            const bool ok = x.file == "a" || x.file == "b" || x.file == "c";
+            CHECK(ok ? x.rgba.size() == 16 && x.w == 2 : x.rgba.empty() && x.w == 0, "decoded %s", x.file.c_str());
+            (ok ? good : empty) += 1;
+        }
+        CHECK(got.size() == 7 && good == 3 && empty == 4 && d.Pending() == 0,
+              "every job comes back, the bad ones empty (%zu back)", got.size());
+        d.Queue(2, "after", "d");
+        CHECK(wait_for(d, 1).size() == 1, "the worker lives on after a throw");
+
+        // closing during a long first-run decode: ends after the job in hand
+        double close_ms = 0;
+        {
+            D slow([](const std::filesystem::path&, D::Done& out) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                out.w = out.h = 1;
+                out.rgba.assign(4, 1);
+            });
+            for (int i = 0; i < 200; ++i) {
+                slow.Queue(1, std::to_string(i), "x");
+            }
+            CHECK(wait_for(slow, 1).size() == 1, "slow decoder started");
+            const auto t0 = std::chrono::steady_clock::now();
+            slow.Stop();
+            close_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            CHECK(slow.Pending() <= 3, "the queue is dropped (%d decoded, not taken)", slow.Pending());
+        }
+        CHECK(close_ms < 500, "stop took %.0f ms (the queue alone is 4 s)", close_ms);
+        RESULT("decoder_stop_ms", "%.0f", close_ms);
+    }
 
     // the opening: ends by 1.5 s, any input ends it, and it never plays when it should not
     {

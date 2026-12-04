@@ -24,6 +24,7 @@
 #include "common/path_util.h"
 #include "imgui/imgui_texture.h"
 #include "jstars/assets/hub_art_job.h"
+#include "jstars/overlay/async_decoder.h"
 #include "jstars/overlay/hub_art.h"
 
 namespace JStars::Overlay::Art {
@@ -59,88 +60,28 @@ bool g_launcher = false;
 
 // PNGs decoded on a worker thread for the PixelUploader; Pump() hands them over on the caller's
 // thread. A generation number drops results of a folder that was read again meanwhile.
-class Decoder {
-public:
-    struct Done {
-        unsigned gen;
-        std::string file;
-        int w = 0, h = 0;
-        std::vector<unsigned char> rgba; // empty: unreadable
-    };
-
-    void Queue(unsigned gen, std::string file, fs::path path) {
-        {
-            std::lock_guard lock(mu_);
-            jobs_.push_back({gen, std::move(file), std::move(path)});
-            ++pending_;
-            if (!worker_.joinable()) {
-                worker_ = std::jthread([this](std::stop_token st) { Run(st); });
-            }
-        }
-        cv_.notify_one();
+void DecodePng(const fs::path& path, AsyncDecoder::Done& d) {
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<unsigned char> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (data.empty()) {
+        return;
     }
-
-    std::vector<Done> Take(std::size_t max) {
-        std::lock_guard lock(mu_);
-        std::vector<Done> out;
-        while (!done_.empty() && out.size() < max) {
-            out.push_back(std::move(done_.front()));
-            done_.pop_front();
-            --pending_;
-        }
-        return out;
+    int n = 0;
+    unsigned char* px = stbi_load_from_memory(data.data(), static_cast<int>(data.size()), &d.w, &d.h, &n, 4);
+    if (px == nullptr) {
+        return;
     }
-
-    int Pending() {
-        std::lock_guard lock(mu_);
-        return pending_;
+    try {
+        d.rgba.assign(px, px + static_cast<std::size_t>(d.w) * d.h * 4);
+    } catch (...) {
+        stbi_image_free(px);
+        throw;
     }
+    stbi_image_free(px);
+}
 
-private:
-    struct Job {
-        unsigned gen;
-        std::string file;
-        fs::path path;
-    };
-
-    void Run(std::stop_token st) {
-        while (true) {
-            Job job;
-            {
-                std::unique_lock lock(mu_);
-                if (!cv_.wait(lock, st, [&] { return !jobs_.empty(); })) {
-                    return;
-                }
-                job = std::move(jobs_.front());
-                jobs_.pop_front();
-            }
-            Done d{job.gen, std::move(job.file)};
-            std::ifstream in(job.path, std::ios::binary);
-            const std::vector<unsigned char> data((std::istreambuf_iterator<char>(in)),
-                                                  std::istreambuf_iterator<char>());
-            if (!data.empty()) {
-                int n = 0;
-                if (unsigned char* px = stbi_load_from_memory(data.data(), static_cast<int>(data.size()),
-                                                              &d.w, &d.h, &n, 4)) {
-                    d.rgba.assign(px, px + static_cast<std::size_t>(d.w) * d.h * 4);
-                    stbi_image_free(px);
-                }
-            }
-            std::lock_guard lock(mu_);
-            done_.push_back(std::move(d));
-        }
-    }
-
-    std::mutex mu_;
-    std::condition_variable_any cv_;
-    std::deque<Job> jobs_;
-    std::deque<Done> done_;
-    int pending_ = 0;
-    std::jthread worker_; // last: stopped and joined before the rest goes
-};
-
-Decoder& GetDecoder() {
-    static Decoder d;
+AsyncDecoder& GetDecoder() {
+    static AsyncDecoder d(DecodePng);
     return d;
 }
 
