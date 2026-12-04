@@ -255,7 +255,7 @@ int main(int argc, char** argv) {
         CHECK(F::WithBlockHint("Match settings differ.", true) == "Match settings differ.", "other reasons unchanged");
         CHECK(F::WithBlockHint("", true).empty(), "empty stays empty");
 
-        // the launcher page: Back is the default, Try anyway starts the match
+        // the launcher page: Try anyway is the default (always allow, owner 2026-12-04), Back is one Right away
         Model fm(Settings{}, ModelConfig{true, false, "tb1-test"});
         fm.SetBusy("Starting");
         fm.FirewallBlocked();
@@ -263,14 +263,14 @@ int main(int argc, char** argv) {
         CHECK(fv.dialog == DialogKind::FirewallBlocked && fv.dialog_title == F::BlockedTitle() &&
                   fv.dialog_text.size() == 1 && fv.buttons.size() == 2 && !fm.Busy(),
               "blocked dialog");
-        CHECK(fv.buttons[0].label == "Try anyway" && fv.buttons[1].label == "Back" && fv.buttons[1].focused,
-              "Back focused");
+        CHECK(fv.buttons[0].label == "Try anyway" && fv.buttons[1].label == "Back" && fv.buttons[0].focused,
+              "Try anyway focused");
+        fm.Feed(Input::Right);
         CHECK(fm.Feed(Input::Confirm) == Action::LinkBack && fm.GetDialog() == DialogKind::None, "Back");
         fm.FirewallBlocked();
         CHECK(fm.Feed(Input::Back) == Action::LinkBack, "Circle / Esc = Back");
         fm.FirewallBlocked();
-        fm.Feed(Input::Left);
-        CHECK(fm.Feed(Input::Confirm) == Action::LinkAnyway, "Try anyway");
+        CHECK(fm.Feed(Input::Confirm) == Action::LinkAnyway, "Try anyway: Cross at once");
         // one firewall question for every first online action: before the first lobby match too (Action::LinkCheck)
         {
             Model lm(Settings{}, ModelConfig{true, false, "tb1-test"});

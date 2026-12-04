@@ -525,7 +525,7 @@ Action Model::Activate(RowId id, int dir) {
 void Model::FirewallBlocked() {
     busy_.clear();
     OpenDialog(DialogKind::FirewallBlocked, Firewall::BlockedTitle(), {Firewall::BlockedText()},
-               {"Try anyway", "Back"}, 1);
+               {"Try anyway", "Back"}, 0); // always allow (owner 2026-12-04): Try anyway is the default
 }
 
 Action Model::DialogPick(int b) {

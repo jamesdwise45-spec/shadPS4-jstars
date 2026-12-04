@@ -49,7 +49,6 @@ struct State {
     Saved saved;
     std::shared_ptr<FwCheck> fw_check;
     std::shared_ptr<FwAdd> fw_add;
-    int fw_lobby = -1; // the lobby entry to open once the firewall helper is done
 };
 
 State& Get() {
@@ -153,12 +152,18 @@ void Handle(const Hub::Action& a) {
     case Hub::ActionKind::Close:
         break;
     case Hub::ActionKind::AllowFirewall: {
-        // the game's own question (owner 2026-12-04): one UAC prompt from this process, never silent; only the
-        // J-Stars allow rule is added or replaced, block rules are never touched (Firewall::RuleScript)
-        LOG_INFO(Lib_Pad, "jstars hub: firewall: Allow (the Windows prompt follows)");
+        // always allow, minimal setup (owner 2026-12-04): no question of ours; Windows' own UAC prompt from this process
+        // is the only one, never silent. Only the J-Stars allow rule is added or replaced, block rules are never touched
+        // (Firewall::RuleScript). A lobby entry behind it opens now, beside the prompt.
+        LOG_INFO(Lib_Pad, "jstars hub: firewall: rule due, the helper starts (the Windows prompt follows)");
+        if (s.fw_add) {
+            break; // one helper at a time (the model already keeps to this)
+        }
         auto add = std::make_shared<FwAdd>();
         s.fw_add = add;
-        s.fw_lobby = a.lobby;
+        if (a.lobby >= 0) {
+            LobbyController::Open(a.lobby, LobbyPlayer());
+        }
         const auto exe8 = Launcher::Firewall::SelfExe().u8string();
         const std::string exe(exe8.begin(), exe8.end());
         std::thread([add, exe] {
@@ -287,7 +292,7 @@ void Init() {
     s.model = std::make_unique<Hub::Model>(std::move(c));
     LOG_INFO(Lib_Pad, "jstars hub: {} profiles", ProfileList(*s.store).size());
     // the firewall question's status: read once, on its own thread (COM walks every rule; netsh); local only, nothing
-    // is sent anywhere. The hub asks when it is due (Hub::Model::set_firewall).
+    // is sent anywhere. When due, the helper starts at once (Hub::Model::set_firewall).
     auto check = std::make_shared<FwCheck>();
     s.fw_check = check;
     std::thread([check] {
@@ -316,12 +321,16 @@ bool Feed(Bridge::Input input) {
 void Poll() {
     auto& s = Get();
     if (s.fw_check) {
-        std::scoped_lock lock{s.fw_check->m};
-        if (s.fw_check->done) {
-            LOG_INFO(Lib_Pad, "jstars hub: firewall: question {}{}", s.fw_check->due ? "due" : "not due",
-                     s.fw_check->blocked ? " (a block rule names the game)" : "");
-            s.model->set_firewall(s.fw_check->due, s.fw_check->blocked);
+        bool done = false, due = false, blocked = false;
+        {
+            std::scoped_lock lock{s.fw_check->m};
+            done = s.fw_check->done, due = s.fw_check->due, blocked = s.fw_check->blocked;
+        }
+        if (done) {
             s.fw_check.reset();
+            LOG_INFO(Lib_Pad, "jstars hub: firewall: rule {}{}", due ? "due" : "not due",
+                     blocked ? " (a block rule names the game)" : "");
+            Handle(s.model->set_firewall(due, blocked));
         }
     }
     if (s.fw_add) {
@@ -334,10 +343,6 @@ void Poll() {
             s.fw_add.reset();
             LOG_INFO(Lib_Pad, "jstars hub: firewall rule {}", ok ? "added" : "not added (no at the prompt, or failed)");
             s.model->firewall_result(ok);
-            if (s.fw_lobby >= 0) {
-                LobbyController::Open(s.fw_lobby, LobbyPlayer());
-                s.fw_lobby = -1;
-            }
         }
     }
 }
