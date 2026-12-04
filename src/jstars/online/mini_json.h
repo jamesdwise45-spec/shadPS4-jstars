@@ -67,6 +67,14 @@ struct Value {
         obj.emplace_back(k, std::move(v));
         return obj.back().second;
     }
+    // Appends without looking for an earlier key (the parser: set() would scan every key, O(n^2) on a long object).
+    // With a repeated key the first one is what find() returns.
+    Value& add(std::string k, Value v)
+    {
+        if (type != Type::Object) { *this = object(); }
+        obj.emplace_back(std::move(k), std::move(v));
+        return obj.back().second;
+    }
     Value& push(Value v)
     {
         if (type != Type::Array) { *this = array(); }
@@ -203,7 +211,7 @@ struct Reader {
                 ++p;
                 Value x;
                 if (!value(x, depth + 1)) return false;
-                v.set(k, std::move(x));
+                v.add(std::move(k), std::move(x));
                 ws();
                 if (p < e && *p == ',') { ++p; continue; }
                 if (p < e && *p == '}') { ++p; return true; }
@@ -251,7 +259,7 @@ inline void write(const Value& v, std::string& out)
     case Value::Type::Number: {
         char b[32];
         const double d = v.num;
-        if (d == static_cast<double>(static_cast<long long>(d)) && d > -9.0e15 && d < 9.0e15)
+        if (d > -9.0e15 && d < 9.0e15 && d == static_cast<double>(static_cast<long long>(d)))   // range first: the cast
             std::snprintf(b, sizeof b, "%lld", static_cast<long long>(d));
         else std::snprintf(b, sizeof b, "%.17g", d);
         out += b;

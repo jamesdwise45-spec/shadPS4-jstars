@@ -50,10 +50,10 @@ struct Job {
     int id = 0;
     L::Request req;
 };
+// Parsed on the HTTP thread (PRERELEASE S10): the render thread never parses a server answer.
 struct Answer {
     int id = 0;
-    int status = 0;
-    std::string body;
+    L::Reply reply;
 };
 
 // The rooms transport, behind an interface so the screens never see it: today HTTPS polling (the Worker's v1 API); a
@@ -122,11 +122,18 @@ private:
                                ? cli->Get(job.req.path, headers)
                                : cli->Post(job.req.path, headers, job.req.body, "application/json");
                 if (res) {
-                    a.status = res->status;
-                    a.body = res->body;
+                    // capped: a longer answer is not parsed at all (PRERELEASE S10)
+                    a.reply = res->body.size() > L::kMaxAnswerBytes ? L::parse(res->status, "")
+                                                                    : L::parse(res->status, res->body);
+                    if (res->body.size() > L::kMaxAnswerBytes) {
+                        a.reply.err = L::Err::BadAnswer;
+                    }
                 } else {
                     cli.reset(); // a fresh connection next time
+                    a.reply = L::parse(0, "");
                 }
+            } else {
+                a.reply = L::parse(0, "");
             }
             std::scoped_lock lock{m_};
             answers_.push_back(std::move(a));
@@ -144,6 +151,9 @@ private:
 
 struct State {
     std::unique_ptr<L::Flow> flow;
+    // Flows replaced by a new Open() while requests were still out: they still get their own answers (a quick-match
+    // ticket is cancelled, a room is left), are never drawn and never hand off (PRERELEASE S1).
+    std::vector<std::unique_ptr<L::Flow>> retired;
     std::unique_ptr<Transport> http;
     std::string notice;   // the one-time "the online match ended" dialog after a return relaunch
     bool notice_checked = false;
@@ -293,7 +303,7 @@ std::string SaveBlob() {
     return blob;
 }
 
-// The Ready "save" digest (LOBBY_REVIEW F3) of the same blob: what the host's PC will boot from.
+// The digest of the same blob, for the log only (PRERELEASE S4: the joiner plays the host's save, nothing compares it).
 std::string SaveDigest(const std::string& blob) {
     if (blob.empty()) {
         return {};
@@ -309,7 +319,7 @@ std::string SaveDigest(const std::string& blob) {
 
 // Writes the hand-off and quits, but never while a save write runs (LOBBY_REVIEW F9): the backup worker must be idle, and
 // the write lock is held while the file is written and the quit is queued. Called every frame while pending; after 10 s
-// it goes ahead anyway (the launcher's own deadline is 8 s after the file appears).
+// it goes ahead anyway (the launcher's own deadline is kQuitGraceMs after the file appears).
 void TryHandoff() {
     auto& s = Get();
     if (!s.pending || s.handed_off) {
@@ -323,16 +333,21 @@ void TryHandoff() {
     const auto dir = SessionDir();
     if (!dir) {
         s.pending.reset();
+        s.pending_blob.clear();
+        if (s.flow != nullptr) {
+            s.flow->handoff_failed();
+        }
         return;
     }
     L::Handoff h = *s.pending;
-    // both PCs start from the same files: the host's save, stashed for the launcher's relaunch (session_save.h)
+    // both PCs start from the same files: the host's save, stashed for the launcher's relaunch of this session
+    // (session_save.h; no blob: the launcher gives both PCs an empty session save)
     if (!s.pending_blob.empty()) {
-        const bool ok = JStars::Online::SessionSave::StashBlob(*dir, s.pending_blob);
+        const bool ok = JStars::Online::SessionSave::StashBlob(*dir, h.sid, s.pending_blob);
         LOG_INFO(Lib_Pad, "jstars lobby: shared save {} ({} characters, {})", ok ? "stashed" : "NOT stashed",
                  s.pending_blob.size(), h.host ? "own" : "from the host");
     } else {
-        LOG_INFO(Lib_Pad, "jstars lobby: no shared save for this session; each PC boots its own");
+        LOG_INFO(Lib_Pad, "jstars lobby: no shared save for this session; both PCs start from an empty session save");
     }
     h.launch_id = LaunchId();
     h.made_ms = SteadyMs();
@@ -342,11 +357,21 @@ void TryHandoff() {
     fs::create_directories(file.parent_path(), ec);
     if (!Profile::WriteFileAtomic(file, L::handoff_json(h))) {
         LOG_ERROR(Lib_Pad, "jstars lobby: could not write the hand-off file");
+        JStars::Online::SessionSave::DropStash(*dir);
         s.pending.reset();
-        return; // stays on Connecting; the room's 120 s start window then closes it on the server
+        s.pending_blob.clear();
+        // a dialog, the other PC told (bye), OK closes the lobby and the pad goes back to the game (PRERELEASE S2)
+        if (s.flow != nullptr) {
+            s.flow->handoff_failed();
+        }
+        return;
     }
     s.pending.reset();
+    s.pending_blob.clear();
     s.handed_off = true;
+    if (s.flow != nullptr) {
+        s.flow->handoff_done();
+    }
     LOG_INFO(Lib_Pad, "jstars lobby: hand-off written ({}), quitting for the linked relaunch",
              h.host ? "host" : "join");
     SDL_Event quit{};
@@ -510,6 +535,33 @@ void PaintPlain(const HubPainter::PageView& p) {
     ImGui::End();
 }
 
+// Sends a retired flow's own requests (a /cancel, a /leave), writes its log lines; drops the rest (it never hands off,
+// never draws). A retired flow with nothing pending goes.
+void DrainRetired() {
+    auto& s = Get();
+    for (auto& f : s.retired) {
+        f->tick(NowMs());
+        for (int guard = 0; guard < 4; ++guard) {
+            auto outs = f->take();
+            if (outs.empty()) {
+                break;
+            }
+            for (auto& o : outs) {
+                if (o.kind == L::OutKind::Http) {
+                    if (s.http) {
+                        s.http->Send(o.id, std::move(o.req));
+                    } else {
+                        f->reply(o.id, L::parse(0, ""));
+                    }
+                } else if (o.kind == L::OutKind::Log) {
+                    AppendLog(o.log);
+                }
+            }
+        }
+    }
+    std::erase_if(s.retired, [](const std::unique_ptr<L::Flow>& f) { return f->pending() == 0; });
+}
+
 } // namespace
 
 bool Enhanced() {
@@ -565,6 +617,19 @@ void Open(int entry, const Player& player) {
         s.http = std::make_unique<Http>(c.signal_url);
     }
     c.pushed_updates = s.http && s.http->Pushes();
+    if (s.flow != nullptr) {
+        // the old flow keeps its outstanding requests (ids are process-wide): their answers reach it, not the new one
+        if (s.flow->screen() != L::Screen::Closed) {
+            s.flow->shutdown();
+        }
+        if (s.flow->pending() > 0) {
+            s.retired.push_back(std::move(s.flow));
+            if (s.retired.size() > 4) {
+                s.retired.erase(s.retired.begin());
+            }
+        }
+        DrainRetired();
+    }
     s.flow = std::make_unique<L::Flow>(std::move(c));
     s.closed_noted = false;
     s.flow->tick(NowMs());
@@ -679,7 +744,17 @@ void Poll() {
     s.flow->tick(NowMs());
     if (s.http) {
         for (const auto& a : s.http->Take()) {
-            s.flow->reply(a.id, a.status, a.body);
+            // to the flow that sent it; an answer nobody waits for is dropped (PRERELEASE S1)
+            if (s.flow->owns(a.id)) {
+                s.flow->reply(a.id, a.reply);
+                continue;
+            }
+            for (auto& f : s.retired) {
+                if (f->owns(a.id)) {
+                    f->reply(a.id, a.reply);
+                    break;
+                }
+            }
         }
         for (const auto& body : s.http->TakePushed()) {
             s.flow->push_room(body);
@@ -702,6 +777,16 @@ void Poll() {
             case L::OutKind::Handoff:
                 DoHandoff(o.handoff, o.save_blob);
                 break;
+            case L::OutKind::HandoffCancel:
+                // backed out of Connecting before the file was written: nothing is handed off, no stash is left
+                if (s.pending && !s.handed_off) {
+                    s.pending.reset();
+                    s.pending_blob.clear();
+                    if (const auto dir = SessionDir()) {
+                        JStars::Online::SessionSave::DropStash(*dir);
+                    }
+                }
+                break;
             case L::OutKind::Close:
                 HubPainter::SetNetplay(HubPainter::NetplayView{});
                 break;
@@ -711,6 +796,7 @@ void Poll() {
             }
         }
     }
+    DrainRetired();
     if (s.flow->unavailable() && !s.closed_noted) {
         s.closed_noted = true;
         s.closed_until = NowMs() + 5 * 60 * 1000; // F2: five minutes without asking again

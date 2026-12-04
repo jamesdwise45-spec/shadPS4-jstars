@@ -497,6 +497,26 @@ Firewall::Status QueryFirewall(const fs::path&) {
 }
 #endif
 
+/// The firewall query on its own thread (COM enumerates every rule of the PC: never on the UI thread). The thread
+/// holds only its own copies, so a launcher that quits first does not wait for it.
+std::future<Firewall::Status> QueryFirewallAsync(const fs::path& exe) {
+    auto promise = std::make_shared<std::promise<Firewall::Status>>();
+    std::future<Firewall::Status> f = promise->get_future();
+    std::thread([promise, exe] { promise->set_value(QueryFirewall(exe)); }).detach();
+    return f;
+}
+
+/// The same for a one-off decision at a game change: waits at most `ms`; past that the status is unknown (known =
+/// false: Firewall::Decide then asks nothing and blocks nothing).
+Firewall::Status QueryFirewallWithin(const fs::path& exe, int ms) {
+    std::future<Firewall::Status> f = QueryFirewallAsync(exe);
+    if (f.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
+        return f.get();
+    }
+    LOG_WARNING(Frontend, "jstars launcher: the firewall query took over {} ms; going on without it", ms);
+    return Firewall::Status{};
+}
+
 struct LogTail {
     fs::path path;
     std::uintmax_t offset = 0;
@@ -690,6 +710,7 @@ private:
     bool pads_up_ = false; // FrontForChoice opened the pads (StartGame lets them go again)
     // --lobby / JSTARS_LAUNCHER_AUTOSTART=lobby: no pages, the game starts unlinked into the lobby
     void StartLobby();
+    void StartLobbyFromMenu(); // the main page's "Online lobby" row (Action::LobbyStart)
     bool lobby_start_ = false;   // the next StartGame is the --lobby game (ApStart::Lobby)
     // TEST ONLY lobby autopilot (online/lobby_autopilot.h): role Off unless JSTARS_LOBBY_AUTOPILOT is set
     JStars::Online::Lobby::ApLauncher ap_;
@@ -752,6 +773,7 @@ private:
     bool link_blocked_ = false; // the running linked game started while a block rule existed
     std::optional<JStars::Online::Lobby::Handoff> prime_handoff_;
     double prime_next_query_ = 0.0;
+    std::future<Firewall::Status> prime_query_; // the running rule query (QueryFirewallAsync)
 #ifdef _WIN32
     SOCKET prime_socket_ = INVALID_SOCKET;
 #endif
@@ -779,7 +801,6 @@ void SDLCALL App::OnPicked(void* userdata, const char* const* files, int) {
 }
 
 void App::LoadState(const char* argv0) {
-    root_ = fs::current_path();
     user_ = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
     settings_path_ = user_ / "jstars" / "launcher.json";
     std::error_code ec;
@@ -801,6 +822,8 @@ void App::LoadState(const char* argv0) {
 #endif
     const char* base = SDL_GetBasePath();
     exe_ = base != nullptr ? FromUtf8(base) / name : fs::absolute(fs::path(argv0 ? argv0 : ""), ec);
+    // the release folder is the exe's, whatever folder the launcher was started from (PRERELEASE S3)
+    root_ = exe_.parent_path();
 
     settings_text_ = ReadText(settings_path_).value_or(std::string());
     std::string note;
@@ -1135,6 +1158,10 @@ void App::Handle(Action a) {
         break;
     case Action::RunDoctor:
         StartDoctor();
+        break;
+    case Action::LobbyStart:
+        Save(); // online may just have been turned on
+        StartLobbyFromMenu();
         break;
     case Action::AllowFirewall:
         if (!firewall_add_.valid()) {
@@ -1472,11 +1499,22 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     session_.netplay = role == Role::Host ? "host" : role == Role::Join ? "join" : "";
     // the shared save of a linked session (session_save.h): the lobby game that just ended left the host's save in
     // its session folder; a linked start runs on a copy of it, every other start removes the copy
+    // (bound to the lobby session id; join-by-code has none). Every linked start gets a session save root, never the
+    // players' own saves: the host's save, else an empty folder where the game makes a fresh save (PRERELEASE S3).
     std::string save_note;
+    const bool linked = role != Role::Off;
     const fs::path save_root = JStars::Online::SessionSave::PrepareRoot(
-        session_dir_, user_ / "jstars" / "session_save", root_ / "user" / "minimal_save", role != Role::Off,
-        &save_note);
+        session_dir_, lobby_link ? lobby->sid : std::string(), user_ / "jstars" / "session_save",
+        root_ / "user" / "minimal_save", linked, &save_note);
     LOG_INFO(Frontend, "jstars launcher: save: {}", save_note);
+    if (linked && save_root.empty()) {
+        LOG_ERROR(Frontend, "jstars launcher: no session save folder; the online match is not started");
+        model_->Notice("The online match could not start: its save folder could not be made.");
+        if (lobby_link) {
+            SendBye(*lobby);
+        }
+        return;
+    }
     session_dir_ = sessions / Session::Stamp(session_.started);
     std::error_code ec;
     fs::create_directories(session_dir_, ec);
@@ -1772,12 +1810,14 @@ bool App::TakeLobbyHandoff() {
     LB::Handoff h;
     if (const std::string why = LB::parse_handoff(*text, launch_id_, SteadyMs(), &h); !why.empty()) {
         LOG_ERROR(Frontend, "jstars launcher: lobby hand-off refused: {}", why);
+        JStars::Online::SessionSave::DropStash(session_dir_); // never reused by a later start
         return false;
     }
     const LB::Mode mine = model_->GetSettings().mode == Mode::Mode::Enhanced ? LB::Mode::Enhanced : LB::Mode::Base;
     // The game is this same exe, so its build always matches; only the mode can differ.
     if (const std::string why = LB::handoff_refusal(h, mine); !why.empty()) {
         LOG_ERROR(Frontend, "jstars launcher: lobby hand-off refused (mode)");
+        JStars::Online::SessionSave::DropStash(session_dir_);
         model_->Notice(why);
         return false;
     }
@@ -1797,7 +1837,7 @@ bool App::TakeLobbyHandoff() {
         return ContinueLink(h);
     } else {
         LOG_INFO(Frontend, "jstars launcher: lobby hand-off: back to the lobby");
-        if (link_blocked_ || QueryFirewall(exe_).blocked) {
+        if (link_blocked_ || QueryFirewallWithin(exe_, 1500).blocked) {
             h.reason = Firewall::WithBlockHint(h.reason, true);
         }
         link_blocked_ = false;
@@ -1812,7 +1852,8 @@ bool App::TakeLobbyHandoff() {
 bool App::ContinueLink(const JStars::Online::Lobby::Handoff& h) {
     using Role = Session::NetplayProfile::Role;
     {
-        const Firewall::Plan plan = Firewall::Decide(model_->GetSettings().online, QueryFirewall(exe_), primed_run_);
+        const Firewall::Plan plan =
+            Firewall::Decide(model_->GetSettings().online, QueryFirewallWithin(exe_, 1500), primed_run_);
         LOG_INFO(Frontend, "jstars launcher: firewall before the linked relaunch: {} ({})",
                  plan.decision == Firewall::Decision::Prime ? "ask now" : "skip", plan.why);
         if (Autopilot() && plan.decision != Firewall::Decision::Skip) {
@@ -1875,6 +1916,29 @@ void App::StartLobby() {
     lobby_start_ = false;
 }
 
+// The main page's "Online lobby": the game starts unlinked into the lobby exactly as --lobby does (JSTARS_LOBBY_OPEN=1,
+// this launcher's session folder, launch id and signal_url or the release default), never with a test autopilot.
+// The model already turned online on (through "Turn online on?") and asked the firewall question when it was due.
+void App::StartLobbyFromMenu() {
+    namespace LB = JStars::Online::Lobby;
+    const Settings& s = model_->GetSettings();
+    const std::string url = EffectiveSignalUrl(s);
+    if (!s.online || url.empty()) {
+        model_->Notice(url.empty() ? "No lobby server is set in this build." : "Online is off.");
+        return;
+    }
+    if (Autopilot()) {
+        LOG_WARNING(Frontend, "jstars launcher: Online lobby: the test autopilot is not used for a menu start");
+        ap_.cfg = {};
+    }
+    LB::Handoff h;
+    h.kind = LB::HandoffKind::Return;
+    h.mode = s.mode == Mode::Mode::Enhanced ? LB::Mode::Enhanced : LB::Mode::Base;
+    LOG_INFO(Frontend, "jstars launcher: Online lobby: the game starts into the lobby");
+    lobby_start_ = false;
+    StartGame(Session::NetplayProfile::Role::Off, &h);
+}
+
 // The launcher comes to the front for a choice between two games (pads open once, window up).
 void App::FrontForChoice() {
     if (!pads_up_) {
@@ -1901,19 +1965,23 @@ void App::SendBye(const JStars::Online::Lobby::Handoff& link) {
         cli.set_read_timeout(5, 0);
         cli.set_write_timeout(5, 0);
         const httplib::Headers headers{{"User-Agent", "jstars-launcher/1"}};
-        const auto res = cli.Post(req.path, headers, req.body, "application/json");
-        LOG_INFO(Frontend, "jstars launcher: bye sent ({})", res ? std::to_string(res->status) : "no answer");
+        (void)cli.Post(req.path, headers, req.body, "application/json"); // no log: the logger may be gone at exit
     }).detach();
+    LOG_INFO(Frontend, "jstars launcher: bye sent (in the background)");
 }
 
 void App::PollFirewallPrime() {
     if (!prime_.Active()) {
         return;
     }
+    // the rule query runs on its own thread; its answer is picked up here (PRERELEASE nit: never on the UI thread)
     bool rule = false;
-    if (Now() >= prime_next_query_) {
+    if (prime_query_.valid() && prime_query_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        rule = prime_query_.get().rule;
+    }
+    if (!prime_query_.valid() && Now() >= prime_next_query_) {
         prime_next_query_ = Now() + 0.5;
-        rule = QueryFirewall(exe_).rule;
+        prime_query_ = QueryFirewallAsync(exe_);
     }
     if (!prime_.Step(Now(), rule)) {
         return;
@@ -1967,7 +2035,7 @@ void App::OnGameExit(int code) {
         }
         const std::string why = Firewall::WithBlockHint(
             Session::NetplayEndText(link_, Mode::Name(model_->GetSettings().mode)),
-            link_blocked_ || QueryFirewall(exe_).blocked);
+            link_blocked_ || QueryFirewallWithin(exe_, 1500).blocked);
         link_blocked_ = false;
         LOG_INFO(Frontend, "jstars launcher: online session ended (linked {}, reason given {})",
                  link_.linked, !why.empty());

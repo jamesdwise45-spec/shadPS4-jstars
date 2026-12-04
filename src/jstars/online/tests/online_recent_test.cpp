@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Host test of src/jstars/online/online_recent.h: the Recent opponents store. Opt-in switch, newest first, one entry per name and server,
-// the cap, refused names (the rollback name undone only when it is one), no IP literal ever stored, and the salted server tag (no unsalted
+// the cap, refused names (the resim client's name form undone only when it is one), no IP literal ever stored, and the salted server tag (no unsalted
 // hash, 16 bits only for an IP server, a sweep of nearby addresses finds many candidates), the file round trip (bad lines skipped, a hand edit
 // cannot smuggle an address), a safe save (a failed save keeps the old file and leaves no .tmp), the invite key. No game; files in argv[1].
 #include "../online_recent.h"
@@ -41,7 +41,7 @@ int main(int argc, char** argv)
     // switches
     CHECK(!enabled(nullptr) && !enabled("") && !enabled("0") && enabled("1") && !enabled("10") && !enabled("yes"));
     CHECK(cap_of(nullptr) == kDefaultCap && cap_of("5") == 5 && cap_of("0") == kDefaultCap && cap_of("21") == kDefaultCap && cap_of("7x") == kDefaultCap && cap_of("20") == 20);
-    // names: the rollback name is undone only when the caller says it is one
+    // names: the resim client's name form is undone only when the caller says it is one
     CHECK(valid_name("Bob") && valid_name("a_b-c9") && !valid_name("") && !valid_name("seventeen_chars_x") && !valid_name("bad name") && !valid_name("x|y"));
     CHECK(player_name("Bob-rb", true) == "Bob" && player_name("Bob-rb", false) == "Bob-rb" && player_name("Bob", true) == "Bob");
     CHECK(player_name("LongNamePla-1a2b", true).empty() && player_name("Some_player-abcd", false) == "Some_player-abcd");   // a real name with '-' at 11 is kept
@@ -89,7 +89,7 @@ int main(int argc, char** argv)
     CHECK(!st.add("me", false, Mode::M1v1, 250, "s.org", 42, "Me"));        // this player
     CHECK(!st.add("bad name", false, Mode::M1v1, 250, "s.org", 42, "Me"));
     CHECK(!st.add("Dan", false, Mode::M1v1, 250, "", 42, "Me"));            // no server
-    CHECK(!st.add("LongNamePla-1a2b", true, Mode::M1v1, 250, "s.org", 42, "Me"));   // the rollback hash of a long name: unknown player
+    CHECK(!st.add("LongNamePla-1a2b", true, Mode::M1v1, 250, "s.org", 42, "Me"));   // the resim client's hash of a long name: unknown player
     CHECK(st.list().size() == 2 && st.list()[0].name == "Carol" && st.list()[1].name == "Bob");
     CHECK(st.add("bob", false, Mode::M2v2, 300, "S.ORG:36100", 43, "Me"));  // the same player again: moved to the top, refreshed
     CHECK(st.list().size() == 2 && st.list()[0].name == "bob" && st.list()[0].when == 300 && st.list()[0].mode == Mode::M2v2 && st.list()[0].room == 43);

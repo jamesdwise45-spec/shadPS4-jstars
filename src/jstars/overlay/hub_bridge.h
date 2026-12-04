@@ -14,8 +14,8 @@
 // same way. While the hub is open the game receives a neutral, "intercepted" pad: no button and no
 // stick reaches the game, and nothing in the game's menus is ever pressed on the player's behalf.
 //
-// Opening: hold TOUCHPAD for half a second (an interim gesture until the hub opens from the game's
-// Online Battle screen). The hub closes itself through RequestClose().
+// Opening: hold TOUCHPAD for half a second, or press F2 on the keyboard (RequestOpen). The hub closes itself through
+// RequestClose().
 namespace JStars::Overlay::Bridge {
 
 enum class Input : u8 {
@@ -48,6 +48,10 @@ std::vector<Input> TakeInputs();
 
 /// The overlay asks to close (Circle on the top page, or a Close action from the hub model).
 void RequestClose();
+
+/// The keyboard's hub key (F2, the emulator's hotkey_toggle_friends binding while the hub is on): opens the hub at
+/// the next pad read, as holding the touchpad does. Any thread.
+void RequestOpen();
 
 const char* InputName(Input input);
 

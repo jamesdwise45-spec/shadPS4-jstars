@@ -49,6 +49,7 @@ struct State {
     std::mutex mutex;
     bool open = false;
     bool close_requested = false;
+    bool open_requested = false; // F2 (RequestOpen)
     bool wait_release = false; // after opening/closing, ignore buttons until all are released
     int touch_held = 0;
     int reads = 0;
@@ -122,13 +123,15 @@ bool OnPadRead(u32 raw_buttons) {
     }
     if (!s.open) {
         s.touch_held = (raw_buttons & touch) ? s.touch_held + 1 : 0;
-        if (s.touch_held >= kOpenHoldReads) {
+        const bool key = s.open_requested;
+        s.open_requested = false;
+        if (s.touch_held >= kOpenHoldReads || key) {
             s.touch_held = 0;
             s.open = true;
             s.wait_release = true;
             s.held.fill(0);
             s.queue.clear();
-            LOG_INFO(Lib_Pad, "jstars hub: opened");
+            LOG_INFO(Lib_Pad, "jstars hub: opened ({})", key ? "F2" : "touchpad");
             return true;
         }
         s.prev = raw_buttons;
@@ -174,6 +177,17 @@ void RequestClose() {
     auto& s = Get();
     std::scoped_lock lock{s.mutex};
     s.close_requested = true;
+}
+
+void RequestOpen() {
+    if (!Enabled()) {
+        return;
+    }
+    auto& s = Get();
+    std::scoped_lock lock{s.mutex};
+    if (!s.open && !s.wait_release) {
+        s.open_requested = true;
+    }
 }
 
 const char* InputName(Input input) {

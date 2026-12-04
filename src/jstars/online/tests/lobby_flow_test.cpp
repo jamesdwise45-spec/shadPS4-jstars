@@ -21,6 +21,7 @@ struct Client {
     std::vector<Handoff> handoffs;
     std::vector<std::string> blobs;   // the shared save each hand-off carried
     int closes = 0;
+    int cancels = 0;   // HandoffCancel outs
     std::vector<std::string> logs;
     explicit Client(FlowConfig c) : flow(std::move(c)) {}
 };
@@ -45,6 +46,7 @@ static void pump(Client& c)
             case OutKind::Handoff: c.handoffs.push_back(o.handoff); c.blobs.push_back(o.save_blob); break;
             case OutKind::Close: c.closes++; break;
             case OutKind::Log: c.logs.push_back(o.log); break;
+            case OutKind::HandoffCancel: c.cancels++; break;
             }
         }
     }
@@ -136,7 +138,8 @@ int main()
             CHECK(ha.mode == Mode::Enhanced && ha.build == "b1" && ha.kind == HandoffKind::Link);
         }
         CHECK(b.flow.view().connecting.find("Gon") == std::string::npos);   // F8: no name glued to status text
-        // Connecting: inputs do nothing, heartbeats stop, no second hand-off
+        // Connecting, once the glue wrote the hand-off file: inputs do nothing, heartbeats stop, no second hand-off
+        a.flow.handoff_done();
         const int calls = g_srv.calls;
         press(a, In::Circle);
         advance({&a, &b}, 20000);
@@ -416,15 +419,13 @@ int main()
         CHECK(g_srv.calls == calls + 2 && a.flow.in_room() && !a.flow.view().dialog);
         g_srv.inject.clear();
 
-        // F3: a ready the server refuses with save_differs (a host save whose digest the server cannot match) is
-        // refused in plain words (the joiner sends no digest of its own: it plays from the host's save)
+        // the save digest is only logged (PRERELEASE S4): the joiner plays the host's save, so no Ready carries one and
+        // nothing is compared
         press(a, In::Cross);   // A ready (s1)
-        g_srv.inject.push_back({409, R"({"error":"save_differs","message":"x"})"});
-        press(b, In::Cross);   // B ready -> save_differs
-        CHECK(b.handoffs.empty() && b.flow.view().dialog && b.flow.view().dialog_title == "Game data differs");
-        CHECK(!b.flow.room().slots[1].ready);
-        press(b, In::Cross);   // OK
-        CHECK(!b.flow.view().dialog && b.flow.in_room());
+        bool digest_logged = false;
+        for (const auto& l : a.logs) digest_logged = digest_logged || l.find("\"host_save\"") != std::string::npos;
+        CHECK(digest_logged);
+        CHECK(g_srv.rooms[a.flow.room().id].slot[0]->save.empty());   // no "save" in the Ready
 
         // F16: a ready that loses a race with the start (wrong_state) reads the room at once, no dialog
         calls = g_srv.calls;
@@ -554,6 +555,109 @@ int main()
         delete b;
     }
 
+    // ---- 12. pre-release review: request ids across flows, Connecting can be left before the hand-off, room ids ----
+    {
+        // S1: List -> back -> Quick. Every flow takes its ids from one counter: the old List answer never lands on the
+        // new flow's Quick request, and the Quick answer still starts the polls.
+        Client a(cfg("4141000041410000414100004141aaaa", "Ivy"));
+        a.flow.open(Entry::RoomList);
+        auto la = a.flow.take();   // the List request, not answered yet
+        int list_id = 0;
+        for (const auto& o : la) if (o.kind == OutKind::Http) list_id = o.id;
+        a.flow.input(In::Circle);   // back
+        Client b(cfg("4141000041410000414100004141aaaa", "Ivy"));
+        b.flow.open(Entry::QuickMatch);
+        auto qb = b.flow.take();
+        int quick_id = 0;
+        Request quick_req;
+        for (auto& o : qb) if (o.kind == OutKind::Http) quick_id = o.id, quick_req = o.req;
+        CHECK(list_id != 0 && quick_id != 0 && list_id != quick_id && !b.flow.owns(list_id) && b.flow.owns(quick_id));
+        const auto list_answer = g_srv.handle("GET", "/v1/rooms?mode=enhanced&build=b1&limit=20", "");
+        b.flow.reply(list_id, list_answer.first, list_answer.second);   // the glue never does this; and it is ignored
+        CHECK(b.flow.pending() == 1 && b.flow.screen() == Screen::Quick);
+        const auto qa = g_srv.handle(quick_req.method, quick_req.path, quick_req.body);
+        b.flow.reply(quick_id, qa.first, qa.second);
+        const int before_polls = g_srv.calls;
+        advance({&b}, 3500);
+        CHECK(b.flow.screen() == Screen::Quick && b.flow.pending() == 0 && g_srv.calls > before_polls);   // it polls
+        press(b, In::Circle);   // stop looking: the ticket is cancelled
+        // Quick -> back -> another flow: the old flow still gets its own answer and gives the ticket back
+        Client c(cfg("5151000051510000515100005151aaaa", "Jo"));
+        c.flow.open(Entry::QuickMatch);
+        auto qc = c.flow.take();
+        Request qreq;
+        int qid = 0;
+        for (auto& o : qc) if (o.kind == OutKind::Http) qid = o.id, qreq = o.req;
+        c.flow.input(In::Circle);   // backs out before the answer
+        const auto qans = g_srv.handle(qreq.method, qreq.path, qreq.body);
+        c.flow.reply(qid, qans.first, qans.second);
+        bool cancel_sent = false;
+        for (const auto& o : c.flow.take())
+            cancel_sent = cancel_sent || (o.kind == OutKind::Http && o.req.path.find("/cancel") != std::string::npos);
+        CHECK(cancel_sent);
+    }
+    {
+        // S2: Circle on Connecting before the hand-off is written: the hand-off is dropped, the other PC is told (bye),
+        // the lobby closes
+        const auto start = [](Client& a, Client& b) {
+            a.flow.open(Entry::CreateRoom);
+            pump(a);
+            press(a, In::Down);
+            press(a, In::Cross);
+            b.flow.open(Entry::JoinCode);
+            pump(b);
+            type_code(b, a.flow.room().code);
+            press(b, In::Cross);
+            press(b, In::Cross);
+            press(a, In::Cross);
+        };
+        Client a(cfg("6161000061610000616100006161aaaa", "Kai")), b(cfg("7171000071710000717100007171bbbb", "Leo"));
+        start(a, b);
+        CHECK(a.flow.screen() == Screen::Connecting && a.handoffs.size() == 1);
+        CHECK(a.flow.view().help.find("Circle") != std::string::npos);
+        int calls = g_srv.calls;
+        press(a, In::Circle);
+        CHECK(a.cancels == 1 && a.flow.screen() == Screen::Closed && a.closes == 1 && g_srv.calls >= calls + 1);
+        bool bye = false;
+        for (const auto& l : a.logs) bye = bye || l.find("\"session_bye\"") != std::string::npos;
+        CHECK(bye);
+        // the hand-off file could not be written: a dialog (not a stuck Connecting), bye, OK closes
+        Client c(cfg("8181000081810000818100008181aaaa", "Max")), d(cfg("9191000091910000919100009191bbbb", "Ned"));
+        start(c, d);
+        calls = g_srv.calls;
+        c.flow.handoff_failed();
+        pump(c);
+        CHECK(c.flow.view().dialog && c.flow.view().dialog_title == "Can't start the match" && g_srv.calls >= calls + 1);
+        press(c, In::Cross);
+        CHECK(c.flow.screen() == Screen::Closed && c.closes == 1);
+        // once written, neither applies
+        Client e(cfg("a1a10000a1a10000a1a10000a1a1aaaa", "Oli")), f(cfg("b1b10000b1b10000b1b10000b1b1bbbb", "Pat"));
+        start(e, f);
+        e.flow.handoff_done();
+        e.flow.handoff_failed();
+        press(e, In::Circle);
+        CHECK(e.flow.screen() == Screen::Connecting && !e.flow.view().dialog && e.cancels == 0);
+        CHECK(e.flow.view().help.empty());
+    }
+    {
+        // N2 / N3: a room id the launcher would refuse is not a room; codes and regions are checked before drawing
+        Reply r = parse(200, "{\"room\":{\"id\":\"" + std::string(33, 'a') + "\",\"mode\":\"enhanced\",\"state\":\"open\"}}");
+        CHECK(r.err == Err::BadAnswer);
+        r = parse(200, R"({"room":{"id":"ab/cd","mode":"enhanced","state":"open"}})");
+        CHECK(r.err == Err::BadAnswer);
+        r = parse(200, R"({"rooms":[{"id":"r1","mode":"enhanced","state":"open","region":"<b>FRA</b>","age_s":1e400}]})");
+        CHECK(r.ok() && r.rooms.size() == 1 && r.rooms[0].age_s >= 0);
+        r = parse(503, R"({"error":"busy","message":"x","retry_after_s":-1e300})");
+        CHECK(r.retry_after_s == 0);
+        r = parse(429, R"({"error":"rate_limited","message":"x","retry_after_s":1e300})");
+        CHECK(r.retry_after_s == 86400);
+        // the list keeps at most kMaxListRooms rooms
+        std::string many = "{\"rooms\":[";
+        for (int i = 0; i < kMaxListRooms + 20; i++) many += (i ? "," : "") + std::string("{\"id\":\"r") + std::to_string(i) + "\",\"mode\":\"base\",\"state\":\"open\"}";
+        many += "]}";
+        CHECK(parse(200, many).rooms.size() == static_cast<size_t>(kMaxListRooms));
+    }
+
     // ---- 11. API v1.3: role keys, closed_today from room calls, busy and ready limits wait, names, idle rooms ----
     {
         const auto meet = [](Client& a, Client& b) {
@@ -675,7 +779,7 @@ int main()
         }
     }
 
-    // ---- 9. no text says rollback ----
+    // ---- 9. no text names the netcode technique (the "resim" word stays out of the UI too) ----
     for (Entry e : {Entry::QuickMatch, Entry::CreateRoom, Entry::RoomList, Entry::JoinCode, Entry::Recent}) {
         CHECK(std::string(entry_desc(e)).find("ollback") == std::string::npos);
     }

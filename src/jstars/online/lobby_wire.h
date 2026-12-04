@@ -259,6 +259,26 @@ inline Request req_quick_cancel(const std::string& ticket, const std::string& to
 }
 
 // ---- answers ----------------------------------------------------------------------------------------------------------
+inline constexpr int kMaxListRooms = 200;              // rooms kept from one list answer (the request asks for 20)
+inline constexpr size_t kMaxAnswerBytes = 256 * 1024;  // a longer answer is not read (the glue's HTTP thread)
+
+// A server number as an int, clamped first (a double outside int's range, or NaN, is undefined to cast).
+inline int clamp_int(double v, int lo, int hi)
+{
+    if (!(v >= lo)) return lo;   // also NaN
+    if (v > hi) return hi;
+    return static_cast<int>(v);
+}
+
+// A room id as the launcher accepts it in the hand-off (1-32 letters and digits): anything else is not a room.
+inline bool room_id_ok(const std::string& id)
+{
+    if (id.empty() || id.size() > 32) return false;
+    for (char c : id)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
+    return true;
+}
+
 struct Reply {
     Err err = Err::None;
     int retry_after_s = 0;
@@ -281,7 +301,7 @@ inline bool parse_room(const Json::Value& j, Room& r)
     r.name = j.get_str("name");
     r.build = j.get_str("build");
     r.region = j.get_str("region");
-    if (r.id.empty() || !mode_from(j.get_str("mode"), &r.mode)) return false;
+    if (!room_id_ok(r.id) || !mode_from(j.get_str("mode"), &r.mode)) return false;
     r.privacy = j.get_str("privacy") == "code" ? Privacy::Code : Privacy::Open;
     const std::string st = j.get_str("state");
     r.state = st == "full" ? RoomState::Full : st == "starting" ? RoomState::Starting : st == "closed" ? RoomState::Closed : RoomState::Open;
@@ -294,7 +314,7 @@ inline bool parse_room(const Json::Value& j, Room& r)
             r.slots[i].ready = x.get_bool("ready");
         }
     }
-    r.age_s = static_cast<int>(j.get_num("age_s"));
+    r.age_s = clamp_int(j.get_num("age_s"), 0, 1 << 30);
     if (const Json::Value* y = j.find("you"); y && y->is_number()) r.you = y->num == 1 ? 1 : 0;
     if (const Json::Value* s = j.find("session"); s && s->is_object()) {
         Session& se = r.session;
@@ -313,7 +333,8 @@ inline bool parse_room(const Json::Value& j, Room& r)
         if (const Json::Value* c = s->find("peer_cands"); c && c->is_array()) {
             for (const auto& x : c->arr) {
                 if (!x.is_object()) continue;
-                se.peer_cands.push_back(Candidate{x.get_str("k"), x.get_str("ip"), static_cast<int>(x.get_num("port"))});
+                if (se.peer_cands.size() >= 16) break;
+                se.peer_cands.push_back(Candidate{x.get_str("k"), x.get_str("ip"), clamp_int(x.get_num("port"), 0, 65535)});
             }
         }
     }
@@ -333,7 +354,7 @@ inline Reply parse(int status, const std::string& body)
         if (!json) { r.err = (status == 429 || status >= 500) ? Err::Unavailable : Err::BadAnswer; return r; }
         r.err = err_from(j.get_str("error"));
         r.closed_today = j.get_str("error") == "closed_today";
-        r.retry_after_s = static_cast<int>(j.get_num("retry_after_s"));
+        r.retry_after_s = clamp_int(j.get_num("retry_after_s"), 0, 86400);
         if (r.err == Err::Unknown && status == 429) r.err = Err::RateLimited;
         return r;
     }
@@ -347,6 +368,7 @@ inline Reply parse(int status, const std::string& body)
     }
     if (const Json::Value* rooms = j.find("rooms"); rooms && rooms->is_array()) {
         for (const auto& x : rooms->arr) {
+            if (static_cast<int>(r.rooms.size()) >= kMaxListRooms) break;
             Room rm;
             if (parse_room(x, rm)) r.rooms.push_back(std::move(rm));
         }

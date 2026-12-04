@@ -212,6 +212,7 @@ private:
 public:
     void PaintNetplay(const NetplayView& nv);
     void PaintStatus(const StatusLine& st);
+    void PaintHint(const std::string& text);
     void PaintPage(const PageView& pv, PageHits* hits);
 
 private:
@@ -838,6 +839,14 @@ void Painter::PaintNetplay(const NetplayView& nv) {
     Fade();
 }
 
+void Painter::PaintHint(const std::string& text) {
+    const auto& ts = St("status_line");
+    const float w = Art::TextWidth(text, ts) + 64.0f, h = 56.0f;
+    const Rect r{kW - w - 48.0f, kH - h - 40.0f, w, h};
+    Art::Three(dl_, "guide_gold_left", "guide_gold_mid", "guide_gold_right", r.p0(), r.p1());
+    Text(text, r.x + 32.0f, r.y + r.h / 2, ts);
+}
+
 void Painter::PaintStatus(const StatusLine& st) {
     const json& Sl = L("status");
     const Rect r = R(Sl, "rect");
@@ -1081,6 +1090,15 @@ void PaintStatus(double now) {
     s.now = now;
     Painter p(ImGui::GetForegroundDrawList());
     p.PaintStatus(st);
+}
+
+void PaintHint(const std::string& text, double now) {
+    if (!Ready() || text.empty()) {
+        return;
+    }
+    Get().now = now;
+    Painter p(ImGui::GetForegroundDrawList());
+    p.PaintHint(text);
 }
 
 } // namespace JStars::Overlay::HubPainter

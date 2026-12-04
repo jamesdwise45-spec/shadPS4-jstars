@@ -10,7 +10,7 @@
 // and log lines (JSON, for events.jsonl). Host test: tests/lobby_flow_test.cpp (with a mock Worker and two clients).
 // Base / Enhanced (owner, 2026-12-04): the room list and Quick Match are Enhanced only; Base keeps Create Room (code only,
 // never listed) and Join by Code. Quick Match in Base is an owner decision (FlowConfig::quick_in_base, default false).
-// Text rules: plain words; never "rollback"; never names in log lines.
+// Text rules: plain words; never name the netcode technique; never names in log lines.
 #ifndef JSTARS_ONLINE_LOBBY_FLOW_H
 #define JSTARS_ONLINE_LOBBY_FLOW_H
 
@@ -81,8 +81,9 @@ struct FlowConfig {
     // the heartbeat then only keeps the membership alive (kHeartbeatPushedMs) and push_room() brings the changes.
     bool pushed_updates = false;
     bool launcher = true;        // started by the launcher (see available())
-    // The host's shared save (online/session_save.h MakeBlob; "" = none) and its digest (F3). Sent with Ready only while
-    // this player is slot 0 (the host); the joiner gets the blob back in the session and both stash the same text.
+    // The host's shared save (online/session_save.h MakeBlob; "" = none). Sent with Ready only while this player is slot
+    // 0 (the host); the joiner gets the blob back in the session and both stash the same text. The joiner plays the
+    // host's save (or both an empty session save), so nothing is compared: save_digest is only written to the log.
     std::string save_blob;
     std::string save_digest;
     // The service answered "unavailable" (the platform's own 429 / 5xx page: the daily free quota) a short while ago: the
@@ -102,7 +103,16 @@ inline constexpr int kHeartbeatMisses = 3;   // network failures in a row before
 inline constexpr int kRoomNameMax = 24;      // characters
 inline constexpr int kNameMax = 16;          // characters of a player name on screen
 
-enum class OutKind : uint8_t { Http, Handoff, Close, Log };
+// HandoffCancel: the player backed out of Connecting before the hand-off file was written: drop the pending hand-off.
+enum class OutKind : uint8_t { Http, Handoff, Close, Log, HandoffCancel };
+
+// One request id counter for every flow of the process (PRERELEASE_REVIEW S1): every Open() makes a new flow, all of
+// them share one HTTP worker, and an old flow's answer must never land on a new flow's request.
+inline int next_request_id()
+{
+    static int n = 0;
+    return ++n;
+}
 struct Out {
     OutKind kind = OutKind::Http;
     int id = 0;            // Http: answer with reply(id, ...)
@@ -177,8 +187,16 @@ public:
     // Join by Code with a whole code at once (the code page's Done with `code` typed). Ignored off that page or while busy.
     void submit_code(const std::string& code);
     void tick(int64_t now_ms);
-    // The answer to Http out `id`: HTTP status (0 = no answer) and body.
-    void reply(int id, int status, const std::string& body);
+    // The answer to Http out `id`: HTTP status (0 = no answer) and body. Ignored when `id` is not one of this flow's.
+    void reply(int id, int status, const std::string& body) { reply(id, parse(status, body)); }
+    // The same, already parsed (the glue parses on its HTTP thread).
+    void reply(int id, const Reply& r);
+    // Whether `id` is a request of this flow still waiting for its answer.
+    bool owns(int id) const { return pending_.count(id) != 0; }
+    // The glue wrote the hand-off file: Connecting can no longer be cancelled (the game quits for the relaunch).
+    void handoff_done() { handoff_written_ = true; }
+    // The hand-off file could not be written: the other PC is told (bye), the player is told, OK closes the lobby.
+    void handoff_failed();
     // The hub is closing or the game quits: leave the room / cancel the search (fire and forget), then Closed.
     void shutdown();
     // A room update the transport pushed (same JSON as a heartbeat answer: {"room": {...}} with the member view). Ignored
@@ -196,13 +214,13 @@ public:
     bool unavailable() const { return unavailable_; }
 
 private:
-    enum class Purpose : uint8_t { List, Create, Join, JoinCode, Heartbeat, Ready, Leave, Quick, QuickPoll, QuickCancel, Rematch };
+    enum class Purpose : uint8_t { List, Create, Join, JoinCode, Heartbeat, Ready, Leave, Quick, QuickPoll, QuickCancel, Rematch, Bye };
     enum class Dlg : uint8_t { None, Error, ConfirmLeave, Privacy };
     enum class AfterOk : uint8_t { Stay, Close };
 
     int send(Purpose p, Request r)
     {
-        const int id = ++next_id_;
+        const int id = next_request_id();
         pending_[id] = p;
         Out o;
         o.kind = OutKind::Http, o.id = id, o.req = std::move(r);
@@ -287,10 +305,12 @@ private:
         Handoff h;
         if (!handoff_from_room(room_, cfg_.who.build, &h)) return;
         screen_ = Screen::Connecting;
+        link_ = h;
+        handoff_written_ = false;
         Out o;
         o.kind = OutKind::Handoff, o.handoff = h;
         // both PCs start from the host's save: the host its own blob (the server never sends it back), the joiner the
-        // copy the server handed over (none: each plays from its own save; the digest check already ran)
+        // copy the server handed over (none: the launcher gives each PC an empty session save, never the real one)
         o.save_blob = h.host ? (blob_refused_ ? std::string() : cfg_.save_blob) : peer_blob_;
         out_.push_back(std::move(o));
         log("session_start", {{"room", room_.id}, {"role", h.host ? "host" : "join"}, {"sid", h.sid}});
@@ -340,7 +360,8 @@ private:
     int64_t now_ = 0;
     std::vector<Out> out_;
     std::map<int, Purpose> pending_;
-    int next_id_ = 0;
+    Handoff link_;                  // Connecting: the session being started
+    bool handoff_written_ = false;  // Connecting: the glue wrote the hand-off file (no cancel any more)
     std::string busy_;
     Dlg dlg_ = Dlg::None;
     int dlg_btn_ = 0;
@@ -366,8 +387,21 @@ private:
     {
         const bool host_slot = room_.you == 0;
         const std::string blob = host_slot && !blob_refused_ ? cfg_.save_blob : std::string();
-        send(Purpose::Ready, req_ready(room_.id, token_, ready, host_slot ? cfg_.save_digest : std::string(), blob));
+        // no "save" digest: the joiner plays the host's save, so there is nothing for the server to compare (the host's
+        // digest is only logged, for support)
+        if (host_slot && ready && !cfg_.save_digest.empty() && !digest_logged_) {
+            digest_logged_ = true;
+            log("host_save", {{"room", room_.id}, {"digest", cfg_.save_digest}, {"blob", blob.empty() ? "0" : "1"}});
+        }
+        send(Purpose::Ready, req_ready(room_.id, token_, ready, std::string(), blob));
     }
+    void send_bye()
+    {
+        Request req;
+        if (req_bye(link_, &req)) send(Purpose::Bye, std::move(req));
+        log("session_bye", {{"sid", link_.sid}});
+    }
+    bool digest_logged_ = false;
     int64_t next_hb_ = 0;
     int hb_misses_ = 0;
     // list
@@ -484,13 +518,21 @@ inline void Flow::tick(int64_t now_ms)
     }
 }
 
-inline void Flow::reply(int id, int status, const std::string& body)
+inline void Flow::handoff_failed()
+{
+    if (screen_ != Screen::Connecting || handoff_written_) return;
+    send_bye();
+    log("handoff_failed", {{"room", link_.room}});
+    error_text("The online match could not be started on this PC (its files could not be written). You have left the room.",
+               AfterOk::Close, "Can't start the match");
+}
+
+inline void Flow::reply(int id, const Reply& r)
 {
     const auto it = pending_.find(id);
     if (it == pending_.end()) return;
     const Purpose p = it->second;
     pending_.erase(it);
-    const Reply r = parse(status, body);
     if (r.err == Err::Unavailable) unavailable_ = true;
     switch (p) {
     case Purpose::List:
@@ -579,7 +621,7 @@ inline void Flow::reply(int id, int status, const std::string& body)
             if (!waiting(Purpose::Heartbeat)) send(Purpose::Heartbeat, req_heartbeat(room_.id, token_));
             return;
         }
-        error(r, AfterOk::Stay, r.err == Err::SaveDiffers ? "Game data differs" : "Lobby");
+        error(r, AfterOk::Stay);
         return;
     case Purpose::Quick:
     case Purpose::QuickPoll:
@@ -613,6 +655,7 @@ inline void Flow::reply(int id, int status, const std::string& body)
         return;
     case Purpose::Leave:
     case Purpose::QuickCancel:
+    case Purpose::Bye:
         return;   // fire and forget
     }
 }
@@ -734,8 +777,21 @@ inline void Flow::submit_code(const std::string& code)
 
 inline void Flow::input(In in)
 {
-    if (screen_ == Screen::Closed || screen_ == Screen::Connecting) return;
+    if (screen_ == Screen::Closed) return;
     if (dlg_ != Dlg::None) { dialog_input(in); return; }
+    if (screen_ == Screen::Connecting) {
+        // Circle backs out while the hand-off file is not written yet (the glue waits for a save write, PRERELEASE S2)
+        if (in == In::Circle && !handoff_written_) {
+            Out o;
+            o.kind = OutKind::HandoffCancel;
+            out_.push_back(std::move(o));
+            send_bye();
+            log("connect_cancel", {{"room", link_.room}});
+            leave_room();
+            close();
+        }
+        return;
+    }
     if (!busy_.empty()) return;   // waiting for create / join
     switch (screen_) {
     case Screen::RoomList: list_input(in); return;
@@ -772,7 +828,8 @@ inline FlowView Flow::view() const
             const Room& r = list_[i];
             Row row;
             row.label = display_name(r.name, kRoomNameMax, "Room");
-            std::string val = r.region.empty() ? std::string() : r.region + "   ";
+            const std::string region = display_name(r.region, 8, "");
+            std::string val = region.empty() ? std::string() : region + "   ";
             val += mode_name(r.mode);
             val += r.state == RoomState::Open ? "   " + std::to_string(r.players()) + "/2" : "   Full";
             row.value = val;
@@ -795,11 +852,13 @@ inline FlowView Flow::view() const
     case Screen::Room: {
         v.key = "lobby_room";
         v.title = display_name(room_.name, kRoomNameMax, "Room");
-        if (!room_.code.empty()) v.status = "Code " + room_.code + "   " + mode_name(room_.mode);
+        const std::string code = code_valid(room_.code) ? room_.code : std::string();   // server text, checked (N3)
+        if (!code.empty()) v.status = "Code " + code + "   " + mode_name(room_.mode);
         const bool two = room_.players() == 2;
         if (in_room())
             v.body = two ? "Both players press Ready to start. The game restarts into the online match."
-                         : "Waiting for a player. Give your friend the code " + room_.code + ".";
+                         : (code.empty() ? std::string("Waiting for a player.")
+                                         : "Waiting for a player. Give your friend the code " + code + ".");
         // The name in the label column, the state in the value column: a name can never pass for a state (LOBBY_REVIEW F8).
         for (int s = 0; s < 2; s++) {
             Row row;
@@ -838,6 +897,7 @@ inline FlowView Flow::view() const
         v.key = "lobby_connecting";
         v.title = "Connecting";
         v.connecting = "Starting the online match...";
+        if (!handoff_written_) v.help = "Circle: cancel.";
         break;
     }
     default: break;

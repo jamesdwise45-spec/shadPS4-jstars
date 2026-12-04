@@ -298,6 +298,96 @@ int main(int argc, char** argv) {
         CHECK(t.find("Allow") != std::string::npos && t.find("ollback") == std::string::npos, "prompt text");
     }
 
+    // "Online lobby" (main page, directly under Play): online on through the usual offer, the firewall question once,
+    // then Action::LobbyStart (the app starts the game into the lobby as --lobby does); greyed without a lobby server
+    {
+        Settings st;
+        st.game_dir = "D:\\g";
+        st.release_signal_url = "https://meet.example.workers.dev";
+        const ModelConfig mc{true, false, "tb1-test"};
+        {
+            Model m(st, mc);
+            View v = m.BuildView();
+            const int i = RowIndex(v, RowId::OnlineLobby);
+            CHECK(i == 1 && v.rows[1].label == "Online lobby" && v.rows[1].enabled, "Online lobby row under Play");
+            CHECK(v.rows[1].desc == "Find a match: create a room, join by code, room list, quick match.", "lobby desc");
+            m.Feed(Input::Down);
+            CHECK(Focused(m.BuildView()) == RowId::OnlineLobby, "focusable");
+            CHECK(m.Feed(Input::Confirm) == Action::None && m.GetDialog() == DialogKind::ConfirmOnline,
+                  "online off: Turn online on? first");
+            v = m.BuildView();
+            CHECK(v.dialog_title == "Turn online on?" && v.buttons.size() == 2 && v.buttons[1].focused,
+                  "the usual offer, Cancel focused");
+            CHECK(m.Feed(Input::Confirm) == Action::None && !m.GetSettings().online, "Cancel: stays off, no start");
+            m.Feed(Input::Confirm);
+            m.Feed(Input::Left);
+            CHECK(m.Feed(Input::Confirm) == Action::LobbyStart && m.GetSettings().online,
+                  "Turn on (rule present): straight to the lobby start");
+            CHECK(m.Feed(Input::Confirm) == Action::LobbyStart, "online on: no offer the second time");
+        }
+        {
+            // no rule yet: the firewall question once, then the lobby start whatever the answer
+            Model m(st, mc);
+            m.SetFirewallNeeded(true);
+            m.Feed(Input::Down);
+            m.Feed(Input::Confirm);
+            m.Feed(Input::Left);
+            CHECK(m.Feed(Input::Confirm) == Action::None && m.GetDialog() == DialogKind::ConfirmFirewall,
+                  "turned on, then the firewall question");
+            CHECK(m.Feed(Input::Confirm) == Action::AllowFirewall, "Allow");
+            CHECK(m.FirewallDone(true) == Action::LobbyStart && m.GetSettings().online, "then the lobby");
+            CHECK(m.Feed(Input::Confirm) == Action::LobbyStart && m.GetDialog() == DialogKind::None,
+                  "asked once only");
+            Model n(st, mc);
+            n.SetFirewallNeeded(true);
+            n.Feed(Input::Down);
+            n.Feed(Input::Confirm);
+            n.Feed(Input::Left);
+            n.Feed(Input::Confirm);
+            CHECK(n.Feed(Input::Back) == Action::LobbyStart, "Not now: the lobby still starts");
+        }
+        {
+            // launcher.json's own server counts too
+            Settings own = st;
+            own.release_signal_url.clear();
+            own.signal_url = "https://own.example.workers.dev";
+            own.online = true;
+            Model m(own, mc);
+            m.Feed(Input::Down);
+            CHECK(m.Feed(Input::Confirm) == Action::LobbyStart, "launcher.json server");
+        }
+        {
+            // no lobby server: greyed with the reason, focusable, never starts and never turns online on
+            Settings none = st;
+            none.release_signal_url.clear();
+            Model m(none, mc);
+            m.Feed(Input::Down);
+            View v = m.BuildView();
+            CHECK(Focused(v) == RowId::OnlineLobby && !v.rows[1].enabled, "greyed but focusable");
+            CHECK(v.help == "No lobby server is set in this build.", "the reason shows");
+            CHECK(m.Feed(Input::Confirm) == Action::None && m.GetDialog() == DialogKind::None &&
+                      !m.GetSettings().online,
+                  "does nothing");
+            CHECK(m.Click(1) == Action::None, "click does nothing");
+        }
+        {
+            // the Online toggle's desc names the lobby (and the in-game keys)
+            Settings on = st;
+            on.online = true;
+            Model m(on, mc);
+            const View v = m.BuildView();
+            const std::string d = v.rows[static_cast<size_t>(RowIndex(v, RowId::Online))].desc;
+            CHECK(d.find("Online lobby") != std::string::npos && d.find("F2") != std::string::npos, "toggle desc");
+            Model off(st, mc);
+            const View w = off.BuildView();
+            CHECK(w.rows[static_cast<size_t>(RowIndex(w, RowId::Online))].desc.find("Online lobby") != std::string::npos,
+                  "off desc too");
+            // setup-check builds (no online): no lobby row
+            Model t0(st, ModelConfig{false, false, "tb0-x"});
+            CHECK(RowIndex(t0.BuildView(), RowId::OnlineLobby) < 0, "tb0: no lobby row");
+        }
+    }
+
     // ---- the game folder check ----------------------------------------------------------------
     {
         const auto sfo = MakeSfo({{"TITLE_ID", "CUSA01593"}, {"APP_VER", "01.02"}});
@@ -465,12 +555,14 @@ int main(int argc, char** argv) {
 
         // main page
         v = m.BuildView();
-        CHECK(Focused(v) == RowId::Play && v.rows.size() == 9, "main rows");
-        CHECK(RowIndex(v, RowId::HostMatch) == 1 && RowIndex(v, RowId::JoinMatch) == 2, "host / join under Play");
+        CHECK(Focused(v) == RowId::Play && v.rows.size() == 10, "main rows");
+        CHECK(RowIndex(v, RowId::OnlineLobby) == 1, "Online lobby directly under Play");
+        CHECK(RowIndex(v, RowId::HostMatch) == 2 && RowIndex(v, RowId::JoinMatch) == 3, "host / join under it");
         CHECK(RowValue(v, RowId::Online) == "Off" && RowValue(v, RowId::Enhanced) == "Off", "fresh: off, Base");
         CHECK(m.Feed(Input::Confirm) == Action::Play, "play");
 
         // online: opt-in with a confirmation that defaults to Cancel
+        m.Feed(Input::Down); // Online lobby (no lobby server in this test: greyed, still focusable)
         m.Feed(Input::Down); // Host a match
         m.Feed(Input::Down); // Join a match
         m.Feed(Input::Down);

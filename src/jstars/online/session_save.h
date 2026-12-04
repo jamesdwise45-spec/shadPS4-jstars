@@ -7,18 +7,22 @@
 //
 //   host lobby (game)   MakeBlob(<home>/<user>/savedata, serial) -> "save_blob" in Ready / session start (Worker lane:
 //                       optional, at most kMaxBlobChars, held in memory only, deleted when the session starts)
-//   both lobbies (game) the session start carries save_blob -> StashBlob(JSTARS_SESSION_DIR, blob) before writing the
-//                       link hand-off (lobby_handoff.json)
-//   launcher            StartGame: PrepareRoot(previous session folder, ...) reads and deletes the stash, writes the
-//                       files into <user>/jstars/session_save/root and gives the game JSTARS_NETPLAY_SAVE_ROOT=<that>.
-//                       No stash: the copy is removed (a "return" relaunch, an offline start). Join-by-code links use
-//                       the release's minimal save (user/minimal_save) when one is shipped. Launcher start: CleanUp.
+//   both lobbies (game) the session start carries save_blob -> StashBlob(JSTARS_SESSION_DIR, sid, blob) before writing
+//                       the link hand-off (lobby_handoff.json); the stash names its session id
+//   launcher            StartGame: PrepareRoot(previous session folder, sid, ...) reads and deletes the stash (used only
+//                       when it names the session being started), writes the files into
+//                       <user>/jstars/session_save/root and gives the game JSTARS_NETPLAY_SAVE_ROOT=<that>. EVERY linked
+//                       start (lobby or join-by-code) runs on that folder, never on the players' own saves: no host save
+//                       = the release's minimal save (user/minimal_save) when one is shipped, else an EMPTY folder (the
+//                       game makes a fresh save there, on both PCs). Unlinked starts: the copy is removed. A refused
+//                       hand-off deletes its stash. Launcher start: CleanUp.
 //   game                save_instance.cpp / savedata.cpp: JSTARS_NETPLAY_SAVE_ROOT stands in for <home>/<user>/savedata
 //                       (every user id shares it; only player 1's user saves in this game).
 //
-// Blob = base64(zlib(Pack(files))). Files = everything under <savedata>/<serial>/ except pictures (icon0.png is 32 KB of
-// PNG; without it the save dialog shows the game's own sce_sys/save_data.png). A fresh save is 2 files, ~760 bytes
-// compressed, ~1020 characters of base64.
+// Blob = base64(zlib(Pack(files))). Files = only the game's two save files (ExpectedFile: SYSTEM-DATA/SAVE-DATA.DAT and
+// SYSTEM-DATA/sce_sys/param.sfo of CUSA01593, at sane sizes); no pictures (icon0.png is 32 KB of PNG; without it the
+// save dialog shows the game's own sce_sys/save_data.png). A fresh save is 2 files, ~760 bytes compressed, ~1020
+// characters of base64. An archive with any other file is refused.
 //
 // This header is pure (no files, no zlib): the archive, base64 and the path rules. Host test:
 // tests/session_save_test.cpp. Files and zlib: session_save.cpp (in the exe only).
@@ -35,7 +39,7 @@
 namespace JStars::Online::SessionSave {
 
 inline constexpr const char* kEnvSaveRoot = "JSTARS_NETPLAY_SAVE_ROOT";
-inline constexpr const char* kStashFile = "session_save.b64"; // in the lobby game's JSTARS_SESSION_DIR
+inline constexpr const char* kStashFile = "session_save.b64"; // in the lobby game's JSTARS_SESSION_DIR: "<sid>\n<blob>"
 inline constexpr size_t kMaxBlobChars = 4096;                 // = the Worker's save_blob limit
 inline constexpr size_t kMaxRawBytes = 1u << 20;              // unpacked, all files
 inline constexpr size_t kMaxFiles = 16;
@@ -106,6 +110,33 @@ inline bool Travels(const std::string& rel) {
     return SafeRelPath(rel) && !ends(".png") && !ends("/corrupted");
 }
 
+// The only files a shared save may hold (CUSA01593's save layout): the save data and its parameter file, each at a sane
+// size. Case is ignored (Windows names). Anything else in an archive refuses the archive.
+inline constexpr size_t kMaxSaveDat = 512u * 1024;
+inline constexpr size_t kMaxParamSfo = 64u * 1024;
+inline bool ExpectedFile(const std::string& rel, size_t size) {
+    const auto same = [&](const char* want) {
+        const std::string w(want);
+        if (rel.size() != w.size())
+            return false;
+        for (size_t i = 0; i < w.size(); ++i) {
+            char c = rel[i], d = w[i];
+            if (c >= 'a' && c <= 'z')
+                c = static_cast<char>(c - 'a' + 'A');
+            if (d >= 'a' && d <= 'z')
+                d = static_cast<char>(d - 'a' + 'A');
+            if (c != d)
+                return false;
+        }
+        return true;
+    };
+    if (same("CUSA01593/SYSTEM-DATA/SAVE-DATA.DAT"))
+        return size <= kMaxSaveDat;
+    if (same("CUSA01593/SYSTEM-DATA/sce_sys/param.sfo"))
+        return size <= kMaxParamSfo;
+    return false;
+}
+
 inline void PutU32(std::string& out, uint32_t v) {
     for (int i = 0; i < 4; ++i)
         out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
@@ -163,6 +194,8 @@ inline std::string Unpack(const std::string& in, std::vector<File>* out) {
                 return "same path twice"; // Windows names ignore case: "a" and "A" are one file
         if (!GetU32(in, at, &size) || in.size() - at < size)
             return "cut short";
+        if (!ExpectedFile(f.path, size))
+            return "unexpected file";
         total += size;
         if (total > kMaxRawBytes)
             return "too large";
@@ -246,16 +279,22 @@ inline bool Base64Decode(const std::string& in, std::string* out) {
 /// The host's blob from its save folder (<home>/<user>/savedata; only <serial>/ travels). "" when there is no save,
 /// it is over kMaxBlobChars, or it cannot be read; *why says which (for the log).
 std::string MakeBlob(const std::filesystem::path& savedata_dir, const std::string& serial, std::string* why);
-/// The lobby game, on session start: keeps the blob for the launcher's relaunch. False: not written.
-bool StashBlob(const std::filesystem::path& session_dir, const std::string& blob);
+/// The lobby game, on session start: keeps the blob for the launcher's relaunch of session `sid` (32 hex). False: not
+/// written.
+bool StashBlob(const std::filesystem::path& session_dir, const std::string& sid, const std::string& blob);
 /// Blob -> files under `root` (the old copy is removed first). "" on success, otherwise why.
 std::string WriteRoot(const std::string& blob, const std::filesystem::path& root);
 /// The launcher, before starting a game. `prev_session_dir`: the folder of the game that just ended (its stash);
-/// `work`: <user>/jstars/session_save; `minimal`: the release's minimal save folder (holds <serial>/...), used when
-/// `linked` and there is no stash. The stash is always deleted, and only used when `linked`. Returns the save root to give the game, or an empty path (no redirect, and the
-/// old copy is removed). *note: what happened, for the log.
-std::filesystem::path PrepareRoot(const std::filesystem::path& prev_session_dir, const std::filesystem::path& work,
-                                  const std::filesystem::path& minimal, bool linked, std::string* note);
+/// `sid`: the lobby session being started ("" = none: join-by-code, offline); `work`: <user>/jstars/session_save;
+/// `minimal`: the release's minimal save folder (holds <serial>/...). The stash is always deleted, and only used when
+/// `linked` and it names `sid`. A linked start always gets a save root (the host's save, else the minimal save, else
+/// an empty folder): never the players' own saves. Unlinked: an empty path (no redirect, the old copy is removed).
+/// *note: what happened, for the log.
+std::filesystem::path PrepareRoot(const std::filesystem::path& prev_session_dir, const std::string& sid,
+                                  const std::filesystem::path& work, const std::filesystem::path& minimal, bool linked,
+                                  std::string* note);
+/// A refused or cancelled hand-off: its stash goes at once.
+void DropStash(const std::filesystem::path& session_dir);
 /// Launcher start: the temporary copy and any stash left in old session folders go.
 void CleanUp(const std::filesystem::path& work, const std::filesystem::path& sessions_dir);
 

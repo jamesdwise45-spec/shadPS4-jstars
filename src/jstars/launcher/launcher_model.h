@@ -50,6 +50,8 @@ enum class Action : std::uint8_t {
     LinkBack,         // FirewallBlocked dialog: don't start it (back to the launcher)
     AllowFirewall,    // add the Windows Firewall rule (one UAC prompt), then call FirewallDone
     LinkCheck,        // a lobby match waits: continue it through the fallback firewall checks (firewall_prime.h)
+    LobbyStart,       // "Online lobby": save the settings (online may just have been turned on), then start the game
+                      // into the in-game lobby (as --lobby does, without any test autopilot)
 };
 
 enum class Page : std::uint8_t { Welcome, Main, Settings, Host, Join, Hosting, Joining, Doctor };
@@ -84,6 +86,7 @@ enum class RowId : std::uint8_t {
     CheckUdp,
     CheckAgain,
     LinkPath, // Hosting / Joining with the connection ladder: how the PCs are connected
+    OnlineLobby, // Main: start the game into the in-game lobby (rooms, join by code, room list, quick match)
 };
 
 enum class DialogKind : std::uint8_t {
@@ -270,6 +273,7 @@ private:
     Action OpenOnlinePage(Page target);
     Action StartOnline(Action start); // asks about the firewall first (once)
     bool Connected() const;
+    bool LobbyServerSet() const;
     void FocusRow(RowId id);
     std::string CodeProblem(std::string* pretty = nullptr) const;
     bool TypedAddress() const;
@@ -290,6 +294,7 @@ private:
     int dialog_focus_ = 0;
     // online 1v1
     Page online_target_ = Page::Main; // Host or Join after "Turn online on?"
+    bool lobby_after_online_ = false; // "Online lobby" asked to turn online on first
     bool wants_addresses_ = false;
     std::vector<Session::AddressChoice> addresses_;
     int address_ = 0; // index into addresses_; addresses_.size() = the typed one

@@ -35,8 +35,12 @@ public:
 private:
     bool PaintCover();
     void LogCover(const Net::AutostartGlue::Cover& cv, bool art, double now);
+    void PaintMenuHint();
     std::deque<std::string> recent_;
     bool was_open_ = false;
+    // the main menu's "Online lobby" hint (online on, hub closed): the menu probe is read twice a second
+    bool on_menu_ = false;
+    double menu_checked_at_ = -1.0;
     bool cover_up_ = false;
     // cover check for test runs (game-only screenshots do not show the overlay): one log line a second while it is up
     uint64_t cover_draws_ = 0;
@@ -119,6 +123,36 @@ bool HubLayer::PaintCover() {
     return true;
 }
 
+// Online on (the hub is on only then), the hub closed, the game's main menu up and taking input: one line says how to
+// open the online lobby. Never in a linked match's game (its autostart owns the menus).
+void HubLayer::PaintMenuHint() {
+    if (Net::AutostartGlue::Enabled() || HubPainter::StatusVisible()) {
+        return;
+    }
+    const double now = ImGui::GetTime();
+    if (menu_checked_at_ < 0.0 || now - menu_checked_at_ >= 0.5) {
+        menu_checked_at_ = now;
+        const auto v = Net::AutostartGlue::ScreenValue("menu");
+        on_menu_ = v.has_value() && *v >= 1.0;
+    }
+    if (!on_menu_) {
+        return;
+    }
+    static const std::string kHint = "Online lobby: hold the touchpad (or press F2)";
+    Art::Load();
+    if (HubPainter::Ready()) {
+        HubPainter::PaintHint(kHint, now);
+        return;
+    }
+    auto& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const ImVec2 sz = ImGui::CalcTextSize(kHint.c_str());
+    const ImVec2 at(io.DisplaySize.x - sz.x - 24.0f, io.DisplaySize.y - sz.y - 24.0f);
+    dl->AddRectFilled(ImVec2(at.x - 10.0f, at.y - 6.0f), ImVec2(at.x + sz.x + 10.0f, at.y + sz.y + 6.0f),
+                      IM_COL32(0, 0, 0, 190), 4.0f);
+    dl->AddText(at, IM_COL32(255, 255, 255, 255), kHint.c_str());
+}
+
 void HubLayer::LogCover(const Net::AutostartGlue::Cover& cv, bool art, double now) {
     if (cover_logged_at_ >= 0.0 && now - cover_logged_at_ < 1.0) {
         return;
@@ -148,6 +182,7 @@ void HubLayer::Draw() {
         }
     }
     if (!open) {
+        PaintMenuHint();
         // the in-match status line (tester builds), in the game's own art
         if (HubPainter::StatusVisible()) {
             Art::Load();

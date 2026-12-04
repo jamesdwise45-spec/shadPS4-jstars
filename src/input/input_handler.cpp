@@ -28,6 +28,7 @@
 #include "imgui/big_picture/settings_dialog_layer.h"
 #include "input/controller.h"
 #include "input/input_mouse.h"
+#include "jstars/overlay/hub_bridge.h"
 
 namespace Input {
 /*
@@ -818,6 +819,13 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
             }
             break;
         case HOTKEY_TOGGLE_FRIENDS:
+            if (JStars::Overlay::Bridge::Enabled()) {
+                // J-Stars: with the hub on (online on), F2 opens the hub / online lobby instead
+                if (new_button_state) {
+                    JStars::Overlay::Bridge::RequestOpen();
+                }
+                break;
+            }
             PushSDLEvent(SDL_EVENT_TOGGLE_FRIENDS);
             break;
         case KEY_TOGGLE:
