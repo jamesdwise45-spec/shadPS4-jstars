@@ -628,7 +628,9 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
         // run d / ls1 gave a second switch and would call the support on the next tick)
         bool l2_pressed = in.l2.pressed;
         if (s.flags & kFlagL2Hold) {
-            if (!in.l2.held) {
+            // (the incoming fighter of a partner switch gets the flag on the switch tick, when its controller still
+            // holds the COM's bits: keep it until a tick after the switch shows L2 released)
+            if (!in.l2.held && s.ls_tick != tick + 1) {
                 s.flags &= ~kFlagL2Hold;
             } else {
                 out.suppress_l2 = t.ls_suppress_l2;

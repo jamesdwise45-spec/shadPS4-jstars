@@ -510,10 +510,12 @@ int main(int argc, char** argv) {
             q = Pre(t, m, Idle(1602));
             CHECK(!q.suppress_l2 && !(m.flags & kFlagL2Hold), "released: L2 is the game's again");
         }
+        CHECK(Tuning{}.leader_switch, "on by default (owner 12-05: partner switch)");
         Tuning off;
+        off.leader_switch = false;
         FighterState h = Fresh(kActStand);
         Pre(off, h, a);
-        CHECK(!Pre(off, h, b).leader_switch, "off by default");
+        CHECK(!Pre(off, h, b).leader_switch, "leader_switch false: off");
         FighterState k = Fresh(kActStand);
         PreIn late = Idle(1600);
         late.rx = 1.0f;

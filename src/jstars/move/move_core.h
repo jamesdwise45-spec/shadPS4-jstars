@@ -101,7 +101,7 @@ struct Tuning {
 
     // 11. leader switch (H11): L2 + a right-stick flick. Detection only for now (event + probe log); the switch
     // itself needs the support fighter to be battle-capable (MOVEMENT_V1_RESULTS 9)
-    bool leader_switch = false;
+    bool leader_switch = true;
     int ls_window = 3;           // L2 press and the flick within this many ticks of each other
     float ls_flick_hi = 0.7f;    // right stick magnitude past this ...
     float ls_flick_lo = 0.3f;    // ... coming from below this within 2 ticks

@@ -471,6 +471,8 @@ void SwapControl(int a, int b, int exp) {
         Wr<s32>(ca + offs[k], vb);
         Wr<s32>(cb + offs[k], va);
     }
+    // both team cameras frame the incoming fighter (the team's view is bound to the first leader's camera; ls2: the
+    // partner has a battle camera of its own too)
     u64 cam = 0;
     s32 old_target = -1;
     if (exp >= 2) {
@@ -478,6 +480,9 @@ void SwapControl(int a, int b, int exp) {
         if (cam) {
             old_target = Rd<s32>(cam + 0xf4);
             Wr<s32>(cam + 0xf4, b);
+        }
+        if (const u64 cb2 = Cam2Of(b)) {
+            Wr<s32>(cb2 + 0xf4, b);
         }
     }
     std::string ai;
@@ -568,6 +573,9 @@ void ProbePhaseTimer(const Fighter& f, u32 tick, bool start) {
     LOG_INFO(Lib_Pad, "jstars move: H9 probe: +5 ticks:{}", line);
     g_timer_cands.clear();
 }
+
+// H11 partner switch (owner 12-05): control, camera, buffer, entry slide. Everything is read from and written to the
+// fight state inside the pick hook of the switching fighter, so both PCs of a session do the same on the same tick.
 
 // H9: the action's script phase timer is *(P+0x150) +0x10 (found by the run b probe: elapsed +0x1c went 0 -> 0.167 s in
 // 5 dash ticks, state +0x18 = 1). Pushing elapsed past the dash-in length lets the script's phase-time branch (op 6,
@@ -714,19 +722,86 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
                          Rd<float>(ctx + 0x1c, -1.0f));
             }
         }
-        if (out.suppress_l2) {
+        bool suppress = out.suppress_l2;
+        if (out.leader_switch) {
+            if (t.ls_experiment == 9) {
+                LogSwitchProbe(f.idx, tick, s->ls_mask); // raw dumps
+            }
+            const int partner = FindPartner(f.idx);
+            if (partner >= 0) {
+                SwapControl(f.idx, partner, t.ls_experiment == 1 ? 1 : 2);
+                // the incoming fighter's state: the switch's L2 stays hidden, no second switch from the same inputs
+                Block* b = GetBlock();
+                FighterState* r = &b->f[partner];
+                const u64 rfobj = FighterObj(partner);
+                const u64 rcomps = rfobj ? Rd<u64>(rfobj + 0x18) : 0;
+                const u64 rwrap = rcomps ? Comp(rcomps, 4) : 0;
+                const u64 rP = rwrap ? Rd<u64>(rwrap + 0x28) : 0;
+                if (r->magic != kStateMagic || tick + 1 < r->done_tick) {
+                    std::memset(r, 0, sizeof(FighterState));
+                    r->magic = kStateMagic;
+                    r->prev_action = rP ? Rd<s32>(rP + kPAction) : 0;
+                    r->action_tick = tick;
+                }
+                // its old flags are from an earlier turn under our control; the switch's L2 stays hidden on it
+                r->flags = (Rd<u32>(f.ctrl + kCtrlHeld) & (1u << kCmdL2)) != 0 || (s->flags & kFlagL2Hold) ? kFlagL2Hold
+                                                                                                          : 0u;
+                r->ls_tick = tick + 1;
+                r->l2_tick = r->rflick_tick = 0;
+                r->rmag1 = r->rmag2 = 1.0f; // the flick that switched is not a new flick for it
+                // entry slide toward the opponent (ls_slide_target 0) or toward the outgoing fighter's spot (1)
+                const u64 rtf = rcomps ? Comp(rcomps, 0) : 0;
+                const s32 tgt = rP ? Rd<s32>(rP + kPTarget) : -1;
+                const u64 tobj = t.ls_slide_target == 1 ? FighterObj(f.idx) : FighterObj(tgt);
+                const u64 ttf = tobj ? Comp(Rd<u64>(tobj + 0x18), 0) : 0;
+                if (t.ls_slide_speed > 0 && rtf && ttf && rP) {
+                    const float dx = Rd<float>(ttf + kTfPos) - Rd<float>(rtf + kTfPos);
+                    const float dz = Rd<float>(ttf + kTfPos + 8) - Rd<float>(rtf + kTfPos + 8);
+                    const float len = std::hypot(dx, dz);
+                    if (len > 1e-3f) {
+                        r->flags |= kFlagSlide;
+                        r->slide_x = dx / len * t.ls_slide_speed;
+                        r->slide_z = dz / len * t.ls_slide_speed;
+                        r->slide_fric = t.ls_slide_friction;
+                        Wr<float>(rP + kPA80, r->slide_x);
+                        Wr<float>(rP + kPA80 + 8, r->slide_z);
+                        Wr<float>(rP + kPDecay, 0.0f);
+                        Wr<float>(rP + kPHold, 0.0f);
+                    }
+                }
+                // switch buffer: what was pressed in the last ls_buffer_ticks stays with the outgoing fighter, who
+                // now runs as COM: it performs that action once (Square > Cross > R2 > R1)
+                const u32 m = s->ls_mask;
+                int req = -1;
+                if (m & (1u << kCmdSquare)) {
+                    req = t.followup_attack;
+                } else if (m & (1u << kCmdCross)) {
+                    req = kActJump;
+                } else if (m & (1u << kCmdR2)) {
+                    req = kActDash;
+                } else if (m & (1u << kCmdR1)) {
+                    req = kActGuard;
+                }
+                if (req >= 0 && Rd<s32>(arb + kArbQueueCount) < s32(kArbQueueMax)) {
+                    const int kind = req == kActJump ? std::max(0, t.jump_request_kind) : std::max(0, t.request_kind);
+                    g_request(f.P, u32(req), u32(kind), t.request_prio);
+                }
+                s->flags = 0; // the outgoing fighter leaves our control: its rule state starts clean next time
+                LOG_INFO(Lib_Pad, "jstars move: partner switch t{} f{} -> f{} buffered {:#x} -> action {} slide {:.1f}",
+                         tick, f.idx, partner, m, req, (r->flags & kFlagSlide) ? t.ls_slide_speed : 0.0f);
+            } else {
+                // no partner (1 vs 1, partner out): the switch is off and L2 stays the support call
+                s->flags &= ~kFlagL2Hold;
+                suppress = false;
+                LOG_INFO(Lib_Pad, "jstars move: switch asked t{} f{}: no partner (1 vs 1 or partner out): off", tick,
+                         f.idx);
+            }
+        }
+        if (suppress) {
             // the stock support call reads L2 (command 10) in the arbiter's msg 8; hide it on the switch tick and
-            // while that L2 stays held
+            // while that L2 stays held [R: whether msg 8 runs after the pick in the tick]
             Wr<u32>(f.ctrl + kCtrlPressed, Rd<u32>(f.ctrl + kCtrlPressed) & ~(1u << kCmdL2));
             Wr<u32>(f.ctrl + kCtrlHeld, Rd<u32>(f.ctrl + kCtrlHeld) & ~(1u << kCmdL2));
-        }
-        if (out.leader_switch) {
-            LogSwitchProbe(f.idx, tick, s->ls_mask);
-            const int partner = FindPartner(f.idx);
-            LOG_INFO(Lib_Pad, "jstars move: ls partner of f{}: {}", f.idx, partner);
-            if (t.ls_experiment >= 1 && partner >= 0) {
-                SwapControl(f.idx, partner, t.ls_experiment);
-            }
         }
     }
     if (run && t.probe_queue) {
