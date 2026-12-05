@@ -20,6 +20,7 @@
 #include "common/logging/log.h"
 #include "common/types.h"
 #include "jstars/m0/safe_copy.h"
+#include "jstars/net/game_link.h"
 #include "jstars/net/online_mode_addr.h"
 #include "jstars/resim/rewind_common.h"
 
@@ -41,11 +42,7 @@ constexpr std::array<u8, 13> kInputInitPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41,
 constexpr u64 kInvertInit = 0x849a0;
 constexpr std::array<u8, 21> kInvertInitPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xfe, 0x41,
                                                     0xc7, 0x86, 0x7c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-// Per-view stores (callers 0x86b20 / 0x87970).
-constexpr u64 kPerViewA = 0x86ce0;
-constexpr u64 kPerViewB = 0x87b90;
-constexpr std::array<u8, 16> kPerViewPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
-                                                 0x53, 0x50, 0x48, 0x89, 0xf3, 0x49, 0x89, 0xff};
+// Not hooked: 0x86ce0 / 0x87b90 (per-frame per-view screen effects, presentation only; review S3).
 constexpr u64 kTeam0List = 0x34; // s32 x4 battle player indices, -1 = none
 constexpr u64 kTeam1List = 0x4c;
 constexpr u64 kGViewsCopy = 0x48144;
@@ -54,17 +51,15 @@ constexpr u64 kGTwoViewsCopy = 0x3f8; // header copy (0x174e0 copies the header 
 using Fn6 = u64(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64);
 
 u64 g_base = 0;
-bool g_tried = false;
+std::atomic<bool> g_tried{false};
 Fn6 g_view_assign = nullptr;
 Fn6 g_input_init = nullptr;
 Fn6 g_invert_init = nullptr;
-Fn6 g_per_view_a = nullptr;
-Fn6 g_per_view_b = nullptr;
 
 std::atomic<bool> g_active{false}; // the current battle has the solo screen
 std::atomic<int> g_split0{-1}, g_split1{-1}, g_me{-1};
 std::atomic<u32> g_fight{0};
-std::atomic<u32> g_scoped{0};
+std::atomic<u32> g_scoped{0}; // split-mapped calls logged in the current fight
 std::atomic<u32> g_ctrl_logged{0}; // fight number whose controller line is out
 
 template <class T>
@@ -138,12 +133,18 @@ int TeamHuman(u64 g, u64 list) {
     return -1;
 }
 
-int MeIndex(u32 fight) {
-    const char* v = std::getenv("JSTARS_NETPLAY_NATIVE_ME");
-    if (v != nullptr && std::strcmp(v, "alt") == 0) {
-        return int(fight & 1u);
-    }
-    return v != nullptr && std::strcmp(v, "1") == 0 ? 1 : 0;
+// This PC's player: 0 = team 0 human, 1 = team 1 human. JSTARS_NETPLAY_NATIVE_ME = 0 / 1 overrides; otherwise the
+// session role (JSTARS_NETPLAY host... = 0, join... = 1; the replay player: 0).
+int MeIndex() {
+    static const int me = [] {
+        const char* v = std::getenv("JSTARS_NETPLAY_NATIVE_ME");
+        if (v != nullptr && (std::strcmp(v, "0") == 0 || std::strcmp(v, "1") == 0)) {
+            return v[0] - '0';
+        }
+        const char* np = std::getenv("JSTARS_NETPLAY");
+        return np != nullptr && std::strncmp(np, "join", 4) == 0 ? 1 : 0;
+    }();
+    return me;
 }
 
 void LogLayout(u64 g, const char* when) {
@@ -173,7 +174,10 @@ PS4_SYSV_ABI u64 ViewAssignHook(u64 g, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     const u64 r = g_view_assign(g, a1, a2, a3, a4, a5);
     LogLayout(g, fresh ? "split list" : "split list (rebuild)");
     const u32 fight = fresh ? g_fight.fetch_add(1) : g_fight.load() - 1;
-    const int me = MeIndex(fight) == 0 ? h0 : h1;
+    if (fresh) {
+        g_scoped.store(0);
+    }
+    const int me = MeIndex() == 0 ? h0 : h1;
     g_split0.store(h0);
     g_split1.store(h1);
     g_me.store(me);
@@ -183,7 +187,7 @@ PS4_SYSV_ABI u64 ViewAssignHook(u64 g, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     Wr<s32>(g + A::kGViewers + 4, -1);
     g_active.store(true);
     LogLayout(g, "solo list");
-    LOG_INFO(Lib_Pad, "jstars netplay: solo screen: me={} index={} split={} {} fight={}", me, MeIndex(fight), h0, h1,
+    LOG_INFO(Lib_Pad, "jstars netplay: solo screen: me={} index={} split={} {} fight={}", me, MeIndex(), h0, h1,
              fight + 1);
     return r;
 }
@@ -208,10 +212,7 @@ u64 SplitScope(Fn6 orig, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     const u32 n = g_scoped.fetch_add(1);
     if (n < 16) {
         LOG_INFO(Lib_Pad, "jstars solo screen: split-mapped call {} (args {:#x} {:#x} {:#x} {:#x})",
-                 orig == g_input_init    ? "input init"
-                 : orig == g_invert_init ? "invert init"
-                 : orig == g_per_view_a ? "per-view A" : "per-view B", a0, a1, a2,
-                 a3);
+                 orig == g_input_init ? "input init" : "invert init", a0, a1, a2, a3);
     }
     return r;
 }
@@ -222,15 +223,8 @@ PS4_SYSV_ABI u64 InputInitHook(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
 PS4_SYSV_ABI u64 InvertInitHook(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     return SplitScope(g_invert_init, a0, a1, a2, a3, a4, a5);
 }
-PS4_SYSV_ABI u64 PerViewAHook(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
-    return SplitScope(g_per_view_a, a0, a1, a2, a3, a4, a5);
-}
-PS4_SYSV_ABI u64 PerViewBHook(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
-    return SplitScope(g_per_view_b, a0, a1, a2, a3, a4, a5);
-}
 
 void Install() {
-    g_tried = true;
 #ifdef _WIN32
     if (!JStars::Resim::Rewind::ModuleBase("eboot", &g_base)) {
         LOG_WARNING(Lib_Pad, "jstars solo screen: no eboot base; solo screen off");
@@ -245,13 +239,10 @@ void Install() {
                                 &g_input_init, "fighter input init");
     const bool inv = EntryHook(kInvertInit, kInvertInitPrologue, reinterpret_cast<void*>(&InvertInitHook),
                                &g_invert_init, "invert init");
-    const bool pa = EntryHook(kPerViewA, kPerViewPrologue, reinterpret_cast<void*>(&PerViewAHook), &g_per_view_a,
-                              "per-view A");
-    const bool pb = EntryHook(kPerViewB, kPerViewPrologue, reinterpret_cast<void*>(&PerViewBHook), &g_per_view_b,
-                              "per-view B");
-    LOG_INFO(Lib_Pad, "jstars solo screen: on (JSTARS_NETPLAY_NATIVE_SCREEN=1): view list hooked, input init {}, "
-                      "invert init {}, per-view A {}, per-view B {}",
-             init ? "hooked" : "OFF", inv ? "hooked" : "OFF", pa ? "hooked" : "OFF", pb ? "hooked" : "OFF");
+    LOG_INFO(Lib_Pad, "jstars solo screen: on ({}): view list hooked, input init {}, invert init {}; this PC's "
+                      "player = team {} human",
+             JStars::Net::GameLink::Enabled() ? "linked session" : "offline test", init ? "hooked" : "OFF",
+             inv ? "hooked" : "OFF", MeIndex());
 #else
     LOG_WARNING(Lib_Pad, "jstars solo screen: not built on this platform");
 #endif
@@ -295,14 +286,14 @@ void LogControllers(u64 g) {
 }
 
 void Observe() {
-    static s64 last = -1;
+    static u64 last = ~0ull;
     const u64 g = G();
     if (g == 0) {
         return;
     }
     LogControllers(g);
-    const s64 key = (s64(RdOr<s32>(g + A::kGTwoViews, -9)) << 40) ^ (s64(RdOr<s32>(g + A::kGViewers, -9)) << 20) ^
-                    s64(RdOr<s32>(g + A::kGViewers + 4, -9) & 0xfffff);
+    const u64 key = (u64(u32(RdOr<s32>(g + A::kGTwoViews, -9))) << 40) ^
+                    (u64(u32(RdOr<s32>(g + A::kGViewers, -9))) << 20) ^ u64(u32(RdOr<s32>(g + A::kGViewers + 4, -9)));
     if (key != last) {
         last = key;
         LogLayout(g, "layout change");
@@ -312,9 +303,17 @@ void Observe() {
 } // namespace
 
 bool On() {
+    // "1": only in a linked netplay session (JSTARS_NETPLAY set); offline two-pad Free Battle stays split (review S4).
+    // "offline-test": also offline, for single-PC tests only.
     static const bool on = [] {
         const char* v = std::getenv("JSTARS_NETPLAY_NATIVE_SCREEN");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (v == nullptr) {
+            return false;
+        }
+        if (std::strcmp(v, "offline-test") == 0) {
+            return true;
+        }
+        return std::strcmp(v, "1") == 0 && JStars::Net::GameLink::Enabled();
     }();
     return on;
 }
@@ -323,11 +322,12 @@ void OnPadRead(bool boundary) {
     if (!On()) {
         return;
     }
-    if (!g_tried) {
+    if (!g_tried.load(std::memory_order_acquire)) {
         static std::mutex m;
         std::lock_guard lk(m);
-        if (!g_tried) {
+        if (!g_tried.load(std::memory_order_relaxed)) {
             Install();
+            g_tried.store(true, std::memory_order_release);
         }
     }
     if (g_base != 0 && boundary) {
