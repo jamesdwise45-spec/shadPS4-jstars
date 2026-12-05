@@ -33,6 +33,7 @@
 #include "jstars/m0/fight_root.h"
 #include "jstars/m0/m0.h"
 #include "jstars/m0/m0_internal.h"
+#include "jstars/m0/safe_copy.h"
 #include "jstars/pad_script.h"
 
 namespace JStars::M0 {
@@ -699,6 +700,55 @@ void OnScriptMark(const char* name, bool dump, bool window) {
     }
 }
 
+// Movement probe (temporary, branch movement-probe): JSTARS_MOVEPROBE_POKE="<from>-<to> <spec> f32 <value>;..."
+// writes the f32 at <spec> at every boundary whose script frame is in [from, to], after the hash parts were
+// recorded (so the write acts on the next game tick). Used to test forced fast fall (gravity +0x28/+0x30).
+struct Poke {
+    s64 from = 0, to = -1;
+    std::string spec;
+    float value = 0;
+};
+void MoveProbePokes(s64 script_frame) {
+    static const std::vector<Poke> pokes = [] {
+        std::vector<Poke> out;
+        std::stringstream all(Env("JSTARS_MOVEPROBE_POKE"));
+        std::string item;
+        while (std::getline(all, item, ';')) {
+            std::istringstream ls(item);
+            std::string range, spec, type, value;
+            if (!(ls >> range >> spec >> type >> value) || type != "f32") {
+                continue;
+            }
+            Poke p;
+            const auto dash = range.find('-');
+            try {
+                p.from = std::stoll(range.substr(0, dash));
+                p.to = dash == std::string::npos ? p.from : std::stoll(range.substr(dash + 1));
+                p.value = std::stof(value);
+            } catch (...) {
+                continue;
+            }
+            p.spec = spec;
+            out.push_back(p);
+        }
+        LOG_INFO(Lib_Pad, "jstars moveprobe: {} pokes", out.size());
+        return out;
+    }();
+    for (const auto& p : pokes) {
+        if (script_frame < p.from || script_frame > p.to) {
+            continue;
+        }
+        VAddr addr = 0;
+        if (!ResolveSpec(p.spec, &addr) || !InGuestSpace(addr, 4)) {
+            LOG_WARNING(Lib_Pad, "jstars moveprobe: poke {} did not resolve at script frame {}", p.spec, script_frame);
+            continue;
+        }
+        const bool ok = SafeWrite(reinterpret_cast<void*>(addr), &p.value, sizeof(p.value));
+        LOG_INFO(Lib_Pad, "jstars moveprobe: poke {} = {} at script frame {}: {}", p.spec, p.value, script_frame,
+                 ok ? "ok" : "fault");
+    }
+}
+
 void OnBoundary() {
     State* s = g_state;
     const bool probes = g_probes_on.load(std::memory_order_relaxed);
@@ -751,6 +801,7 @@ void OnBoundary() {
         if (!s->hash_ranges.empty()) {
             HashRanges(s, frame, script_frame);
         }
+        MoveProbePokes(script_frame);
         if (frame - s->window_start >= s->log_every) {
             LogSummary(s, frame);
         }
