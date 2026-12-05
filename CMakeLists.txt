@@ -796,6 +796,13 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/audio_probe.h
             src/jstars/net/voice_agree.cpp
             src/jstars/net/voice_agree.h
+            src/jstars/net/native_addresses.h
+            src/jstars/net/native_local.cpp
+            src/jstars/net/native_local.h
+            src/jstars/net/native_online.cpp
+            src/jstars/net/native_online.h
+            src/jstars/net/native_patch.cpp
+            src/jstars/net/native_patch.h
             src/jstars/voice_hook.cpp
             src/jstars/cri_clock_hook.cpp
             src/jstars/net/autostart_core.cpp
