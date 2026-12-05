@@ -52,6 +52,7 @@
 #include "jstars/net/match_files.h"
 #include "jstars/net/netplay_profile.h"
 #include "jstars/net/no_pause.h"
+#include "jstars/net/own_view.h"
 #include "jstars/net/replay_file.h"
 #include "jstars/net/session_trace.h"
 #include "jstars/net/state_sync.h"
@@ -150,6 +151,9 @@ struct Options {
     // JSTARS_NETPLAY_NO_PAUSE (no_pause.h; the tester profile defaults it to 1): OPTIONS cleared from this PC's input
     // in the battle scene, so the pause menu never opens in an online fight. Linked matches only (not the replay player).
     bool no_pause = false;
+    // JSTARS_NETPLAY_OWN_VIEW (own_view.h; the tester profile defaults it to 1): the present pass shows only this PC's
+    // half of the split screen while a fight runs. Display only (not in the handshake). Linked matches only.
+    bool own_view = false;
 };
 
 constexpr s64 kWaitTimeoutUs = 2000; // event wait: wake at least this often (sends, timeouts, the load gate)
@@ -267,10 +271,16 @@ struct State {
     NoPause::Gate pause_gate;
     std::atomic<bool> pause_masking{false};
     u64 pause_gate_logs = 0;
+    u64 own_view_logs = 0; // own screen (own_view.h) log lines; the side itself is g_own_view_side
 };
 
 // How long the exit path waits for a session-file writer busy on the game thread.
 constexpr auto kExitFilesWait = std::chrono::milliseconds(2000);
+
+// Own screen (own_view.h): the half the present pass shows (OwnView::Side as int, -1 = whole frame). Written on the
+// game thread at first-run boundaries, read by the present thread (OwnViewSide). Outside State so an offline present
+// never constructs the netplay state.
+std::atomic<int> g_own_view_side{-1};
 
 thread_local bool tl_boundary = false;
 thread_local int tl_player = -1;
@@ -426,6 +436,7 @@ Options ParseOptions() {
     ParseTesterOptions(o);
     ParseTraceOptions(o);
     o.no_pause = !o.replay && NoPause::SettingOn(std::getenv(NoPause::kEnvVar));
+    o.own_view = !o.replay && OwnView::SettingOn(std::getenv(OwnView::kEnvVar));
     const char* f = std::getenv("JSTARS_NETPLAY_CODE_FILE");
     o.code_file = f != nullptr ? f : "user/jstars/join_code.txt";
     ParseLadderOptions(o);
@@ -2722,6 +2733,24 @@ void UpdatePauseGate(State& s) {
     const bool was = s.pause_gate.InFight();
     s.pause_gate.Update(PauseSample());
     const bool now = s.pause_gate.InFight();
+    if (s.opt.own_view) {
+        // display only: the same fight facts choose the half the present pass shows (own_view.h). The half follows
+        // the game pad slot this PC's pad feeds (the session's local player: the read of game pad p returns session
+        // input p), not the role name.
+        const int slot = s.loop ? s.loop->LocalPlayer() : (s.opt.role == Role::Host ? 0 : 1);
+        const int side = static_cast<int>(OwnView::ChooseSlot(true, s.phase == Phase::Linked, now, slot));
+        if (g_own_view_side.exchange(side, std::memory_order_relaxed) != side && s.own_view_logs < 64) {
+            ++s.own_view_logs;
+            LOG_INFO(Lib_Pad,
+                     "jstars netplay: own screen: {} at frame {} ({}: this PC's pad is session input {} = game pad "
+                     "{})",
+                     side < 0 ? "whole frame" : side == 0 ? "left half (player 1, red)" : "right half (player 2, blue)",
+                     JStars::FrameClock::Frame(), s.opt.role == Role::Host ? "host" : "joiner", slot + 1, slot + 1);
+        }
+    }
+    if (!s.opt.no_pause) {
+        return; // the gate runs for the own screen only
+    }
     s.pause_masking.store(now, std::memory_order_relaxed);
     if (was != now && s.pause_gate_logs < 64) {
         ++s.pause_gate_logs;
@@ -2740,7 +2769,7 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
         count = 0;
     }
     auto& s = Get();
-    if (s.opt.no_pause && boundary && s.phase == Phase::Linked && !Resim::InResim()) {
+    if ((s.opt.no_pause || s.opt.own_view) && boundary && s.phase == Phase::Linked && !Resim::InResim()) {
         UpdatePauseGate(s);
     }
     if (player == 0 && count > 0) {
@@ -3364,6 +3393,16 @@ std::string StatusLine() {
     auto& s = Get();
     std::lock_guard lk(s.status_mutex);
     return s.status;
+}
+
+int OwnViewSide() {
+    // atomics only (any thread, every present): no option parsing, no guest reads here. A side is set only after the
+    // game thread made the state, so offline (always -1) never touches it.
+    const int side = g_own_view_side.load(std::memory_order_relaxed);
+    if (side < 0 || Get().phase.load(std::memory_order_relaxed) != Phase::Linked) {
+        return -1;
+    }
+    return side;
 }
 
 } // namespace JStars::Net::GameLink

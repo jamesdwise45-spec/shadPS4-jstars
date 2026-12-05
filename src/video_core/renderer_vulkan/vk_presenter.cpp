@@ -12,6 +12,8 @@
 #include "core/libraries/system/systemservice.h"
 #include "imgui/friends_layer.h"
 #include "imgui/invitation_prompt_layer.h"
+#include "jstars/net/game_link.h"
+#include "jstars/net/own_view.h"
 #include "jstars/overlay/hub_layer.h"
 #include "imgui/notifications_layer.h"
 #include "imgui/renderer/imgui_core.h"
@@ -950,6 +952,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                 auto game_texture = frame->imgui_texture;
                 auto game_width = frame->width;
                 auto game_height = frame->height;
+                // JStars own screen (jstars/net/own_view.h): in a linked online fight only this PC's half of the
+                // split screen is shown, pillarboxed. Presentation only: the game frame itself is unchanged.
+                int own_side = -1;
 
                 if (Libraries::SystemService::IsSplashVisible()) { // draw splash
                     if (!splash_img.has_value()) {
@@ -965,6 +970,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                         game_width = width;
                         game_height = height;
                     }
+                } else {
+                    own_side = JStars::Net::GameLink::OwnViewSide();
                 }
 
                 ImVec2 contentArea = ImGui::GetContentRegionAvail();
@@ -981,8 +988,17 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                     static_cast<float>(imgRect.extent.height),
                 };
 
-                ImGui::SetCursorPos(ImGui::GetCursorStartPos() + offset);
-                ImGui::Image(game_texture, size);
+                if (own_side < 0) {
+                    ImGui::SetCursorPos(ImGui::GetCursorStartPos() + offset);
+                    ImGui::Image(game_texture, size);
+                } else {
+                    namespace OV = JStars::Net::OwnView;
+                    const OV::Layout own = OV::Compute(static_cast<OV::Side>(own_side), (float)game_width,
+                                                       (float)game_height, contentArea.x, contentArea.y);
+                    ImGui::SetCursorPos(ImGui::GetCursorStartPos() + ImVec2{own.dst.x, own.dst.y});
+                    ImGui::Image(game_texture, ImVec2{own.dst.w, own.dst.h}, ImVec2{own.u0, own.v0},
+                                 ImVec2{own.u1, own.v1});
+                }
 
                 if (EmulatorSettings.IsNullGPU()) {
                     Core::Devtools::Layer::DrawNullGpuNotice();

@@ -37,6 +37,10 @@ class RequestSource;
 //   JSTARS_NETPLAY_NO_PAUSE=1      no pause menu in online fights: OPTIONS cleared from this PC's input
 //                                  in the battle scene (jstars/net/no_pause.h); the tester profile's default,
 //                                  =0 keeps the pause menu (tests); both PCs must agree (config text)
+//   JSTARS_NETPLAY_OWN_VIEW=1      own screen: during a linked fight each PC presents only its own half of the
+//                                  split screen (host left, joiner right), pillarboxed (jstars/net/own_view.h);
+//                                  the tester profile's default, =0 shows the whole frame; display only (not in
+//                                  the config text, the PCs may differ)
 //   Session files on every match end: JSTARS_SESSION_DIR or user/jstars/sessions/<stamp>-<side>
 //                                  (jstars/net/match_files.h)
 //   JSTARS_NETPLAY_CODE_FILE=path  where the host writes its join code (default
@@ -97,6 +101,11 @@ void OnPadRead(int player, bool boundary, Libraries::Pad::OrbisPadData* data, in
 
 /// "Delay-based - delay 2 - 34 ms - sync OK" while linked, empty otherwise.
 std::string StatusLine();
+
+/// Own screen (own_view.h, JSTARS_NETPLAY_OWN_VIEW): the half of the split screen the present pass shows, -1 = the
+/// whole frame (offline, not linked, outside a running fight, setting off), 0 = left (player 1, host), 1 = right
+/// (player 2, joiner). Display only. Any thread (the present thread, every frame): atomic loads only.
+int OwnViewSide();
 
 /// The local player leaves the linked session (lobby: Circle held on the "Connecting..." cover, the post-match
 /// "Return to main menu", the autostart's cap): tells the other PC and ends here, as closing the window does, but the

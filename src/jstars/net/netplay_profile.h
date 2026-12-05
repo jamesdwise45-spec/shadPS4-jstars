@@ -14,6 +14,8 @@
 //   * under JSTARS_NETPLAY without a profile only the fight-state list is defaulted (builtin:v102);
 //   * JSTARS_NETPLAY_NO_PAUSE=1 (no pause menu in online fights) comes from Defaults() only, never from TesterEnv(), so
 //     a value in the launcher's own environment reaches the game (=0 for tests that need the pause menu);
+//   * JSTARS_NETPLAY_OWN_VIEW=1 (own screen in online fights, display only, not in the config text) likewise comes from
+//     Defaults() only;
 //   * without JSTARS_NETPLAY nothing is set: offline play is untouched.
 #pragma once
 
@@ -56,6 +58,9 @@ struct Settings {
                                            // Defaults() only, not TesterEnv(): the launcher passes its own
                                            // environment through, so JSTARS_NETPLAY_NO_PAUSE=0 there (tests that
                                            // use Pause -> Re-select) reaches the game on every start path.
+    bool own_view = true;                  // JSTARS_NETPLAY_OWN_VIEW: each PC presents only its own half of the split
+                                           // screen during online fights (own_view.h; owner decision 2026-12-04).
+                                           // Display only: not in ConfigText. Defaults() only, like no_pause.
 };
 Settings Tester();
 

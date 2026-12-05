@@ -151,6 +151,8 @@ EnvList Defaults(const GetEnvFn& get) {
         }
         // Not in TesterEnv(): the launcher does not set it, so its own environment's value passes through to here.
         want("JSTARS_NETPLAY_NO_PAUSE", Tester().no_pause ? "1" : "0");
+        // Own screen (own_view.h): display only, never in ConfigText; Defaults() only for the same reason.
+        want("JSTARS_NETPLAY_OWN_VIEW", Tester().own_view ? "1" : "0");
     } else {
         want("JSTARS_FIGHTSTATE", kBuiltinFightState);
     }
