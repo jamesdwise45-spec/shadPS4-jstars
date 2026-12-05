@@ -677,6 +677,7 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/gfx/tex_replace.cpp
             src/jstars/gfx/tex_replace.h
             src/jstars/m0/m0.cpp
+            src/jstars/hle_trace.cpp
             src/jstars/m0/m0.h
             src/jstars/m0/m0_internal.h
             src/jstars/m0/memdump.cpp

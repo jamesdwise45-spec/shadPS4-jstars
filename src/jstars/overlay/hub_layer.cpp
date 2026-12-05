@@ -149,7 +149,8 @@ bool HubLayer::PaintCover() {
 // The hub closed, the game's main menu up and taking input: one line says how to open the online lobby (always: online
 // is always on and lives only in the game, owner 2026-12-04). Never in a linked match's game (its autostart owns the menus).
 void HubLayer::PaintMenuHint() {
-    if (Net::AutostartGlue::Enabled() || HubPainter::StatusVisible()) {
+    // With the Online Battle entry on, the game's own Online Battle item is the way in, as in any game: no hotkey hint.
+    if (Bridge::MenuEntryEnabled() || Net::AutostartGlue::Enabled() || HubPainter::StatusVisible()) {
         return;
     }
     const double now = ImGui::GetTime();

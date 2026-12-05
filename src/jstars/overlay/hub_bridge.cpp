@@ -9,6 +9,7 @@
 
 #include "common/logging/log.h"
 #include "core/libraries/pad/pad.h"
+#include "jstars/net/glue/autostart_glue.h"
 #include "jstars/overlay/hub_bridge.h"
 #include "jstars/overlay/lobby_controller.h"
 
@@ -84,6 +85,14 @@ bool InOnlineMatch() {
     return linked;
 }
 
+bool LoadMenuEntry() {
+    const char* v = std::getenv("JSTARS_ONLINE_MENU_ENTRY");
+    const bool on = !(v != nullptr && v[0] == '0');
+    LOG_INFO(Lib_Pad, "jstars online: Online Battle entry {}", on ? "on (Online Battle opens the online lobby)"
+                                                                   : "off (JSTARS_ONLINE_MENU_ENTRY=0: the game's own Online Battle)");
+    return on;
+}
+
 } // namespace
 
 bool Enabled() {
@@ -91,11 +100,20 @@ bool Enabled() {
     return enabled;
 }
 
-bool OnPadRead(u32 raw_buttons) {
+bool MenuEntryEnabled() {
+    if (!Enabled()) {
+        return false;
+    }
+    static const bool on = LoadMenuEntry();
+    return on;
+}
+
+bool OnPadRead(u32 raw_buttons, u32 any_buttons) {
     if (!Enabled()) {
         return false;
     }
     raw_buttons &= ~static_cast<u32>(OrbisPadButtonDataOffset::Intercepted);
+    any_buttons = (any_buttons | raw_buttons) & ~static_cast<u32>(OrbisPadButtonDataOffset::Intercepted);
     auto& s = Get();
     std::scoped_lock lock{s.mutex};
 
@@ -138,6 +156,21 @@ bool OnPadRead(u32 raw_buttons) {
         }
     }
     if (!s.open) {
+        // The Online Battle entry: a new Cross on the main menu's Online Battle item is the hub's, not the game's
+        // (the probe is read only on that press). The game stays on its main menu; its PSN flow never starts.
+        const u32 cross = static_cast<u32>(OrbisPadButtonDataOffset::Cross);
+        if ((any_buttons & cross) && !(s.prev & cross) && MenuEntryEnabled() && !InOnlineMatch() &&
+            !Net::AutostartGlue::Enabled() && Net::AutostartGlue::OnOnlineBattleItem()) {
+            s.touch_held = 0;
+            s.open_requested = false;
+            s.open = true;
+            s.wait_release = true;
+            s.held.fill(0);
+            s.queue.clear();
+            s.prev = raw_buttons;
+            LOG_INFO(Lib_Pad, "jstars online: Online Battle opened the online lobby");
+            return true;
+        }
         s.touch_held = (raw_buttons & touch) ? s.touch_held + 1 : 0;
         const bool key = s.open_requested;
         s.open_requested = false;

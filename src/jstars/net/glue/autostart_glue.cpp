@@ -451,6 +451,14 @@ std::optional<double> ScreenValue(const std::string& name) {
     return r.screen == *want && r.ready ? 1.0 : 0.0;
 }
 
+bool OnOnlineBattleItem() {
+    const auto& p = GetProbe();
+    if (!p.ok || !p.cfg.Configured()) {
+        return false;
+    }
+    return MenuProbe::OnMenuItem(ReadProbe(), p.cfg.target_online);
+}
+
 void OnLinkEnded(int end_kind, bool by_local_leave, const std::string& end_line, int end_exit_s) {
     (void)Enabled();
     auto& s = Get();

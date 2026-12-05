@@ -486,7 +486,11 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
         const int last = result - 1;
         const u32 raw = static_cast<u32>(pData[last].buttons) |
                         (last < ret_num ? static_cast<u32>(states[last].buttonsState) : 0u);
-        if (JStars::Overlay::Bridge::OnPadRead(raw)) {
+        u32 any = raw;
+        for (int i = 0; i < result; ++i) {
+            any |= static_cast<u32>(pData[i].buttons) | (i < ret_num ? static_cast<u32>(states[i].buttonsState) : 0u);
+        }
+        if (JStars::Overlay::Bridge::OnPadRead(raw, any)) {
             for (int i = 0; i < result; ++i) {
                 pData[i].buttons = OrbisPadButtonDataOffset::Intercepted;
                 pData[i].leftStick = {128, 128};

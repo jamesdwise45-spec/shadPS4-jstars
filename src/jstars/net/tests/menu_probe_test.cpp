@@ -228,6 +228,43 @@ void TestBuiltinOverDumps() {
 
 } // namespace
 
+// The Online Battle entry (hub_bridge.cpp): Cross opens the online lobby only on the main menu's list, ready, with the
+// cursor on Online Battle (item 4 of the v1.02 menu). Never on another item, a dialog, a leaving menu or another screen.
+void TestOnlineBattleItem() {
+    Config cfg;
+    std::string err;
+    CHECK(ParseConfig(kDefaultConfig, &cfg, &err), "built-in parses");
+    CHECK(cfg.target_online == 4, "Online Battle is item 4 by default");
+    Config c2;
+    CHECK(ParseConfig("target.online=6", &c2, &err) && c2.target_online == 6, "target.online parses");
+    CHECK(!ParseConfig("target.online=-1", &c2, &err), "bad target.online");
+    const std::string B = "eboot+0x7e7060->0x218->";
+    FakeMem m;
+    const auto set = [&](long long vt, long long a14, long long x5f4, long long x64) {
+        m.v[B + "0x0"] = static_cast<double>(vt);
+        m.v[B + "0x60"] = 9;
+        m.v[B + "0xa14"] = static_cast<double>(a14);
+        m.v[B + "0x5f4"] = static_cast<double>(x5f4);
+        m.v[B + "0x64"] = static_cast<double>(x64);
+        m.v[B + "0xb4"] = 1;
+        m.v[B + "0xac"] = 0;
+    };
+    set(0x7c1490, 0, 3, 4);
+    CHECK(OnMenuItem(Read(cfg, m.Fn()), cfg.target_online), "menu, ready, cursor on Online Battle");
+    set(0x7c1490, 0, 3, 3);
+    CHECK(!OnMenuItem(Read(cfg, m.Fn()), cfg.target_online), "cursor on Free Battle");
+    set(0x7c1490, 0, 5, 4);
+    CHECK(!OnMenuItem(Read(cfg, m.Fn()), cfg.target_online), "menu leaving (list not ready)");
+    set(0x7c1490, 0, 0, 4);
+    CHECK(!OnMenuItem(Read(cfg, m.Fn()), cfg.target_online), "a dialog over the list");
+    set(0x7c1490, 2, 3, 4);
+    CHECK(!OnMenuItem(Read(cfg, m.Fn()), cfg.target_online), "a dialog opening");
+    set(0x7be340, 0, 3, 4);
+    CHECK(!OnMenuItem(Read(cfg, m.Fn()), cfg.target_online), "character select");
+    FakeMem none;
+    CHECK(!OnMenuItem(Read(cfg, none.Fn()), cfg.target_online), "nothing resolves");
+}
+
 int main(int argc, char** argv) {
     Check::Init(argc, argv);
     TestNames();
@@ -236,5 +273,6 @@ int main(int argc, char** argv) {
     TestRead();
     TestConjunctionRevJoined();
     TestBuiltinOverDumps();
+    TestOnlineBattleItem();
     return Check::Finish("menu_probe_test");
 }
