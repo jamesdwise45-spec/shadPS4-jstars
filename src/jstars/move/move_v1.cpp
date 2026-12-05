@@ -822,6 +822,8 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         }
         in.a70_x = Rd<float>(f.P + kPA70);
         in.a70_z = Rd<float>(f.P + kPA70 + 8);
+        in.a80_x = Rd<float>(f.P + kPA80);
+        in.a80_z = Rd<float>(f.P + kPA80 + 8);
         in.stamina = Rd<s32>(f.status + kStStamina);
         const u32 ev0 = s->events;
         if (t.dash_in_skip && t.dash && in.action == kActDash && in.action != pre_action) {

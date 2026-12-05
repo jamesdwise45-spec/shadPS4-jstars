@@ -114,6 +114,8 @@ struct Tuning {
 
     // probes (log only, no game writes)
     float dash_start_drive = 14.0f; // loop drive the dash adds after the pick when H9 skips the start phase (14 u/s)
+    bool dash_rm_comp = true;       // dash start phase: subtract the dash-in animation's own motion (run e: it ramps
+                                    // 0.48 -> 1.39 u/tick over the last 5 start ticks on top of our speed)
     bool dash_in_skip = false;      // H9 (off: run e, the timer write did not end the start phase; the first-tick drive does the work): push the dash's script phase timer past the dash-in on the start tick
     float dash_in_seconds = 0.54f;  // dash-in length (16 ticks) [R: run c 0.54 cut phase 1 to 9 ticks, run d 2.0 did nothing]; the timer is *(P+0x150) +0x10 (state +0x18, s +0x1c)
     bool ls_suppress_l2 = true;     // H11: clear L2 on the switch tick (the stock support call)
@@ -304,6 +306,7 @@ struct PostIn {
     bool target_ok = false;
     float target_yaw = 0;
     float a70_x = 0, a70_z = 0;
+    float a80_x = 0, a80_z = 0;   // our impulse as it stands before the Post write (last tick's)
     int stamina = 0;
     bool dash_in_skipped = false; // H9 pushed the dash start phase's timer this tick: the loop drive arrives this tick
 };

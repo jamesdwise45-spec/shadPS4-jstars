@@ -116,6 +116,7 @@ void ForEachField(Tuning& t, F&& f) {
     f("face_smooth_ticks", t.face_smooth_ticks);
     f("dash_start_drive", t.dash_start_drive);
     f("dash_in_skip", t.dash_in_skip);
+    f("dash_rm_comp", t.dash_rm_comp);
     f("dash_in_seconds", t.dash_in_seconds);
     f("ls_suppress_l2", t.ls_suppress_l2);
     f("ls_experiment", t.ls_experiment);
@@ -811,6 +812,15 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
             // u/tick on that tick = our impulse plus the drive), so subtract the drive it is about to add
             ax = dx * t.dash_start_drive;
             az = dz * t.dash_start_drive;
+        } else if (t.dash_rm_comp && in.phase_kind == 1 && std::hypot(ax, az) < 1e-3f && s.dash_age > 1) {
+            // start phase: the dash-in moves the fighter by its animation on top of our impulse. Last tick's speed
+            // along the dash minus the impulse we had set = the animation's share; take it off this tick's impulse
+            const float along = s.vel_x * dx + s.vel_z * dz;
+            const float rm = along - (in.a80_x * dx + in.a80_z * dz);
+            if (rm > 0) {
+                ax = dx * rm;
+                az = dz * rm;
+            }
         }
         out.imp_x = dx * s.dash_spd - ax;
         out.imp_z = dz * s.dash_spd - az;
