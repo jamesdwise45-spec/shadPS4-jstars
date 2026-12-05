@@ -503,6 +503,129 @@ void TestScene() {
     CHECK(!g.Update(2, 0x700000456ull) && !g.In(), "left");
 }
 
+void TestSolo() {
+    // the fight gate for any battle kind
+    SceneGate g;
+    CHECK(!g.UpdateFight(true, 0), "boot reads 0: not a fight");
+    CHECK(!g.UpdateFight(true, 0x500000123ull), "menu");
+    CHECK(g.UpdateFight(true, 0) && g.In(), "free battle fight");
+    CHECK(!g.UpdateFight(false, 0), "no controllers: not a fight");
+    CHECK(!g.UpdateFight(true, 0x700000456ull) && !g.In(), "left");
+
+    // the per-PC ranges (G = 0x5000): no G+0x3f8, no battle camera, no ctrl+0x37c (equal on both PCs, compared)
+    const auto r = SoloRanges(0x5018, 0x5000 + 0x48144, 0x5000 + 0x48150);
+    CHECK(r.size() == 3, "flag, view list copy, view words + me (%zu)", r.size());
+    CHECK(r[0].addr == 0x5018 && r[0].size == 4, "the two-views flag");
+    CHECK(r[1].addr == 0x5000 + 0x48144 && r[1].size == 8, "view list copy 0x48144..0x4814b");
+    CHECK(r[2].addr == 0x5000 + 0x48150 && r[2].size == 12, "view words + me");
+    CHECK(r[1].addr + r[1].size == 0x5000 + 0x4814c && r[2].addr == 0x5000 + 0x48150, "0x4814c..0x4814f stay hashed");
+    bool no3f8 = true;
+    for (const auto& x : r)
+        no3f8 = no3f8 && !(x.addr <= 0x5000 + 0x3f8 && 0x5000 + 0x3f8 < x.addr + x.size);
+    CHECK(no3f8, "the two-views copy G+0x3f8 stays compared");
+    CHECK(SoloRanges(0, 0, 0).empty(), "nothing resolved: no ranges");
+    CHECK(SoloRanges(0x5018, 0, 0).size() == 1, "unresolved ones left out");
+
+    // ME setting
+    CHECK(MeSetting(nullptr, 0) == 0 && MeSetting("", 1) == 1 && MeSetting("1", 0) == 1 && MeSetting("0", 1) == 0,
+          "ME values");
+    CHECK(MeSetting("alt", 1) == 1 && MeSetting("2", 0) == 0 && MeSetting("10", 1) == 1, "anything else: default");
+
+    // ownership: everything proven (joiner: session player 1, team 1's human is battle player 3)
+    SoloFacts f;
+    f.local_player = 1;
+    f.reader = 1;
+    f.me_setting = 1;
+    f.fighter = 3;
+    f.fighter_source = 1;
+    f.fighter_port = 1;
+    f.port_fighter = 3;
+    f.two_views = 0;
+    f.view0 = 3;
+    f.me = 0;
+    OwnVerdict v = CheckSolo(f);
+    CHECK(v.own == Own::Ok && v.line.find(": ok") != std::string::npos, "ok: %s", v.line.c_str());
+    CHECK(v.line.find("session player 1 (ME 1) -> pad read 1 -> team 1 fighter 3 (source 1, port 1) -> port 1 drives "
+                      "3 -> drawn 3") != std::string::npos,
+          "line: %s", v.line.c_str());
+    // swaps
+    SoloFacts s = f;
+    s.reader = 0;
+    CHECK(CheckSolo(s).own == Own::Swapped, "injected as the other pad");
+    s = f;
+    s.me_setting = 0;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Swapped && v.line.find("NATIVE_ME") != std::string::npos, "ME the other player: %s",
+          v.line.c_str());
+    s = f;
+    s.fighter_source = 3;
+    CHECK(CheckSolo(s).own == Own::Swapped, "my fighter on the CPU");
+    s = f;
+    s.view0 = 0;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Swapped && v.line.find("SWAPPED") != std::string::npos, "drawn the other: %s", v.line.c_str());
+    s.fighter_source = -2; // a swap still shows while another fact is missing
+    CHECK(CheckSolo(s).own == Own::Swapped, "swap before unknown");
+    // review H1: the team pick and the drawn view agree, but the pads are swapped
+    s = f;
+    s.fighter_port = 0;
+    s.port_fighter = 0;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Swapped && v.line.find("reads pad port 0") != std::string::npos, "team fighter on the other "
+          "port: %s", v.line.c_str());
+    s = f;
+    s.port_fighter = 0; // port 1 drives fighter 0 (the team-0 human), the drawn team-1 fighter is on another pad
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Swapped && v.line.find("pad port 1 drives fighter 0") != std::string::npos, "%s",
+          v.line.c_str());
+    s = f;
+    s.fighter_port = -1;
+    s.port_fighter = -2;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Unknown && v.line.find("port not read") != std::string::npos, "port unread: %s",
+          v.line.c_str());
+    s = f;
+    s.port_fighter = -1;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Unknown && v.line.find("no pad controller on port 1") != std::string::npos, "%s",
+          v.line.c_str());
+    s = f;
+    s.port_fighter = -2;
+    CHECK(CheckSolo(s).own == Own::Unknown, "pad ports not read");
+    // unknowns: every one a failure
+    s = f;
+    s.two_views = 1;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Unknown && v.line.find("FAILED unknown (two views drawn") != std::string::npos,
+          "two views: %s", v.line.c_str());
+    s = f;
+    s.two_views = -1;
+    CHECK(CheckSolo(s).own == Own::Unknown, "flag not read");
+    s = f;
+    s.view0 = -1;
+    CHECK(CheckSolo(s).own == Own::Unknown, "view not read");
+    s = f;
+    s.fighter_source = -2;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Unknown && v.line.find("no fighter controller") != std::string::npos, "%s", v.line.c_str());
+    s = f;
+    s.fighter = -1;
+    CHECK(CheckSolo(s).own == Own::Unknown, "no human on my team");
+    s = f;
+    s.me_setting = -1;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Unknown && v.line.find("player is unknown") != std::string::npos, "ME unknown: %s",
+          v.line.c_str());
+    s = f;
+    s.local_player = -1;
+    CHECK(CheckSolo(s).own == Own::Unknown, "no local player");
+    CHECK(CheckSolo(SoloFacts{}).own == Own::Unknown, "nothing known");
+    // `me` (G+0x48158) is logged only (Free Battle leaves it as it was)
+    s = f;
+    s.me = 7;
+    CHECK(CheckSolo(s).own == Own::Ok, "me not part of the verdict");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -515,5 +638,6 @@ int main(int argc, char** argv) {
     TestOwnership();
     TestControllers();
     TestScene();
+    TestSolo();
     return Check::Finish("native_online_test");
 }

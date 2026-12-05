@@ -1,32 +1,31 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// native_online.h -- online matches in the game's OWN Online Battle fight mode (each PC draws its own player full
-// screen with the solo HUD) instead of Free Battle 2P on both PCs. Mode-independent netcore support, pure and
-// host-tested (tests/native_online_test.cpp); the game side is glue/native_glue.cpp, every address native_addresses.h.
+// native_online.h -- online matches where each PC draws only its own player's view (solo layout / HUD). Netcore
+// support, pure and host-tested (tests/native_online_test.cpp); the game side is glue/native_glue.cpp, every address
+// native_addresses.h.
 //
-// Setting: JSTARS_NETPLAY_NATIVE_ONLINE ("1" on; default off until the end-to-end path works). Off: nothing here runs
-// and the match is today's Free Battle 2P (the "two local pads" sink). On: "native=<table version>" joins the
-// handshake config text (both PCs must agree); per-PC values (`me`, slots) never do.
+// Direction (2026-12-04): the fight stays Free Battle 2P with both local pads injected on both PCs (today's sink);
+// the solo screen (net/glue/solo_screen.h, JSTARS_NETPLAY_NATIVE_SCREEN=1) draws one view of this PC's player. This file's
+// ACTIVE part for that (on with the screen setting, or with JSTARS_NETPLAY_NATIVE_ONLINE=1):
+//   * the settings (kEnvScreen / kEnvMe; one source of the defaults: the launch profile, netplay_profile.h
+//     Settings::native_screen; the screen word is in the handshake config text, ME is not);
+//   * the per-PC ranges (SoloRanges; native_local.h): the two-views flag, the view list copy, the view words + me
+//     (G+0x3f8, the battle cameras and ctrl+0x37c are equal on both PCs and stay compared). Kept out of every
+//     cross-PC hash and compare, restored as this PC's own on a resim load;
+//   * the ownership check (CheckSolo): this PC's pad -> its session player (= ME) -> the pad read it is injected as
+//     -> that team's human fighter, on the pad -> the fighter drawn. Anything not proven is a FAILURE.
 //
-// 1. Input sink. Today's sink: pad read k of this PC returns session player k's input (both pads injected on both
-//    PCs). Native sink: the game takes every fighter's input from a per-slot record buffer in guest memory (the
-//    online mode's records, filled by the game's own share pad queue, which the patches in native_patch.h switch
-//    off); the sink writes each session player's confirmed / predicted input into the record of that player's slot
-//    before the frame runs (re-runs included), and this PC's pad 1 read returns this PC's own (delayed) input. Each
-//    PC still sends only its own pad 1 (GameLink::LocalInput).
-//    Slots: the local session player's slot is the NET SLOT of battle player `me` (read from guest memory, not the
-//    host / joiner role); the other human's net slot is the remote player's. Both PCs agree when each `me` is its
-//    own room member's fighter, which the ownership check proves (4).
-// 2. Per-PC state: native_local.h.
-// 3. The game's online netcode: native_patch.h.
-// 4. Ownership: this PC's pad 1 -> session player L -> slot S -> the fighter with net slot S must be `me`; `me` must be
-//    this PC's room member, its controller must read the online records (source 2) from slot S as re-read at check
-//    time, and `me` must be the fighter whose view is drawn; every non-neutral local input went to slot S. A proven
-//    swap is reported even while another fact is missing; a missing fact (the drawn-view address today) gives
-//    "unknown", never "ok". Logged at the battle start, every 900 frames (4 times) and at the end (CheckOwnership).
-// The takeover (glue) arms only when every human fighter reads the online records (SourcesOk), the mode object is the
-// online one, the slot map, record base and command table are known, and every patch is confirmed.
+// PARKED (kept, compiled, not pursued; only under kEnvTakeover as well): moving fights into the game's own Online
+// Battle mode -- the per-slot record sink (SlotBufferSink), the share pad arm words and the pad-take patch
+// (native_patch.h), the online-mode ownership (CheckOwnership) and the sender-side camera invert.
+//
+// Setting: JSTARS_NETPLAY_NATIVE_ONLINE ("1" on; default off). Off: nothing here runs. On: "native=<table version>"
+// joins the handshake config text (both PCs must agree); per-PC values never do.
+//
+// Parked design notes (online mode): the game takes every fighter's input from a per-slot record buffer in guest
+// memory; the sink writes each session player's input into the record of that player's net slot before the frame
+// runs (re-runs included). The local slot is the NET SLOT of battle player `me`, not the host / joiner role.
 // Ported in part from the owner's earlier project (jsp_net_native_fight: the record layout with previous / newly
 // pressed words, the per-slot take, the swapped-control check), rewritten for the PS4 eboot.
 #pragma once
@@ -42,13 +41,21 @@
 namespace JStars::Net::NativeOnline {
 
 inline constexpr const char* kEnvVar = "JSTARS_NETPLAY_NATIVE_ONLINE";
+/// The solo screen (net/glue/solo_screen.h: each PC draws only its own player) and its player choice. The screen setting
+/// turns on the per-PC ranges and the ownership check here too; it is in the handshake config text, ME is not (it
+/// differs between the PCs by design). Defaults: netplay_profile.cpp (tester profile: screen on, ME from the role).
+inline constexpr const char* kEnvScreen = "JSTARS_NETPLAY_NATIVE_SCREEN";
+inline constexpr const char* kEnvMe = "JSTARS_NETPLAY_NATIVE_ME";
 /// Testing only, until the address lane confirms the patch table: "1" also applies unconfirmed patches.
+/// PARKED online-mode takeover: "1" (together with the setting) runs it in an Online Battle scene. Off by default.
+inline constexpr const char* kEnvTakeover = "JSTARS_NETPLAY_NATIVE_TAKEOVER";
 inline constexpr const char* kEnvUnconfirmed = "JSTARS_NETPLAY_NATIVE_UNCONFIRMED";
 
-/// On only for a value starting with '1'.
+/// On only for exactly "1".
 bool SettingOn(const char* v);
 /// JSTARS_NETPLAY_NATIVE_ONLINE, read once.
 bool Enabled();
+// The solo screen setting and this PC's player: netplay_profile.h SoloScreen() / SoloScreenPlayer() (one source).
 /// The handshake config text word ("native" = "<table version>") when on; empty when off.
 std::string ConfigWord(const char* setting_value);
 
@@ -201,6 +208,7 @@ struct Controller {
     uint64_t ctrl = 0;    // component + 0x200
     int32_t player = -1;  // battle player index (ctrl+0x10)
     int32_t source = 0;   // 1 pad, 2 online records, 3 CPU, 4 replay (ctrl+0x14)
+    int32_t port = -1;    // the pad port it reads (ctrl+0x08); -1 = not read
     uint32_t camera = 0;  // ctrl+0x37c
 };
 /// The fighter controllers (native_addresses.h): reads through `mem.read`, eboot base `eboot`.
@@ -243,6 +251,8 @@ class SceneGate {
 public:
     /// One first-run boundary. True while in the online battle scene.
     bool Update(uint32_t battle_kind, uint64_t scene_key);
+    /// The same for any fight scene: `fight` = fighter controllers present (Free Battle single view).
+    bool UpdateFight(bool fight, uint64_t scene_key);
     bool In() const {
         return in_;
     }
@@ -251,5 +261,42 @@ private:
     bool seen_scene_ = false;
     bool in_ = false;
 };
+
+// ---- single view (Free Battle 2P, ACTIVE) ---------------------------------------------------------------------------
+
+/// One per-PC range, save-local (native_local.h Range without the dependency).
+struct SoloRange {
+    std::string name;
+    uint64_t addr = 0;
+    uint64_t size = 0;
+};
+/// The per-PC ranges for single view, all save-local (0 = not resolved: left out): the two-views flag (G+0x18), the
+/// view list copy G+0x48144..+0x4814b, the view words + me (G+0x48150..+0x4815b). Sorted. NOT here on purpose: the
+/// two-views copy G+0x3f8, the battle cameras and ctrl+0x37c (equal on both PCs: stay compared; native_addresses.h).
+std::vector<SoloRange> SoloRanges(uint64_t two_views, uint64_t view_word_a, uint64_t view_words);
+
+/// JSTARS_NETPLAY_NATIVE_ME: "0" / "1" -> 0 / 1, anything else (unset, empty, old "alt") -> `dflt`.
+int MeSetting(const char* v, int dflt);
+
+struct SoloFacts {
+    int local_player = -1;   // this PC's session player (its pad 1 sends it)
+    int reader = -1;         // the pad read this PC's input is injected as (two-pad sink: = local_player), -1 unknown
+    int me_setting = -1;     // the solo screen's player (Profile::SoloScreenPlayer); -1 = unknown
+    int fighter = -1;        // the first human (role != 3, control 1) of team `reader` (G+0x34 / G+0x4c); -1 = none
+    int fighter_source = -2; // ctrl+0x14 of that fighter's controller; -2 = no such controller
+    int fighter_port = -2;   // ctrl+0x08 of that fighter's controller; -1 = not read, -2 = no such controller
+    int port_fighter = -2;   // the player of the pad controller (source 1) on port `reader`; -1 = none, -2 = not read
+    int two_views = -1;      // G+0x18; -1 = not read
+    int view0 = -1;          // view word 0 (G+0x48150): the fighter drawn while one view is drawn; -1 = not read
+    int me = -1;             // G+0x48158 (logged only)
+};
+/// Ok only when every link is proven: the input goes to pad read L (= this PC's session player; the two-pad sink
+/// defines it), the solo screen's player setting is L too, team L's human fighter exists, its controller is on the
+/// pad (source 1) and reads pad port R, the pad controller on port R is that same fighter, one view is drawn
+/// (G+0x18 == 0) and it shows that fighter. The port facts are what proves "this PC's pad drives the fighter drawn"
+/// (the team pick alone assumes team == port). A proven mismatch is Swapped; anything missing is Unknown (a failure,
+/// never "ok"). line = "ownership: pad 1 -> session player L (ME M) -> pad read R -> team R fighter P (source S, port
+/// T) -> port R drives Q -> drawn V (two views F, me X): ok | SWAPPED (why) | FAILED unknown (why)".
+OwnVerdict CheckSolo(const SoloFacts& f);
 
 } // namespace JStars::Net::NativeOnline

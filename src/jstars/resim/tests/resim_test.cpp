@@ -699,6 +699,91 @@ void SaveBudget() {
                 refused_ms, t);
 }
 
+// A request source that never waits and checksums every frame (the session queues Advance(f) then Checksum(f)):
+// the previous frame's checksum is still queued whenever a boundary starts. A session begun mid-match must still get
+// its anchor at the first boundary after BeginSession, with no wait and no rejoin (GATEB_ARM_FLAGS.md flag 2: the
+// anchor was tried only when the queue was empty on entry, so a source without waits never anchored).
+struct NoWaitSource final : Resim::RequestSource {
+    Frame next = 0;
+    uint64_t checksums = 0;
+    Kind Next(const Input8&, std::vector<Netcore::Request>& out) override {
+        Netcore::Request a;
+        a.kind = Netcore::RequestKind::Advance;
+        a.frame = next;
+        a.num_players = 2;
+        Netcore::Request c;
+        c.kind = Netcore::RequestKind::Checksum;
+        c.frame = next;
+        out.push_back(a);
+        out.push_back(c);
+        ++next;
+        return Kind::Requests;
+    }
+    void SetChecksum(Frame, uint64_t, std::span<const uint64_t>) override {
+        ++checksums;
+    }
+    void Abort(const std::string&) override {}
+    std::string EndText() const override {
+        return {};
+    }
+};
+
+void AnchorWithoutWaits() {
+    Game g;
+    Snapshot::RegionSet rs;
+    rs.Add("world", g.w, sizeof(World));
+    CHECK(rs.Finalize() == Snapshot::Status::Ok, "anchor: regions");
+    Snapshot::Session snap;
+    Snapshot::SessionConfig sc;
+    sc.engine.threads = 1;
+    sc.engine.max_frames = 16;
+    sc.check_fp = false;
+    CHECK(snap.Configure(rs, sc) == Snapshot::Status::Ok, "anchor: configure");
+    NoWaitSource src;
+    Resim::Driver drv(snap, src);
+    drv.SetStateHash([&g](std::vector<uint64_t>& out) {
+        out = {Netcore::HashBytes(g.w, offsetof(World, presented))};
+        return true;
+    });
+    int waits = 0;
+    const auto boundary = [&]() {
+        Snapshot::BoundaryFrame bf{};
+        bf.ctx.rbx = g.w->frame;
+        bf.ctx.rsp = 0x7FF0'0000ull;
+        bf.ctx.rip = 0x80'0000'1234ull;
+        const Snapshot::FpControl fp = Snapshot::ReadFpControl();
+        bf.ctx.mxcsr = fp.mxcsr;
+        bf.ctx.fcw = fp.fcw;
+        for (int k = 0; k < 4; ++k) {
+            const Resim::Driver::Result r = drv.Boundary(&bf, Input8{});
+            if (r.kind == Resim::Driver::Kind::Run) {
+                g.Step(r.inputs, r.resim);
+                return true;
+            }
+            ++waits;
+        }
+        return false;
+    };
+    for (int i = 0; i < 20; ++i)
+        CHECK(boundary(), "anchor: lockstep frame %d ran", i);
+    CHECK(waits == 0, "anchor: the source never waits (%d)", waits);
+    CHECK(src.checksums >= 19, "anchor: a checksum every frame (%llu)", (unsigned long long)src.checksums);
+    // re-arm mid-match: the checksum of frame 19 is queued when the next boundary starts
+    drv.BeginSession();
+    const Frame at = Frame(g.w->frame);
+    CHECK(boundary(), "anchor: frame %d ran", int(at));
+    const auto& st = drv.Stats();
+    CHECK(drv.HasAnchor() && drv.AnchorFrame() == at, "anchor: taken at the first boundary after BeginSession (anchor %d, "
+          "want %d, anchors %llu, refused %llu)", int(drv.AnchorFrame()), int(at), (unsigned long long)st.anchors,
+          (unsigned long long)st.anchor_refused);
+    CHECK(st.anchors == 1 && st.anchor_refused == 0 && waits == 0, "anchor: one anchor, no refusal, no wait");
+    for (int i = 0; i < 20; ++i)
+        CHECK(boundary(), "anchor: frame after the anchor ran");
+    CHECK(drv.Stats().anchors == 1 && !drv.Ended(), "anchor: still one anchor, running");
+    std::printf("  anchor_without_waits: anchor at frame %d right after BeginSession, %llu checksums, 0 waits\n",
+                int(drv.AnchorFrame()), (unsigned long long)src.checksums);
+}
+
 // Saves that keep failing end the match after the limit (2 s of first-run frames), not at the first refusal.
 void SavesKeepFailing() {
     Run r;
@@ -817,6 +902,7 @@ int main(int argc, char** argv) {
     SkippedSaves("skip_saves_40_drain", 600, 640, true);
     SavesKeepFailing();
     RejoinRefusedFirstSave();
+    AnchorWithoutWaits();
     SaveBudget();
     return Check::Finish("resim_test");
 }

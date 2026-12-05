@@ -807,8 +807,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/native_patch.h
             src/jstars/voice_hook.cpp
             src/jstars/net/online_mode_addr.h
-            src/jstars/net/solo_screen.cpp
-            src/jstars/net/solo_screen.h
+            src/jstars/net/glue/solo_screen.cpp
+            src/jstars/net/glue/solo_screen.h
             src/jstars/cri_clock_hook.cpp
             src/jstars/net/autostart_core.cpp
             src/jstars/net/autostart_core.h

@@ -4,7 +4,7 @@
 // One-view screen for a Free Battle 2P fight. See solo_screen.h; the static analysis is
 // research/ONLINE_BATTLE_MODE_PLAN.md (section 8).
 
-#include "jstars/net/solo_screen.h"
+#include "jstars/net/glue/solo_screen.h"
 
 #include <array>
 #include <atomic>
@@ -21,6 +21,8 @@
 #include "common/types.h"
 #include "jstars/m0/safe_copy.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/native_online.h"
+#include "jstars/net/netplay_profile.h"
 #include "jstars/net/online_mode_addr.h"
 #include "jstars/resim/rewind_common.h"
 
@@ -59,6 +61,7 @@ Fn6 g_invert_init = nullptr;
 std::atomic<bool> g_active{false}; // the current battle has the solo screen
 std::atomic<int> g_split0{-1}, g_split1{-1}, g_me{-1};
 std::atomic<u32> g_fight{0};
+std::atomic<u32> g_lists{0}; // log only: solo lists installed this session (fight 2 / a rematch come in as rebuilds)
 std::atomic<u32> g_scoped{0}; // split-mapped calls logged in the current fight
 std::atomic<u32> g_ctrl_logged{0}; // fight number whose controller line is out
 
@@ -136,13 +139,10 @@ int TeamHuman(u64 g, u64 list) {
 // This PC's player: 0 = team 0 human, 1 = team 1 human. JSTARS_NETPLAY_NATIVE_ME = 0 / 1 overrides; otherwise the
 // session role (JSTARS_NETPLAY host... = 0, join... = 1; the replay player: 0).
 int MeIndex() {
+    // One source with the per-PC ranges and the ownership check (netplay_profile.h); offline-test: ME or 0.
     static const int me = [] {
-        const char* v = std::getenv("JSTARS_NETPLAY_NATIVE_ME");
-        if (v != nullptr && (std::strcmp(v, "0") == 0 || std::strcmp(v, "1") == 0)) {
-            return v[0] - '0';
-        }
-        const char* np = std::getenv("JSTARS_NETPLAY");
-        return np != nullptr && std::strncmp(np, "join", 4) == 0 ? 1 : 0;
+        const int p = Profile::SoloScreenPlayer();
+        return p >= 0 ? p : NativeOnline::MeSetting(std::getenv(NativeOnline::kEnvMe), 0);
     }();
     return me;
 }
@@ -187,8 +187,8 @@ PS4_SYSV_ABI u64 ViewAssignHook(u64 g, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     Wr<s32>(g + A::kGViewers + 4, -1);
     g_active.store(true);
     LogLayout(g, "solo list");
-    LOG_INFO(Lib_Pad, "jstars netplay: solo screen: me={} index={} split={} {} fight={}", me, MeIndex(), h0, h1,
-             fight + 1);
+    LOG_INFO(Lib_Pad, "jstars netplay: solo screen: me={} index={} split={} {} fight={} ({}, fresh-build count {})", me,
+             MeIndex(), h0, h1, g_lists.fetch_add(1) + 1, fresh ? "fresh" : "rebuild", fight + 1);
     return r;
 }
 
@@ -311,9 +311,16 @@ bool On() {
             return false;
         }
         if (std::strcmp(v, "offline-test") == 0) {
+            // Single-PC tests only: in a session the screen would run without the per-PC ranges and without the
+            // handshake word, so it stays off there (review M1).
+            if (Profile::SoloSession(std::getenv("JSTARS_NETPLAY"))) {
+                LOG_WARNING(Lib_Pad, "jstars solo screen: JSTARS_NETPLAY_NATIVE_SCREEN=offline-test ignored in a "
+                                     "netplay session (use 1)");
+                return false;
+            }
             return true;
         }
-        return std::strcmp(v, "1") == 0 && JStars::Net::GameLink::Enabled();
+        return Profile::SoloScreen(); // "1" in a linked session or the replay player (netplay_profile.h)
     }();
     return on;
 }

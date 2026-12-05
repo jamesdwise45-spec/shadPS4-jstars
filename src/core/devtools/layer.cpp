@@ -12,6 +12,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/emulator_state.h"
+#include "jstars/overlay/hub_painter.h"
 #include "imgui/imgui_std.h"
 #include "imgui_internal.h"
 #include "options.h"
@@ -420,7 +421,8 @@ void L::Draw() {
         ImGui::GetForegroundDrawList()->AddText(pos, color, "Emulation Paused");
     }
 
-    if (show_simple_fps) {
+    // A linked match's status strip (top right, the same corner) shows the frame rate itself.
+    if (show_simple_fps && !JStars::Overlay::HubPainter::StatusVisible()) {
         if (Begin("Video Info", nullptr,
                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDecoration |
                       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDocking)) {
@@ -530,6 +532,14 @@ void TextCentered(const std::string& text) {
 void ToggleSimpleFps() {
     show_simple_fps = !show_simple_fps;
     visibility_toggled = true;
+}
+
+bool SimpleFpsShown() {
+    return show_simple_fps;
+}
+
+float SimpleFpsRate() {
+    return DebugState.Framerate;
 }
 
 void SetSimpleFps(bool enabled) {

@@ -25,7 +25,7 @@
 #include "jstars/net/game_link.h"
 #include "jstars/net/glue/autostart_glue.h"
 #include "jstars/net/host_effects.h"
-#include "jstars/net/solo_screen.h"
+#include "jstars/net/glue/solo_screen.h"
 #include "jstars/resim/present_gate.h"
 #include "jstars/resim/resim_link.h"
 #include "jstars/resim/synctest_glue.h"

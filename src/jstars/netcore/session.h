@@ -67,6 +67,17 @@ struct SessionConfig {
     TimeSyncParams time_sync_params{};
     bool adaptive_delay = true;
     int delay_eval_frames = 30;
+    // Wall time of one session frame (ms), for the delay policy's trip cover and the change lead. The game reads the pad
+    // (one session frame) every ~16.7 ms, not every 33.3 ms fight tick; time sync keeps using kTickMs.
+    double frame_ms = kTickMs;
+    // Delay cap while this PC is held in lockstep (prediction limit 0: resim not armed yet, a drain). There the delay must
+    // cover the whole trip, so it may go above max_delay up to this. 0 = max_delay. Armed, max_delay caps it again.
+    int lockstep_max_delay = 0;
+    // When prediction turns on (limit from 0 to above 0: the resim arm), the coordinator lowers the delay to the armed
+    // need at once instead of one step per calm reading, and every PC keeps the presses of the frames that drop skips
+    // (as keep_dropped_presses, for that drop only), so a tap made at the switch is not eaten. A lowering applied while
+    // this PC is still in lockstep (it arms after the drop) keeps them too.
+    bool fast_arm_drop = true;
     double sim_ms = 1.8;       // cost of one re-run frame on this PC (host estimate)
     double resim_budget_ms = 16.0;
 
@@ -307,6 +318,9 @@ private:
     std::array<Input8, kMaxPlayers> staged_{};
     std::array<Frame, kMaxPlayers> last_stamped_{};
     std::array<uint16_t, kMaxPlayers> carry_buttons_{}; // keep_dropped_presses
+    bool arm_drop_due_ = false;     // fast_arm_drop: prediction turned on, the coordinator lowers at once (next eval)
+    Frame keep_arm_until_ = -1;     // fast_arm_drop: a lowering applied up to this frame keeps the dropped presses
+    Frame keep_drop_until_ = -1;    // the dropped frames of that lowering: presses carried while cur_ <= this
     // suggestions: ours (from = kNoFrame: none pending) and the other PCs' newest
     std::array<Input8, kMaxPlayers> sug_out_{};
     std::array<Frame, kMaxPlayers> sug_out_from_{};

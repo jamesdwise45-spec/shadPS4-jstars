@@ -58,6 +58,8 @@ struct HostLoopConfig {
     uint64_t process_nonce = 0;     // random per process
     uint64_t region_list_hash = 0;  // hash of the fight-state region list (M0)
     int min_delay = 1, max_delay = 4;
+    int lockstep_max_delay = 0;       // Netcore::SessionConfig::lockstep_max_delay (0 = max_delay); both PCs must agree
+    double frame_ms = 0;              // Netcore::SessionConfig::frame_ms (0 = the 33.3 ms tick); per PC
     bool adaptive_delay = true;
     bool time_sync = true;
     int handshake_timeout_ms = 15000; // <= 0: wait forever (host waiting for a joiner)

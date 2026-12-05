@@ -17,7 +17,7 @@ namespace JStars::Net::NativeAddr {
 
 /// Bumped whenever anything below changes; part of the handshake config text ("native=<version>"), so two PCs with
 /// different tables never link.
-inline constexpr uint32_t kTableVersion = 3;
+inline constexpr uint32_t kTableVersion = 4;
 
 // ---- battle globals ------------------------------------------------------------------------------------------------
 // G = *(eboot+0x7e4fe8). G+4: battle kind (1 Free Battle, 2 Online Battle).
@@ -74,7 +74,36 @@ inline constexpr uint64_t kBattle = 0x7e5bb8;
 inline constexpr uint32_t kFighterRoots = 0xd0, kFighterRootCount = 9, kRootScanLo = 0x60, kRootScanHi = 0x118;
 inline constexpr uint64_t kInputVptrA = 0x7b1e20, kInputVptrB = 0x7b1e30;
 inline constexpr uint32_t kCtrl = 0x200, kCtrlPlayer = 0x10, kCtrlSource = 0x14, kCtrlCamera = 0x37c;
+// ctrl+0x08: the pad port the controller reads (solo_screen.cpp LogControllers "port"); expected 0-based = the pad read
+// index (scePadRead user 0 / 1). The ownership check requires it; a run's log line shows the values.
+inline constexpr uint32_t kCtrlPort = 0x08;
 inline constexpr int32_t kSourceOnline = 2;
+
+// ---- single view in Free Battle 2P (direction 2026-12-04: fights stay in Free Battle, each PC draws its own player) ---
+// G+0x18: the two-views flag (1 in 2P Free Battle; about 40 readers; setter 0x177b0, called at 0x121346 / 0x13e02f with
+// 0). The solo screen (net/glue/solo_screen.h) sets it to 0 on BOTH PCs, so it is equal on both; it is excluded anyway
+// (written by our hook, not the fight; harmless, loses one compare). Its copy G+0x3f8 is also set to 0 on both PCs by
+// the hook (ViewAssignHook): compared, not listed here. What really differs per PC: the view list copy G+0x48144..4b
+// and the view words + me G+0x48150..5b (this PC's player).
+inline constexpr const char* kTwoViews = "eboot+0x7e4fe8->0x18";
+inline constexpr uint32_t kTwoViewsSize = 4;
+// The drawn fighter for the ownership check: view word 0 (G+0x48150) while one view is drawn (G+0x18 == 0). View
+// getter 0x3c370, 0x3c420(player) = view index. Provisional: confirmed when the single-view lane's run shows it.
+inline constexpr const char* kViewWord0 = "eboot+0x7e4fe8->0x48150";
+// G+0x48144 / +0x48148: the view list copy (0x177c0 copies G+0x48150 there): per-PC. G+0x4814c stays hashed.
+inline constexpr const char* kViewWordA = "eboot+0x7e4fe8->0x48144";
+inline constexpr uint32_t kViewWordASize = 8;
+// Team lists (s32 x4 battle player indices, -1 none) and the player fields the solo screen picks its player with.
+inline constexpr const char* kTeamLists = "eboot+0x7e4fe8->0x34"; // team 0 at +0, team 1 at +0x18
+inline constexpr uint32_t kTeamListStride = 0x18, kTeamListLen = 4;
+inline constexpr uint32_t kPlayerRole = 0x08, kPlayerCtrl = 0x20; // role 3 = not a fighter; control 1 = local human
+// NOT per-PC (camera lane, MOVE_DIRECTION_CAMERA.md): the per-fighter type-2 battle cameras (vptr eboot+0x7b11b0,
+// ctor 0x46170) are simulation state (movement direction comes from them): they stay hashed, compared and rewound.
+// ctrl+0x37c is made identical on both PCs (split mapping at spawn): it stays compared, a difference is a bug.
+// Per-PC but not listed yet (heap objects, addresses to come): the render cameras (vptr eboot+0x7d0080) and the
+// viewport rect / visible flag (outputs of 0x79620 / 0x7a890).
+// The pad source type of a fighter driven by a local pad (ctrl+0x14): what both injected pads drive in Free Battle.
+inline constexpr int32_t kSourcePad = 1;
 
 // ---- per-PC state (restored on rewind as this PC's own value, never hashed or compared across PCs) -----------------
 // G+0x48150 / +0x48154: the viewers (offline: v1, v2; online: 0x3c370 returns me, -1), G+0x48158: me. One range.
@@ -85,7 +114,8 @@ inline constexpr uint32_t kViewWordsSize = 12;
 // +0x7fc handshake done. Kept live (never rewound).
 inline constexpr const char* kSharePad = "eboot+0x808ee8->0x3bc18->0x0"; // = SP
 inline constexpr uint32_t kSharePadWords = 0x7ec, kSharePadWordsSize = 0x14;
-// ctrl+0x37c of every fighter controller (above): per-PC in online mode (save-local).
+// ctrl+0x37c of every fighter controller (above): per-PC (save-local) in the PARKED online mode only; NOT in Free
+// Battle single view (see kViewWordA above). G+0x18 and G+0x48144 (above): Free Battle single view.
 // Camera / view and HUD (the 16 callers of 0x3c370, camera code 0x4a700, render caches): TBD from run B2 (the "me
 // diff"); add them to native_glue.cpp LocalItems().
 

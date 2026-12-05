@@ -432,21 +432,6 @@ Driver::Result Driver::Boundary(Snapshot::BoundaryFrame* f, const Netcore::Input
         ++stats_.boundaries;
     }
     SetInResim(false); // no frame runs while the guest is held here
-    if (anchor_wanted_ && guest_ != kNoFrame && queue_.empty() && anchor_tried_ != guest_) {
-        // BeginSession: the new session's first checkpoint, at a frame every input of which is confirmed.
-        anchor_tried_ = guest_;
-        const Status st = DoSave(f, guest_, nullptr, nullptr, nullptr);
-        if (st == Status::Ok) {
-            anchor_wanted_ = false;
-            last_good_ = guest_;
-            anchor_frame_ = guest_;
-            ++stats_.anchors;
-        } else if (SoftSaveRefusal(st)) {
-            ++stats_.anchor_refused; // the game runs on unchanged; tried again at the next boundary
-        } else {
-            return Stop(RefusalText(st));
-        }
-    }
     for (int round = 0; round < 8; ++round) {
         while (!queue_.empty()) {
             const Request q = queue_.front();
@@ -458,6 +443,25 @@ Driver::Result Driver::Boundary(Snapshot::BoundaryFrame* f, const Netcore::Input
             if (advanced) {
                 arrived_ = false;
                 return Advanced();
+            }
+        }
+        if (anchor_wanted_ && guest_ != kNoFrame && anchor_tried_ != guest_) {
+            // BeginSession: the new session's first checkpoint, at a frame every input of which is confirmed. Tried
+            // once per boundary, after the queue is empty: the session queues Advance(f) then Checksum(f), so the
+            // previous frame's checksum is usually still queued when the boundary starts; it runs first (above), the
+            // same on both PCs, then the anchor. (Tried only at an empty queue on entry, it waited for a boundary
+            // that had to wait for input: a rematch re-armed 15 times without one, GATEB_ARM_FLAGS.md flag 2.)
+            anchor_tried_ = guest_;
+            const Status st = DoSave(f, guest_, nullptr, nullptr, nullptr);
+            if (st == Status::Ok) {
+                anchor_wanted_ = false;
+                last_good_ = guest_;
+                anchor_frame_ = guest_;
+                ++stats_.anchors;
+            } else if (SoftSaveRefusal(st)) {
+                ++stats_.anchor_refused; // the game runs on unchanged; tried again at the next boundary
+            } else {
+                return Stop(RefusalText(st));
             }
         }
         scratch_.clear();

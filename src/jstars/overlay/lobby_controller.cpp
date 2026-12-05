@@ -30,6 +30,7 @@
 #include "jstars/online/session_save.h"
 #include "jstars/mode/mode.h"
 #include "jstars/net/glue/match_glue.h"
+#include "jstars/net/traversal/signal.h"
 #include "jstars/online/hub_model.h"
 #include "jstars/online/lobby_autopilot.h"
 #include "jstars/online/lobby_flow.h"
@@ -99,6 +100,53 @@ public:
     }
 
 private:
+#ifdef _WIN32
+    // Windows: the system's WinHTTP, as the match link's signalling already uses. TLS, certificate checks and proxy
+    // settings are the OS's, and Windows fetches a trusted root it does not hold yet on demand; the bundled TLS
+    // library only trusted roots already in the local store, so some PCs could never reach the lobby (tb1 report).
+    void Run() {
+        const std::unique_ptr<Net::Traversal::HttpClient> cli = Net::Traversal::MakeSystemHttpClient();
+        std::string last_error;
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock lock{m_};
+                cv_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
+                if (stop_ && jobs_.empty()) {
+                    return;
+                }
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            Answer a;
+            a.id = job.id;
+            Net::Traversal::HttpResponse r;
+            if (!cli) {
+                r.error = "no system HTTP";
+            } else if (job.req.method != "GET" && job.req.body.empty()) {
+                r.error = "empty POST"; // never built by lobby_wire: every POST carries a JSON body
+            } else {
+                r = cli->Request(base_ + job.req.path, job.req.method == "GET" ? std::string() : job.req.body,
+                                 (kConnectTimeoutS + kReadTimeoutS) * 1000, {});
+            }
+            if (r.status != 0) {
+                a.reply = L::parse(r.status, r.body);
+                last_error.clear();
+            } else {
+                a.reply = L::parse(0, "");
+                if (r.error == "answer too big") {
+                    a.reply.err = L::Err::BadAnswer;
+                }
+                if (r.error != last_error) { // once per kind of failure, plain words, no address
+                    LOG_WARNING(Lib_Pad, "jstars lobby: server request failed: {}", r.error);
+                    last_error = r.error;
+                }
+            }
+            std::scoped_lock lock{m_};
+            answers_.push_back(std::move(a));
+        }
+    }
+#else
     void Run() {
         std::unique_ptr<httplib::Client> cli;
         for (;;) {
@@ -155,6 +203,7 @@ private:
             answers_.push_back(std::move(a));
         }
     }
+#endif
 
     std::string base_;
     std::mutex m_;

@@ -51,6 +51,7 @@
 #include "jstars/net/glue/match_glue.h"
 #include "jstars/net/glue/native_glue.h"
 #include "jstars/net/native_local.h"
+#include "jstars/resim/battle_camera.h"
 #include "jstars/net/match_files.h"
 #include "jstars/net/netplay_profile.h"
 #include "jstars/net/no_pause.h"
@@ -1547,6 +1548,11 @@ bool SetupLink(State& s) {
         LOG_INFO(Lib_Pad, "jstars netplay: prediction check (JSTARS_NETPLAY_PAD_MASK={}): {}",
                  static_cast<int>(s.opt.pad_mask), kMaskName[static_cast<int>(s.opt.pad_mask)]);
         lc.min_delay = 1;
+        // Session frames are pad reads, ~16.7 ms apart (not the 33.3 ms fight tick): the delay policy sizes the trip
+        // cover and the change lead with this. Before resim arms (lockstep) the delay alone covers the trip, so it may
+        // rise to 6 frames (100 ms); armed, the normal cap applies and the coordinator drops it at the arm.
+        lc.frame_ms = 1000.0 / 60.0;
+        lc.lockstep_max_delay = 6;
     }
     if (s.opt.max_delay > 0) {
         lc.max_delay = std::max(lc.min_delay, s.opt.max_delay);
@@ -2164,11 +2170,13 @@ void OpenDiverge(State& s, u64 frame) {
             return;
         }
         fight = Resim::Rewind::FightItemRanges(obj);
-        // Every item's block (not only the RNG and the timer, which exist before the fighters).
+        // Every chain item's block (not only the RNG and the timer, which exist before the fighters). The battle
+        // cameras (cam2_f*) do not count: COM fighters and empty fighter slots have none.
         const size_t blocks = size_t(std::count_if(fight.begin(), fight.end(), [](const auto& r) {
-            return r.name.find(".o") == std::string::npos;
+            return r.name.find(".o") == std::string::npos && r.name.rfind("cam2_f", 0) != 0;
         }));
-        if (blocks < Resim::Rewind::FightItemCount()) {
+        if (blocks + size_t(Resim::BattleCamera::kInFightHash ? Resim::BattleCamera::kFighters : 0) <
+            Resim::Rewind::FightItemCount()) {
             return;
         }
     }

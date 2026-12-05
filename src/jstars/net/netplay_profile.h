@@ -12,6 +12,8 @@
 //     and GPU-mapped memory rewound, and the game closing itself a few seconds after a match ends;
 //   * any variable set explicitly (tests, A/B runs) still wins;
 //   * under JSTARS_NETPLAY without a profile only the fight-state list is defaulted (builtin:v102);
+//   * JSTARS_NETPLAY_NATIVE_SCREEN (solo screen, on) and JSTARS_NETPLAY_NATIVE_ME (from the role) come from
+//     Defaults() only too (Settings::native_screen);
 //   * JSTARS_NETPLAY_NO_PAUSE=1 (no pause menu in online fights) comes from Defaults() only, never from TesterEnv(), so
 //     a value in the launcher's own environment reaches the game (=0 for tests that need the pause menu);
 //   * without JSTARS_NETPLAY nothing is set: offline play is untouched.
@@ -56,6 +58,13 @@ struct Settings {
                                            // Defaults() only, not TesterEnv(): the launcher passes its own
                                            // environment through, so JSTARS_NETPLAY_NO_PAUSE=0 there (tests that
                                            // use Pause -> Re-select) reaches the game on every start path.
+    bool native_screen = true;             // JSTARS_NETPLAY_NATIVE_SCREEN: the solo screen, each PC draws only its
+                                           // own player (solo_screen.h; per-PC ranges + ownership, native_online.h).
+                                           // THE one source of the default: Defaults() sets the variable (unless
+                                           // already set) and JSTARS_NETPLAY_NATIVE_ME from the role (host 0, join
+                                           // 1); the screen hooks, the glue and the handshake text read the
+                                           // variables. Same pass-through as no_pause. The screen is in ConfigText
+                                           // (both PCs must agree), ME is not (it differs by design).
 };
 Settings Tester();
 
@@ -101,6 +110,23 @@ EnvList ApplyDefaults();
 
 /// True when JSTARS_NETPLAY_PROFILE names the tester profile.
 bool TesterActive(const GetEnvFn& get);
+
+// ---- solo screen (solo_screen.h): the accessors its hooks and the per-PC ranges use ----
+
+/// The solo screen is on for this process: a linked session (JSTARS_NETPLAY = host / host:<port> / join:<code>, or the
+/// session replay player "replay") and
+/// JSTARS_NETPLAY_NATIVE_SCREEN == "1" (the tester profile defaults it on; in the handshake text, so both PCs agree).
+/// Offline (no netplay role) always false.
+bool SoloScreen(const GetEnvFn& get);
+bool SoloScreen(); // the process environment
+/// A JSTARS_NETPLAY value the solo screen counts as a session: a linked role or the replay player. The solo screen's
+/// single-PC "offline-test" value is honoured only when this is false (in a session it would skip the per-PC ranges
+/// and the handshake word).
+bool SoloSession(const char* netplay);
+/// This PC's player (team) for the solo screen: JSTARS_NETPLAY_NATIVE_ME "0" / "1" when set (tests), else the role
+/// (host 0, joiner 1, replay 0); -1 when not a linked session.
+int SoloScreenPlayer(const GetEnvFn& get);
+int SoloScreenPlayer(); // the process environment
 
 // ---- the fight-state list ----
 

@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
+#include "core/devtools/layer.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_painter.h"
 #include "jstars/online/ping_meter.h"
@@ -897,15 +898,22 @@ void Painter::PaintPing(int ms) {
 
 void Painter::PaintStatus(const StatusLine& st) {
     const json& Sl = L("status");
-    const Rect r = R(Sl, "rect");
+    Rect r = R(Sl, "rect");
+    const auto& ts = St("status_line");
+    const float gap = F(Sl, "gap", 26.0f);
+    // The FPS counter, when on, joins the strip (its own box would sit under it, same corner): the strip grows left.
+    const std::string fps = FpsText();
+    if (!fps.empty()) {
+        const float grow = Art::TextWidth(fps, ts) + gap;
+        r.x -= grow;
+        r.w += grow;
+    }
     Art::Three(dl_, "guide_gold_left", "guide_gold_mid", "guide_gold_right", r.p0(), r.p1());
     const Rect pf = R(Sl, "ping");
     SignalBars(Rect{r.x + pf.x, r.y + pf.y, pf.w, pf.h}, st.quality);
     const json& N = L("netplay");
     float x = r.x + F(Sl, "text_x");
     const float cy = r.y + r.h / 2 + F(Sl, "text_dy");
-    const auto& ts = St("status_line");
-    const float gap = F(Sl, "gap", 26.0f);
     const auto put = [&](const std::string& t, const Art::TextStyle& style) {
         if (t.empty()) {
             return;
@@ -920,6 +928,7 @@ void Painter::PaintStatus(const StatusLine& st) {
         put(Label(N, "delay") + " " + std::to_string(st.delay_frames), ts);
     }
     put(st.sync, st.warn ? St("status_warn") : ts);
+    put(fps, ts);
 }
 
 // The game's signal-bar art: the frame, then `quality` (0..5) lit bars in the colour of that quality.
@@ -1084,6 +1093,14 @@ bool StatusVisible() {
     auto& s = Get();
     std::scoped_lock lk{s.net_mutex};
     return s.status.show;
+}
+
+std::string FpsText() {
+    if (!::Overlay::SimpleFpsShown()) {
+        return {};
+    }
+    const float fps = ::Overlay::SimpleFpsRate();
+    return std::to_string(fps > 0.0f ? static_cast<int>(std::lround(fps)) : 0) + " FPS";
 }
 
 StatusLine CurrentStatus() {
