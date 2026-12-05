@@ -83,6 +83,68 @@ int main(int argc, char** argv) {
         CHECK(Find(td, "JSTARS_CPU_MATH_DET") == "1", "tester canonical CPU maths (AMD and Intel agree)");
         CHECK(Find(td, "JSTARS_NETPLAY_PROFILE") == "<unset>", "profile var itself not re-set");
         CHECK(Find(td, "JSTARS_NETPLAY_DESYNC_ITEMS") == "180", "tester desync item ring");
+        // solo screen: the profile is the one source; on for linked tester sessions, ME from the role, the
+        // launcher's own values win
+        CHECK(Profile::Tester().native_screen, "solo screen on in the tester profile");
+        CHECK(Find(td, "JSTARS_NETPLAY_NATIVE_SCREEN") == "1", "tester solo screen");
+        CHECK(Find(td, "JSTARS_NETPLAY_NATIVE_ME") == "1", "joiner draws player 1");
+        CHECK(Find(td, "JSTARS_NETPLAY_NATIVE_ONLINE") == "<unset>", "the parked takeover stays off");
+        {
+            FakeEnv h = t;
+            h.v["JSTARS_NETPLAY"] = "host:31500";
+            CHECK(Find(Profile::Defaults(h.Fn()), "JSTARS_NETPLAY_NATIVE_ME") == "0", "host draws player 0");
+            h.v["JSTARS_NETPLAY_NATIVE_SCREEN"] = "0";
+            h.v["JSTARS_NETPLAY_NATIVE_ME"] = "alt";
+            const auto hd = Profile::Defaults(h.Fn());
+            CHECK(Find(hd, "JSTARS_NETPLAY_NATIVE_SCREEN") == "<unset>" &&
+                      Find(hd, "JSTARS_NETPLAY_NATIVE_ME") == "<unset>",
+                  "explicit screen / ME values pass through");
+        }
+        {
+            FakeEnv np;
+            np.v["JSTARS_NETPLAY"] = "host";
+            CHECK(Find(Profile::Defaults(np.Fn()), "JSTARS_NETPLAY_NATIVE_SCREEN") == "<unset>",
+                  "no solo screen default without the tester profile");
+        }
+        {
+            // the accessors the solo screen calls
+            FakeEnv off_line, host, join, joinme, joinalt;
+            off_line.v["JSTARS_NETPLAY_NATIVE_SCREEN"] = "1";
+            host.v["JSTARS_NETPLAY"] = "host";
+            host.v["JSTARS_NETPLAY_NATIVE_SCREEN"] = "1";
+            join = host;
+            join.v["JSTARS_NETPLAY"] = "join:ABCD";
+            joinme = join;
+            joinme.v["JSTARS_NETPLAY_NATIVE_ME"] = "0";
+            joinalt = join;
+            joinalt.v["JSTARS_NETPLAY_NATIVE_ME"] = "alt";
+            CHECK(!Profile::SoloScreen(off_line.Fn()) && Profile::SoloScreenPlayer(off_line.Fn()) == -1,
+                  "offline: never");
+            CHECK(Profile::SoloScreen(host.Fn()) && Profile::SoloScreenPlayer(host.Fn()) == 0, "host: player 0");
+            CHECK(Profile::SoloScreen(join.Fn()) && Profile::SoloScreenPlayer(join.Fn()) == 1, "joiner: player 1");
+            CHECK(Profile::SoloScreenPlayer(joinme.Fn()) == 0 && Profile::SoloScreenPlayer(joinalt.Fn()) == -1,
+                  "ME overrides the role; alt is not fixed");
+            FakeEnv hoff = host;
+            hoff.v["JSTARS_NETPLAY_NATIVE_SCREEN"] = "0";
+            CHECK(!Profile::SoloScreen(hoff.Fn()), "screen off");
+            CHECK(!Profile::SoloScreen(Profile::GetEnvFn{}), "no env fn");
+        }
+        {
+            // the handshake text: screen in, ME out
+            FakeEnv on, off, me0, me1;
+            for (FakeEnv* e2 : {&on, &off, &me0, &me1})
+                e2->v["JSTARS_NETPLAY"] = "host";
+            on.v["JSTARS_NETPLAY_NATIVE_SCREEN"] = "1";
+            me0 = on;
+            me1 = on;
+            me0.v["JSTARS_NETPLAY_NATIVE_ME"] = "0";
+            me1.v["JSTARS_NETPLAY_NATIVE_ME"] = "1";
+            const auto txt = [](const FakeEnv& x) { return Profile::ConfigText(x.Fn(), "base", "dev-x", "builtin"); };
+            CHECK(txt(on).find("screen=1") != std::string::npos, "screen on in the text: %s", txt(on).c_str());
+            CHECK(txt(off).find("screen") == std::string::npos, "screen off: no word (other texts unchanged)");
+            CHECK(txt(on) != txt(off), "a PC with the screen and one without never link");
+            CHECK(txt(me0) == txt(me1), "ME never in the text");
+        }
         FakeEnv plain;
         plain.v["JSTARS_NETPLAY"] = "host";
         CHECK(Find(Profile::Defaults(plain.Fn()), "JSTARS_NETPLAY_DESYNC_ITEMS") == "<unset>",

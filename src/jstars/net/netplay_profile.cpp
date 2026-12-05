@@ -152,10 +152,34 @@ EnvList Defaults(const GetEnvFn& get) {
         }
         // Not in TesterEnv(): the launcher does not set it, so its own environment's value passes through to here.
         want("JSTARS_NETPLAY_NO_PAUSE", Tester().no_pause ? "1" : "0");
+        // Solo screen (each PC draws its own player): on for linked tester sessions; this PC's player from the role.
+        want(NativeOnline::kEnvScreen, Tester().native_screen ? "1" : "0");
+        const char* role = get("JSTARS_NETPLAY");
+        want(NativeOnline::kEnvMe, std::string_view(role).substr(0, 4) == "host" ? "0" : "1");
     } else {
         want("JSTARS_FIGHTSTATE", kBuiltinFightState);
     }
     return out;
+}
+
+bool SoloScreen(const GetEnvFn& get) {
+    return get && NetplayRole(get("JSTARS_NETPLAY")) && NativeOnline::SettingOn(get(NativeOnline::kEnvScreen));
+}
+
+bool SoloScreen() {
+    return SoloScreen([](const char* n) -> const char* { return std::getenv(n); });
+}
+
+int SoloScreenPlayer(const GetEnvFn& get) {
+    if (!get || !NetplayRole(get("JSTARS_NETPLAY"))) {
+        return -1;
+    }
+    const int by_role = std::string_view(get("JSTARS_NETPLAY")).substr(0, 4) == "host" ? 0 : 1;
+    return NativeOnline::MeSetting(get(NativeOnline::kEnvMe), by_role);
+}
+
+int SoloScreenPlayer() {
+    return SoloScreenPlayer([](const char* n) -> const char* { return std::getenv(n); });
 }
 
 EnvList ApplyDefaults() {
@@ -271,6 +295,11 @@ std::string ConfigText(const GetEnvFn& get, const std::string& mode, const std::
         // would still run alike, but one player could pause both games; refuse the link instead. Only when on, so
         // the texts (digests) of sessions without it stay as they were.
         add("no_pause", "1");
+    }
+    if (NativeOnline::SettingOn(g(NativeOnline::kEnvScreen))) {
+        // Solo screen (solo_screen.h): the per-PC ranges it brings must match on both PCs. Only when on, so the texts
+        // of sessions without it stay as they were. JSTARS_NETPLAY_NATIVE_ME is never part of the text (per PC).
+        add("screen", "1");
     }
     if (const std::string w = NativeOnline::ConfigWord(g(NativeOnline::kEnvVar)); !w.empty()) {
         // Native Online Battle (native_online.h): both PCs must run the same fight mode and address table. Only the

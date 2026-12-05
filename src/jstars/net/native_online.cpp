@@ -62,6 +62,16 @@ bool Enabled() {
     return on;
 }
 
+int MeSetting(const char* v, int dflt) {
+    if (v == nullptr || v[0] == '\0') {
+        return dflt;
+    }
+    if ((v[0] == '0' || v[0] == '1') && v[1] == '\0') {
+        return v[0] - '0';
+    }
+    return -1;
+}
+
 std::string ConfigWord(const char* setting_value) {
     return SettingOn(setting_value) ? std::to_string(NativeAddr::kTableVersion) : std::string();
 }
@@ -454,13 +464,89 @@ OwnVerdict CheckOwnership(const OwnFacts& f) {
 }
 
 bool SceneGate::Update(uint32_t battle_kind, uint64_t scene_key) {
+    return UpdateFight(battle_kind == NativeAddr::kBattleKindOnline, scene_key);
+}
+
+bool SceneGate::UpdateFight(bool fight, uint64_t scene_key) {
     if (scene_key != 0) {
         seen_scene_ = true;
         in_ = false;
         return in_;
     }
-    in_ = seen_scene_ && battle_kind == NativeAddr::kBattleKindOnline;
+    in_ = seen_scene_ && fight;
     return in_;
+}
+
+// ---- single view ---------------------------------------------------------------------------------------------------
+
+std::vector<SoloRange> SoloRanges(uint64_t two_views, uint64_t view_word_a, uint64_t view_words) {
+    std::vector<SoloRange> out;
+    if (two_views != 0) {
+        out.push_back({"two-views flag", two_views, NativeAddr::kTwoViewsSize});
+    }
+    if (view_word_a != 0) {
+        out.push_back({"view list copy", view_word_a, NativeAddr::kViewWordASize});
+    }
+    if (view_words != 0) {
+        out.push_back({"view words+me", view_words, NativeAddr::kViewWordsSize});
+    }
+    std::sort(out.begin(), out.end(), [](const SoloRange& a, const SoloRange& b) { return a.addr < b.addr; });
+    return out;
+}
+
+OwnVerdict CheckSolo(const SoloFacts& f) {
+    OwnVerdict v;
+    std::string why;
+    const bool lp_ok = f.local_player >= 0 && f.local_player < Netcore::kMaxPlayers;
+    v.fighter = f.fighter;
+    const auto s = [](int x) { return std::to_string(x); };
+    // Swaps are checked before unknowns: a proven swap is reported even while another fact is still missing.
+    if (lp_ok && f.reader >= 0 && f.reader != f.local_player) {
+        v.own = Own::Swapped;
+        why = "this PC's input is injected as pad read " + s(f.reader) + ", not " + s(f.local_player);
+    } else if (lp_ok && f.me_setting >= 0 && f.me_setting != f.local_player) {
+        v.own = Own::Swapped;
+        why = "the solo screen draws player " + s(f.me_setting) + " (NATIVE_ME), this PC is session player " +
+              s(f.local_player);
+    } else if (f.fighter_source >= 0 && f.fighter_source != NativeAddr::kSourcePad) {
+        v.own = Own::Swapped;
+        why = "fighter " + s(f.fighter) + " is on source type " + s(f.fighter_source) + ", not the pad";
+    } else if (f.two_views == 0 && f.view0 >= 0 && f.fighter >= 0 && f.view0 != f.fighter) {
+        v.own = Own::Swapped;
+        why = "the drawn view is fighter " + s(f.view0) + ", not " + s(f.fighter);
+    } else if (!lp_ok || f.reader < 0) {
+        v.own = Own::Unknown;
+        why = !lp_ok ? "no local player" : "pad read unknown";
+    } else if (f.me_setting < 0) {
+        v.own = Own::Unknown;
+        why = "NATIVE_ME is not a fixed player (alt)";
+    } else if (f.fighter < 0) {
+        v.own = Own::Unknown;
+        why = "no human fighter on team " + s(f.reader);
+    } else if (f.fighter_source < 0) {
+        v.own = Own::Unknown;
+        why = "no fighter controller for player " + s(f.fighter);
+    } else if (f.two_views < 0) {
+        v.own = Own::Unknown;
+        why = "two-views flag not read";
+    } else if (f.two_views != 0) {
+        v.own = Own::Unknown;
+        why = "two views drawn (solo screen not on)";
+    } else if (f.view0 < 0) {
+        v.own = Own::Unknown;
+        why = "drawn view not read";
+    } else {
+        v.own = Own::Ok;
+    }
+    const auto n = [](int x) { return x < 0 ? std::string("?") : std::to_string(x); };
+    v.line = "ownership: pad 1 -> session player " + n(f.local_player) + " (ME " + n(f.me_setting) + ") -> pad read " +
+             n(f.reader) + " -> team " + n(f.reader) + " fighter " + n(f.fighter) + " (source " +
+             n(f.fighter_source) + ") -> drawn " + (f.two_views == 0 ? n(f.view0) : std::string("?")) +
+             " (two views " + n(f.two_views) + ", me " + n(f.me) + "): ";
+    v.line += v.own == Own::Ok        ? std::string("ok")
+              : v.own == Own::Swapped ? "SWAPPED (" + why + ")"
+                                      : "FAILED unknown (" + why + ")";
+    return v;
 }
 
 } // namespace JStars::Net::NativeOnline

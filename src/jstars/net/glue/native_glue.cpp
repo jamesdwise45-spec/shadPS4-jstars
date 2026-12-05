@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// native_glue.cpp -- see native_glue.h. The takeover follows the owner's earlier project (jsp_net_native_fight: arm
+// native_glue.cpp -- see native_glue.h. ACTIVE (JSTARS_NETPLAY_NATIVE_SCREEN=1, the solo screen, or
+// JSTARS_NETPLAY_NATIVE_ONLINE=1): single view in Free Battle 2P (the per-PC ranges and the ownership check,
+// SoloBoundary). PARKED (only with JSTARS_NETPLAY_NATIVE_TAKEOVER=1 as well): the Online Battle takeover
+// (TakeoverBoundary and everything it calls). The takeover follows the owner's earlier project (jsp_net_native_fight: arm
 // the share pad words so the game's own queue and stall check stand still, replace the pad take, check that this PC's
 // pad drives its own fighter), ported to the PS4 eboot (addresses: native_addresses.h).
 
@@ -10,6 +13,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +30,7 @@
 #include "jstars/net/native_local.h"
 #include "jstars/net/native_online.h"
 #include "jstars/net/native_patch.h"
+#include "jstars/net/netplay_profile.h"
 #include "jstars/net/state_sync.h"
 
 #ifdef _WIN32
@@ -216,7 +221,20 @@ struct State {
     NO::SlotBufferConfig cfg; // the sink's config at the battle start (re-resolved at the arm)
     int num_players = 2;
     u32 camera = 0; // this PC's camera options (ctrl(me)+0x37c) while armed
+    // single view (active)
+    NO::SceneGate fight;
+    bool solo_in = false;
+    u64 solo_entered = 0;
+    int solo_lines = 0;
+    int range_logs = 0;
+    std::string range_text;
+    NO::Own solo_own = NO::Own::Unknown;
 };
+
+bool TakeoverOn() {
+    static const bool on = NO::SettingOn(std::getenv(NO::kEnvTakeover));
+    return on;
+}
 
 State& Get() {
     static State s;
@@ -505,17 +523,117 @@ void Leave(State& s, const char* why) {
 } // namespace
 
 bool On() {
-    return NO::Enabled();
+    static const bool screen = Profile::SoloScreen();
+    return NO::Enabled() || screen;
 }
 
-void OnBoundary(u64 frame, int local_player, int num_players) {
-    if (!On()) {
+namespace {
+
+// ---- single view (active) ------------------------------------------------------------------------------------------
+
+// The first human (role != 3, control 1) in team `team`'s list, or -1 (the solo screen's own pick, solo_screen.cpp).
+int TeamHuman(int team) {
+    const u64 lists = Resolve(NA::kTeamLists);
+    const u64 players = Resolve(NA::kPlayerTable);
+    if (lists == 0 || players == 0 || team < 0 || team > 1) {
+        return -1;
+    }
+    for (u32 k = 0; k < NA::kTeamListLen; ++k) {
+        s32 p = -1, role = 0, ctrl = 0;
+        if (!Read(lists + u64(team) * NA::kTeamListStride + 4ull * k, &p, sizeof p) || p < 0 ||
+            p >= s32(NA::kPlayerCount)) {
+            break;
+        }
+        const u64 pl = players + u64(p) * NA::kPlayerStride;
+        if (Read(pl + NA::kPlayerRole, &role, sizeof role) && Read(pl + NA::kPlayerCtrl, &ctrl, sizeof ctrl) &&
+            role != 3 && ctrl == 1) {
+            return p;
+        }
+    }
+    return -1;
+}
+
+void LogSolo(State& s, int local_player, const std::vector<NO::Controller>& ctrls, const char* when) {
+    NO::SoloFacts f;
+    f.local_player = local_player;
+    f.reader = local_player; // TwoPadSink: pad read k returns session player k's input
+    f.me_setting = Profile::SoloScreenPlayer(); // ME when set, else the role (host 0, joiner 1)
+    f.fighter = TeamHuman(f.reader);
+    for (const auto& c : ctrls) {
+        if (f.fighter >= 0 && c.player == f.fighter) {
+            f.fighter_source = c.source;
+        }
+    }
+    if (const auto tv = ReadAt<s32>(NA::kTwoViews)) {
+        f.two_views = *tv;
+    }
+    f.view0 = ReadAt<s32>(NA::kViewWord0).value_or(-1);
+    f.me = ReadAt<s32>(NA::kMe).value_or(-1);
+    const NO::OwnVerdict v = NO::CheckSolo(f);
+    s.solo_own = v.own;
+    if (v.own == NO::Own::Ok) {
+        LOG_INFO(Lib_Pad, "jstars native: {} {}", when, v.line);
+    } else {
+        LOG_ERROR(Lib_Pad, "jstars native: {} {}", when, v.line);
+    }
+}
+
+// The per-PC ranges follow guest memory every first-run boundary (G is resolved the same on both PCs at the same
+// frame: the chain's pointers are shared state). A change bumps the generation (resim re-configures its regions).
+void UpdateSoloRanges(State& s, u64 frame) {
+    const auto want = NO::SoloRanges(Resolve(NA::kTwoViews), Resolve(NA::kViewWordA), Resolve(NA::kViewWords));
+    auto set = std::make_shared<NL::RangeSet>();
+    for (const auto& r : want) {
+        set->Add({r.name, r.addr, r.size, NL::Mode::SaveLocal});
+    }
+    std::string err;
+    if (!set->Finalize(&err)) {
+        if (s.range_logs < 20) {
+            ++s.range_logs;
+            LOG_ERROR(Lib_Pad, "jstars native: frame {}: per-PC ranges refused: {}", frame, err);
+        }
         return;
     }
-    auto& s = Get();
-    if (s.eboot == 0 && !ModuleBase("eboot", s.eboot)) {
+    const std::string text = set->Describe();
+    if (text == s.range_text) {
         return;
     }
+    s.range_text = text;
+    SetRanges(s, std::move(set));
+    if (s.range_logs < 20) {
+        ++s.range_logs;
+        LOG_INFO(Lib_Pad, "jstars native: frame {}: per-PC ranges (not hashed, restored as this PC's own): {}", frame,
+                 text.empty() ? std::string("none") : text);
+    }
+}
+
+// Ownership lines: the fight start, then 60 / 300 / 900 / 1800 / 3600 frames in, and the fight end.
+constexpr u64 kSoloChecks[] = {60, 300, 900, 1800, 3600};
+
+void SoloBoundary(State& s, u64 frame, int local_player) {
+    const auto ctrls = NO::FindControllers(Mem(), s.eboot);
+    UpdateSoloRanges(s, frame);
+    const bool in = s.fight.UpdateFight(ctrls.size() >= 2, SceneKey(s.eboot));
+    if (in && !s.solo_in) {
+        s.solo_in = true;
+        s.solo_entered = frame;
+        s.solo_lines = 0;
+        LOG_INFO(Lib_Pad, "jstars native: fight at frame {} (single view): controllers {}", frame,
+                 ControllerText(ctrls));
+        LogSolo(s, local_player, ctrls, "fight start:");
+    } else if (!in && s.solo_in) {
+        LogSolo(s, local_player, ctrls, "fight left:");
+        s.solo_in = false;
+    } else if (in && s.solo_lines < int(std::size(kSoloChecks)) &&
+               frame - s.solo_entered >= kSoloChecks[size_t(s.solo_lines)]) {
+        ++s.solo_lines;
+        LogSolo(s, local_player, ctrls, "in fight:");
+    }
+}
+
+// ---- the Online Battle takeover (PARKED) ---------------------------------------------------------------------------
+
+void TakeoverBoundary(State& s, u64 frame, int local_player, int num_players) {
     const u32 kind = ReadAt<u32>(NA::kBattleKind).value_or(0);
     const bool in = s.scene.Update(kind, SceneKey(s.eboot));
     if (in && !s.in_battle) {
@@ -533,6 +651,23 @@ void OnBoundary(u64 frame, int local_player, int num_players) {
         s.slots = std::make_unique<NO::SlotBufferSink>(NO::SlotBufferConfig{}, Mem(), local_player, num_players,
                                                       NO::SlotMap{});
         s.own.local_player = local_player;
+    }
+}
+
+} // namespace
+
+void OnBoundary(u64 frame, int local_player, int num_players) {
+    if (!On()) {
+        return;
+    }
+    auto& s = Get();
+    if (s.eboot == 0 && !ModuleBase("eboot", s.eboot)) {
+        return;
+    }
+    if (TakeoverOn()) {
+        TakeoverBoundary(s, frame, local_player, num_players);
+    } else {
+        SoloBoundary(s, frame, local_player);
     }
 }
 
@@ -600,7 +735,18 @@ void OnEnd() {
     if (!On()) {
         return;
     }
-    Leave(Get(), "match end:");
+    auto& s = Get();
+    if (s.solo_in) {
+        LOG_INFO(Lib_Pad, "jstars native: match end: the last ownership check was {}", NO::ToString(s.solo_own));
+        s.solo_in = false;
+    }
+    s.range_text.clear();
+    Leave(s, "match end:");
+    SetRanges(s, nullptr);
+}
+
+bool OwnershipOk() {
+    return Get().solo_own == NO::Own::Ok;
 }
 
 } // namespace JStars::Net::NativeGlue

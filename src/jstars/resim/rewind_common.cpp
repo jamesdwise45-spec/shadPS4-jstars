@@ -25,6 +25,7 @@
 #include "jstars/m0/m0_internal.h"
 #include "jstars/m0/safe_copy.h"
 #include "jstars/net/state_sync.h"
+#include "jstars/resim/battle_camera.h"
 #include "jstars/resim/rewind_common.h"
 #include "jstars/resim/fighter_reader.h"
 #include "jstars/resim/map_epoch.h"
@@ -387,8 +388,19 @@ std::vector<Snapshot::CowJournal::Range> GpuRanges(u64* bytes) {
 
 namespace {
 
+// The sync items plus the per-fighter battle cameras (battle_camera.h: simulation state, compared on both PCs).
 const std::vector<Net::SyncItem>& FightItems() {
-    static const std::vector<Net::SyncItem> items = Net::DefaultItemsV102();
+    static const std::vector<Net::SyncItem> items = [] {
+        std::vector<Net::SyncItem> v = Net::DefaultItemsV102();
+        for (int f = 0; f < BattleCamera::kFighters; ++f) {
+            Net::SyncItem it;
+            it.name = BattleCamera::ItemName(f);
+            it.chain = BattleCamera::ItemChain(f);
+            it.size = static_cast<u32>(BattleCamera::kTo - BattleCamera::kFrom);
+            v.push_back(std::move(it));
+        }
+        return v;
+    }();
     return items;
 }
 
@@ -444,6 +456,18 @@ bool FightModuleBase(const std::string& mod, u64& base) {
 }
 
 bool ItemAddress(const Net::SyncItem& it, u64* a) {
+    if (const int f = BattleCamera::ParseChain(it.chain); f >= 0) {
+        u64 eboot = 0;
+        if (!ModuleBase("eboot.bin", &eboot) && !ModuleBase("eboot", &eboot)) {
+            return false;
+        }
+        const u64 cam = BattleCamera::Find([](uint64_t p, void* d, size_t n) { return FightRead(p, d, n); }, eboot, f);
+        if (cam == 0) {
+            return false;
+        }
+        *a = cam + BattleCamera::kFrom;
+        return true;
+    }
     Net::GuestAccess g;
     g.module_base = &FightModuleBase;
     g.read = &FightRead;
@@ -508,6 +532,9 @@ std::vector<u64> FightHashes() {
             out.push_back(0);
             continue;
         }
+        if (BattleCamera::ParseChain(it.chain) >= 0) {
+            BattleCamera::Mask(bytes.data(), bytes.size(), [](uint64_t v) { return M0::InGuestSpace(v, 1); });
+        }
         // native online: this PC's per-PC bytes (me, views, ...) never reach the cross-PC checksum (native_local.h)
         Net::NativeLocal::MaskCurrent(a, bytes.data(), bytes.size());
         out.push_back(Snapshot::Hash64(bytes.data(), bytes.size(), 0x5eed) | 1);
@@ -519,6 +546,13 @@ std::vector<ItemRange> FightItemRanges(u64 object_bytes) {
     BeginReads();
     std::vector<ItemRange> out;
     for (const auto& it : FightItems()) {
+        if (BattleCamera::ParseChain(it.chain) >= 0) {
+            u64 a = 0;
+            if (ItemAddress(it, &a)) {
+                out.push_back({it.name, a, it.size});
+            }
+            continue;
+        }
         Net::Chain c;
         if (!Net::ParseChain(it.chain, c)) {
             continue;

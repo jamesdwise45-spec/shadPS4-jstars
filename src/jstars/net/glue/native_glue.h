@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// native_glue.h -- the game side of the native Online Battle path (native_online.h; JSTARS_NETPLAY_NATIVE_ONLINE=1):
-// guest reads / writes, the online battle scene, the input sink, the takeover (share pad arm words + guarded patches)
-// and the per-PC ranges. Off (the default): PadRead behaves as today's two local pads and nothing else runs.
+// native_glue.h -- the game side of native_online.h (JSTARS_NETPLAY_NATIVE_SCREEN=1 = the solo screen, or
+// JSTARS_NETPLAY_NATIVE_ONLINE=1). ACTIVE: single view in Free
+// Battle 2P -- the per-PC ranges (two-views flag, view words + me) and the ownership check; pads stay
+// today's two injected pads. PARKED (JSTARS_NETPLAY_NATIVE_TAKEOVER=1 too): the Online Battle takeover (record sink,
+// share pad arm words, guarded patches). Off (the default): PadRead behaves as today's two local pads, nothing else
+// runs.
 // Main thread only (the pad read boundary and the resim boundary hook).
 #pragma once
 
@@ -14,8 +17,10 @@ namespace JStars::Net::NativeGlue {
 
 bool On();
 
-/// A linked match's first-run boundary (not a re-run): the online battle scene in or out, and on entry the slot map,
-/// the sink, the per-PC ranges, the takeover and the ownership line. `local_player` = this PC's session player.
+/// A linked match's first-run boundary (not a re-run). Single view: the per-PC ranges follow guest memory; a fight in
+/// or out; ownership lines at the fight start, 60 / 300 / 900 / 1800 / 3600 frames in and at the end (ERROR unless
+/// ok; unknown is a failure). Parked takeover: the online battle scene, slot map, sink, ranges, takeover.
+/// `local_player` = this PC's session player.
 void OnBoundary(u64 frame, int local_player, int num_players);
 
 /// Every run frame (first runs and re-runs), right after the frame's inputs are known: the sink writes the records.
@@ -40,5 +45,8 @@ u64 LocalGeneration();
 
 /// The match ended / the game closes: takeover reverted, ranges cleared, the last ownership line.
 void OnEnd();
+
+/// The last single-view ownership check proved pad -> session player -> fighter -> drawn view (false while unknown).
+bool OwnershipOk();
 
 } // namespace JStars::Net::NativeGlue

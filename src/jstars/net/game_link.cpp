@@ -51,6 +51,7 @@
 #include "jstars/net/glue/match_glue.h"
 #include "jstars/net/glue/native_glue.h"
 #include "jstars/net/native_local.h"
+#include "jstars/resim/battle_camera.h"
 #include "jstars/net/match_files.h"
 #include "jstars/net/netplay_profile.h"
 #include "jstars/net/no_pause.h"
@@ -2164,11 +2165,12 @@ void OpenDiverge(State& s, u64 frame) {
             return;
         }
         fight = Resim::Rewind::FightItemRanges(obj);
-        // Every item's block (not only the RNG and the timer, which exist before the fighters).
+        // Every chain item's block (not only the RNG and the timer, which exist before the fighters). The battle
+        // cameras (cam2_f*) do not count: COM fighters and empty fighter slots have none.
         const size_t blocks = size_t(std::count_if(fight.begin(), fight.end(), [](const auto& r) {
-            return r.name.find(".o") == std::string::npos;
+            return r.name.find(".o") == std::string::npos && r.name.rfind("cam2_f", 0) != 0;
         }));
-        if (blocks < Resim::Rewind::FightItemCount()) {
+        if (blocks + size_t(Resim::BattleCamera::kFighters) < Resim::Rewind::FightItemCount()) {
             return;
         }
     }
