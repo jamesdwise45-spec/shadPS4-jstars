@@ -113,13 +113,14 @@ bool TesterActive(const GetEnvFn& get);
 
 // ---- solo screen (solo_screen.h): the accessors its hooks and the per-PC ranges use ----
 
-/// The solo screen is on for this process: a linked session (JSTARS_NETPLAY = host / host:<port> / join:<code>) and
+/// The solo screen is on for this process: a linked session (JSTARS_NETPLAY = host / host:<port> / join:<code>, or the
+/// session replay player "replay") and
 /// JSTARS_NETPLAY_NATIVE_SCREEN == "1" (the tester profile defaults it on; in the handshake text, so both PCs agree).
 /// Offline (no netplay role) always false.
 bool SoloScreen(const GetEnvFn& get);
 bool SoloScreen(); // the process environment
 /// This PC's player (team) for the solo screen: JSTARS_NETPLAY_NATIVE_ME "0" / "1" when set (tests), else the role
-/// (host 0, joiner 1); -1 when not a linked session or ME is not a fixed player ("alt").
+/// (host 0, joiner 1, replay 0); -1 when not a linked session.
 int SoloScreenPlayer(const GetEnvFn& get);
 int SoloScreenPlayer(); // the process environment
 

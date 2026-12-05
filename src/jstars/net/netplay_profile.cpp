@@ -162,8 +162,15 @@ EnvList Defaults(const GetEnvFn& get) {
     return out;
 }
 
+namespace {
+// A linked role or the session replay player (which redraws a recorded online session).
+bool SoloSession(const char* netplay) {
+    return NetplayRole(netplay) || (Set(netplay) && std::string_view(netplay) == "replay");
+}
+} // namespace
+
 bool SoloScreen(const GetEnvFn& get) {
-    return get && NetplayRole(get("JSTARS_NETPLAY")) && NativeOnline::SettingOn(get(NativeOnline::kEnvScreen));
+    return get && SoloSession(get("JSTARS_NETPLAY")) && NativeOnline::SettingOn(get(NativeOnline::kEnvScreen));
 }
 
 bool SoloScreen() {
@@ -171,10 +178,10 @@ bool SoloScreen() {
 }
 
 int SoloScreenPlayer(const GetEnvFn& get) {
-    if (!get || !NetplayRole(get("JSTARS_NETPLAY"))) {
+    if (!get || !SoloSession(get("JSTARS_NETPLAY"))) {
         return -1;
     }
-    const int by_role = std::string_view(get("JSTARS_NETPLAY")).substr(0, 4) == "host" ? 0 : 1;
+    const int by_role = std::string_view(get("JSTARS_NETPLAY")).substr(0, 4) == "join" ? 1 : 0;
     return NativeOnline::MeSetting(get(NativeOnline::kEnvMe), by_role);
 }
 

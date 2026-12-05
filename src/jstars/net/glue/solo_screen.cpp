@@ -4,7 +4,7 @@
 // One-view screen for a Free Battle 2P fight. See solo_screen.h; the static analysis is
 // research/ONLINE_BATTLE_MODE_PLAN.md (section 8).
 
-#include "jstars/net/solo_screen.h"
+#include "jstars/net/glue/solo_screen.h"
 
 #include <array>
 #include <atomic>
@@ -21,6 +21,8 @@
 #include "common/types.h"
 #include "jstars/m0/safe_copy.h"
 #include "jstars/net/game_link.h"
+#include "jstars/net/native_online.h"
+#include "jstars/net/netplay_profile.h"
 #include "jstars/net/online_mode_addr.h"
 #include "jstars/resim/rewind_common.h"
 
@@ -136,13 +138,10 @@ int TeamHuman(u64 g, u64 list) {
 // This PC's player: 0 = team 0 human, 1 = team 1 human. JSTARS_NETPLAY_NATIVE_ME = 0 / 1 overrides; otherwise the
 // session role (JSTARS_NETPLAY host... = 0, join... = 1; the replay player: 0).
 int MeIndex() {
+    // One source with the per-PC ranges and the ownership check (netplay_profile.h); offline-test: ME or 0.
     static const int me = [] {
-        const char* v = std::getenv("JSTARS_NETPLAY_NATIVE_ME");
-        if (v != nullptr && (std::strcmp(v, "0") == 0 || std::strcmp(v, "1") == 0)) {
-            return v[0] - '0';
-        }
-        const char* np = std::getenv("JSTARS_NETPLAY");
-        return np != nullptr && std::strncmp(np, "join", 4) == 0 ? 1 : 0;
+        const int p = Profile::SoloScreenPlayer();
+        return p >= 0 ? p : NativeOnline::MeSetting(std::getenv(NativeOnline::kEnvMe), 0);
     }();
     return me;
 }
@@ -313,7 +312,7 @@ bool On() {
         if (std::strcmp(v, "offline-test") == 0) {
             return true;
         }
-        return std::strcmp(v, "1") == 0 && JStars::Net::GameLink::Enabled();
+        return Profile::SoloScreen(); // "1" in a linked session or the replay player (netplay_profile.h)
     }();
     return on;
 }

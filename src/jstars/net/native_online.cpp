@@ -69,7 +69,7 @@ int MeSetting(const char* v, int dflt) {
     if ((v[0] == '0' || v[0] == '1') && v[1] == '\0') {
         return v[0] - '0';
     }
-    return -1;
+    return dflt; // anything else (old "alt"): the default, as the solo screen does
 }
 
 std::string ConfigWord(const char* setting_value) {
@@ -519,7 +519,7 @@ OwnVerdict CheckSolo(const SoloFacts& f) {
         why = !lp_ok ? "no local player" : "pad read unknown";
     } else if (f.me_setting < 0) {
         v.own = Own::Unknown;
-        why = "NATIVE_ME is not a fixed player (alt)";
+        why = "the solo screen's player is unknown";
     } else if (f.fighter < 0) {
         v.own = Own::Unknown;
         why = "no human fighter on team " + s(f.reader);

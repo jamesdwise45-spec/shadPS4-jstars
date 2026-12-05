@@ -122,8 +122,12 @@ int main(int argc, char** argv) {
                   "offline: never");
             CHECK(Profile::SoloScreen(host.Fn()) && Profile::SoloScreenPlayer(host.Fn()) == 0, "host: player 0");
             CHECK(Profile::SoloScreen(join.Fn()) && Profile::SoloScreenPlayer(join.Fn()) == 1, "joiner: player 1");
-            CHECK(Profile::SoloScreenPlayer(joinme.Fn()) == 0 && Profile::SoloScreenPlayer(joinalt.Fn()) == -1,
-                  "ME overrides the role; alt is not fixed");
+            CHECK(Profile::SoloScreenPlayer(joinme.Fn()) == 0 && Profile::SoloScreenPlayer(joinalt.Fn()) == 1,
+                  "ME overrides the role; anything else falls back to the role");
+            FakeEnv rep;
+            rep.v["JSTARS_NETPLAY"] = "replay";
+            rep.v["JSTARS_NETPLAY_NATIVE_SCREEN"] = "1";
+            CHECK(Profile::SoloScreen(rep.Fn()) && Profile::SoloScreenPlayer(rep.Fn()) == 0, "replay player: 0");
             FakeEnv hoff = host;
             hoff.v["JSTARS_NETPLAY_NATIVE_SCREEN"] = "0";
             CHECK(!Profile::SoloScreen(hoff.Fn()), "screen off");

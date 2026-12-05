@@ -529,7 +529,7 @@ void TestSolo() {
     // ME setting
     CHECK(MeSetting(nullptr, 0) == 0 && MeSetting("", 1) == 1 && MeSetting("1", 0) == 1 && MeSetting("0", 1) == 0,
           "ME values");
-    CHECK(MeSetting("alt", 0) == -1 && MeSetting("2", 0) == -1 && MeSetting("10", 0) == -1, "ME not fixed");
+    CHECK(MeSetting("alt", 1) == 1 && MeSetting("2", 0) == 0 && MeSetting("10", 1) == 1, "anything else: default");
 
     // ownership: everything proven (joiner: session player 1, team 1's human is battle player 3)
     SoloFacts f;
@@ -586,7 +586,8 @@ void TestSolo() {
     s = f;
     s.me_setting = -1;
     v = CheckSolo(s);
-    CHECK(v.own == Own::Unknown && v.line.find("alt") != std::string::npos, "ME alt: %s", v.line.c_str());
+    CHECK(v.own == Own::Unknown && v.line.find("player is unknown") != std::string::npos, "ME unknown: %s",
+          v.line.c_str());
     s = f;
     s.local_player = -1;
     CHECK(CheckSolo(s).own == Own::Unknown, "no local player");

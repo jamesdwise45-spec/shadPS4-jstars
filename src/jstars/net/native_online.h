@@ -6,7 +6,7 @@
 // native_addresses.h.
 //
 // Direction (2026-12-04): the fight stays Free Battle 2P with both local pads injected on both PCs (today's sink);
-// the solo screen (net/solo_screen.h, JSTARS_NETPLAY_NATIVE_SCREEN=1) draws one view of this PC's player. This file's
+// the solo screen (net/glue/solo_screen.h, JSTARS_NETPLAY_NATIVE_SCREEN=1) draws one view of this PC's player. This file's
 // ACTIVE part for that (on with the screen setting, or with JSTARS_NETPLAY_NATIVE_ONLINE=1):
 //   * the settings (kEnvScreen / kEnvMe; one source of the defaults: the launch profile, netplay_profile.h
 //     Settings::native_screen; the screen word is in the handshake config text, ME is not);
@@ -41,7 +41,7 @@
 namespace JStars::Net::NativeOnline {
 
 inline constexpr const char* kEnvVar = "JSTARS_NETPLAY_NATIVE_ONLINE";
-/// The solo screen (net/solo_screen.h: each PC draws only its own player) and its player choice. The screen setting
+/// The solo screen (net/glue/solo_screen.h: each PC draws only its own player) and its player choice. The screen setting
 /// turns on the per-PC ranges and the ownership check here too; it is in the handshake config text, ME is not (it
 /// differs between the PCs by design). Defaults: netplay_profile.cpp (tester profile: screen on, ME from the role).
 inline constexpr const char* kEnvScreen = "JSTARS_NETPLAY_NATIVE_SCREEN";
@@ -274,13 +274,13 @@ struct SoloRange {
 /// two-views copy G+0x3f8, the battle cameras and ctrl+0x37c (equal on both PCs: stay compared; native_addresses.h).
 std::vector<SoloRange> SoloRanges(uint64_t two_views, uint64_t view_word_a, uint64_t view_words);
 
-/// JSTARS_NETPLAY_NATIVE_ME: "0" / "1" -> 0 / 1, unset -> `dflt`, "alt" or anything else -> -1 (not fixed).
+/// JSTARS_NETPLAY_NATIVE_ME: "0" / "1" -> 0 / 1, anything else (unset, empty, old "alt") -> `dflt`.
 int MeSetting(const char* v, int dflt);
 
 struct SoloFacts {
     int local_player = -1;   // this PC's session player (its pad 1 sends it)
     int reader = -1;         // the pad read this PC's input is injected as (two-pad sink: = local_player), -1 unknown
-    int me_setting = -1;     // JSTARS_NETPLAY_NATIVE_ME (MeSetting, solo screen default 0); -1 = alt / not fixed
+    int me_setting = -1;     // the solo screen's player (Profile::SoloScreenPlayer); -1 = unknown
     int fighter = -1;        // the first human (role != 3, control 1) of team `reader` (G+0x34 / G+0x4c); -1 = none
     int fighter_source = -2; // ctrl+0x14 of that fighter's controller; -2 = no such controller
     int two_views = -1;      // G+0x18; -1 = not read

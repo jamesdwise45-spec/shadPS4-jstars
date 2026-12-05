@@ -78,7 +78,7 @@ inline constexpr int32_t kSourceOnline = 2;
 
 // ---- single view in Free Battle 2P (direction 2026-12-04: fights stay in Free Battle, each PC draws its own player) ---
 // G+0x18: the two-views flag (1 in 2P Free Battle; about 40 readers; setter 0x177b0, called at 0x121346 / 0x13e02f with
-// 0). The solo screen (net/solo_screen.h) sets it to 0 and the view list to this PC's player: per-PC (s32). Its copy
+// 0). The solo screen (net/glue/solo_screen.h) sets it to 0 and the view list to this PC's player: per-PC (s32). Its copy
 // G+0x3f8 stays 1 on both PCs (the builder runs as for the split screen): compared, not listed here.
 inline constexpr const char* kTwoViews = "eboot+0x7e4fe8->0x18";
 inline constexpr uint32_t kTwoViewsSize = 4;
