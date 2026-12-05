@@ -91,6 +91,18 @@ public:
     bool LastSettled() const {
         return last_settled;
     }
+    /// The next Save refuses (WorkerNotSettled, nothing copied, gate released) when it settled
+    /// (SettleNextSave, gate on, settle_us > 0) and the threads were not proven settled, or moved
+    /// again to let wake-ups through: such a frame would record a thread at a passing wait, and a
+    /// rewind to it could find that thread waiting somewhere else (WorkerSiteMismatch). Saves that
+    /// do not settle are never refused for this. Cleared by every Save.
+    void RefuseUnsettledNextSave(bool on) {
+        refuse_unsettled_next = on;
+    }
+    /// Every thread is at the site recorded for `frame` right now (Quiescence::SitesMatchNow).
+    bool SitesMatchNow(Frame frame) const {
+        return workers.SitesMatchNow(frame, self);
+    }
     /// Keep the other threads parked after a successful Save (the caller reads memory in the
     /// same state, e.g. a verification digest, then calls Workers().Release()).
     void HoldAfterSave(bool on) {
@@ -195,6 +207,7 @@ private:
     bool hold_after_save = false;
     bool settle_next = false;
     bool last_settled = false;
+    bool refuse_unsettled_next = false;
     int last_offender = -1;
     u32 last_woke = 0;
     RegionDirtyTracker* dirty = nullptr;

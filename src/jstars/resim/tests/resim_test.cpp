@@ -41,7 +41,14 @@ constexpr int kWindow = 8;
 // Refused saves (a game thread busy at the boundary): Session::Save asks this before copying (SetWakesInFlight); the
 // side sets it around its boundary call on the frames it should refuse at. Loads do not ask.
 uint64_t g_busy = 0;
+// A wake-up that gets through at once (one reopen of the gate): the save goes on, but its threads moved since the
+// settle, so it is not settled (Session::LastSettled). Consumed by the first ask.
+uint64_t g_unsettle = 0;
 uint64_t Busy() {
+    if (g_unsettle != 0) {
+        --g_unsettle;
+        return 1;
+    }
     return g_busy;
 }
 // A woken thread that gets through after a while (SaveBudget).
@@ -161,6 +168,14 @@ struct Side {
     Frame worker_busy_at = -1;     // a registered worker never parks from this frame on
     Frame corrupt_at = -1;         // the state is changed outside the inputs on every run of this frame
     Frame refuse_from = -1, refuse_to = -1; // saves at these boundaries are refused (first runs and re-runs)
+    // saves at these boundaries settle (gate on, as resim_link) but are not settled (a wake-up let through)
+    Frame unsettle_from = -1, unsettle_to = -1;
+    // loads of frames in [site_from, site_to) with f % 6 in {2, 3} (or every frame: site_all) find a thread waiting
+    // elsewhere than when the frame was saved (WorkerSiteMismatch from the parked hook, memory untouched)
+    Frame site_from = -1, site_to = -1;
+    bool site_all = false;
+    uint64_t site_refused = 0;
+    uint64_t saves_at_unsettle_from = 0;
     bool drain = false;            // turn prediction off while the driver asks for lockstep (as resim_link)
     bool drained = false;
     uint64_t lockstep_asks = 0, drains = 0;
@@ -170,6 +185,18 @@ struct Side {
     int rj = 0;                    // 0 before, 1 draining, 2 waiting for the anchor, 3 predicting again
     Frame rj_begin = -1, rj_on = -1;
     uint64_t rj_reruns_waiting = 0; // re-runs while waiting for the anchor (must stay 0: prediction is off)
+
+    bool SiteBad(Frame f) const {
+        return f >= site_from && f < site_to && (site_all || f % 6 == 2 || f % 6 == 3);
+    }
+    static Snapshot::Status SiteHook(void* user, bool load, Snapshot::Frame frame, const Snapshot::Quiescence::Token&) {
+        Side& s = *static_cast<Side*>(user);
+        if (load && s.SiteBad(Frame(frame))) {
+            ++s.site_refused;
+            return Snapshot::Status::WorkerSiteMismatch;
+        }
+        return Snapshot::Status::Ok;
+    }
 
     Side(int i, uint64_t seed) : index(i), pad(seed) {
         regions.Add("world", game.w, sizeof(World));
@@ -218,8 +245,17 @@ struct Side {
             snap.Workers().Register("busy worker"); // registered, never parked
         const Input8 in = Pad();
         g_busy = (gf >= refuse_from && gf < refuse_to) ? 1 : 0;
+        const bool unsettle = gf >= unsettle_from && gf < unsettle_to;
+        if (unsettle_from >= 0) {
+            snap.SettleNextSave(true);
+            g_unsettle = unsettle ? 1 : 0;
+            if (gf == unsettle_from && saves_at_unsettle_from == 0)
+                saves_at_unsettle_from = drv->Stats().saves;
+        }
         const Resim::Driver::Result r = drv->Boundary(&bf, in);
         g_busy = 0;
+        g_unsettle = 0;
+        snap.SettleNextSave(false);
         if (drv->WantsLockstep()) {
             ++lockstep_asks;
             if (drain && !drained) {
@@ -311,6 +347,9 @@ struct Run {
     bool drain = false;          // side 1
     Frame rejoin_at = -1;        // side 1: drain, new snapshot session, re-join (S1)
     bool state_hash = false;     // checksums from a state hash (no checkpoint save), as in the emulator
+    Frame unsettle_from = -1, unsettle_to = -1; // side 1: saves not settled on these frames (Side)
+    Frame site_from = -1, site_to = -1;         // side 1: loads refused with WorkerSiteMismatch (Side)
+    bool site_all = false;
 };
 
 struct Outcome {
@@ -350,6 +389,18 @@ Outcome Play(const Run& cfg) {
     o.s[1]->refuse_to = cfg.refuse_to;
     o.s[1]->drain = cfg.drain;
     o.s[1]->rejoin_at = cfg.rejoin_at;
+    o.s[1]->unsettle_from = cfg.unsettle_from;
+    o.s[1]->unsettle_to = cfg.unsettle_to;
+    o.s[1]->site_from = cfg.site_from;
+    o.s[1]->site_to = cfg.site_to;
+    o.s[1]->site_all = cfg.site_all;
+    if (cfg.unsettle_from >= 0) {
+        o.s[1]->snap.Workers().EnableGate(true); // settling needs the gate (no other thread registered here)
+        o.s[1]->drv->SetUnsettledSkip(2);         // as resim_link
+    }
+    if (cfg.site_from >= 0) {
+        o.s[1]->snap.SetParkedHook(&Side::SiteHook, o.s[1].get());
+    }
     for (int i = 0; i < 2; ++i) {
         Side& s = *o.s[i];
         s.snap.SetWakesInFlight(&Busy);
@@ -803,6 +854,124 @@ void SavesKeepFailing() {
     std::printf("  refuse_saves_forever: side 1 ended at frame %d: '%s'\n", b.reached, b.drv->EndText().c_str());
 }
 
+// Mitigation C (SAVE_REFUSAL_RUN_D.md), session level: a strict save whose threads did not settle is refused with
+// nothing copied and the gate open; the same save not strict goes through (not settled); a strict save that settled
+// goes through; a strict save that was not asked to settle is never refused for it.
+void UnsettledUnit() {
+    Game g;
+    Snapshot::RegionSet rs;
+    rs.Add("world", g.w, sizeof(World));
+    CHECK(rs.Finalize() == Snapshot::Status::Ok, "unsettled unit: regions");
+    Snapshot::Session snap;
+    Snapshot::SessionConfig sc;
+    sc.engine.threads = 1;
+    sc.engine.max_frames = 8;
+    sc.check_fp = false;
+    CHECK(snap.Configure(rs, sc) == Snapshot::Status::Ok, "unsettled unit: configure");
+    snap.Workers().EnableGate(true);
+    snap.SetWakesInFlight(&Busy);
+    const auto save = [&](Frame f, bool settle, bool strict, bool unsettle) {
+        snap.SettleNextSave(settle);
+        snap.RefuseUnsettledNextSave(strict);
+        g_unsettle = unsettle ? 1 : 0;
+        const Snapshot::Status st = snap.Save(f);
+        g_unsettle = 0;
+        return st;
+    };
+    CHECK(save(1, true, false, false) == Snapshot::Status::Ok && snap.LastSettled(), "unsettled unit: first save");
+    Snapshot::Status st = save(2, true, true, true);
+    CHECK(st == Snapshot::Status::WorkerNotSettled, "unsettled unit: strict + not settled refused (%s)",
+          Snapshot::StatusName(st));
+    CHECK(!snap.GetEngine().HasFrame(2) && snap.GetEngine().Newest() == 1 && !snap.Workers().Closed(),
+          "unsettled unit: nothing saved, gate open");
+    st = save(2, true, false, true);
+    CHECK(st == Snapshot::Status::Ok && !snap.LastSettled(), "unsettled unit: not strict kept (%s, settled %d)",
+          Snapshot::StatusName(st), int(snap.LastSettled()));
+    st = save(3, true, true, false);
+    CHECK(st == Snapshot::Status::Ok && snap.LastSettled(), "unsettled unit: strict + settled kept (%s)",
+          Snapshot::StatusName(st));
+    st = save(4, false, true, true);
+    CHECK(st == Snapshot::Status::Ok, "unsettled unit: strict without settling kept (%s)", Snapshot::StatusName(st));
+    // The flag is for one save only.
+    st = save(5, true, false, true);
+    CHECK(st == Snapshot::Status::Ok, "unsettled unit: flag cleared by the save before (%s)", Snapshot::StatusName(st));
+    snap.RefuseUnsettledNextSave(true);
+    CHECK(snap.Save(5) != Snapshot::Status::Ok && snap.Save(6) == Snapshot::Status::Ok,
+          "unsettled unit: a refused save (FrameNotNewer) also clears the flag");
+    std::printf("  unsettled_unit: strict not-settled save refused (WorkerNotSettled), others kept\n");
+}
+
+// Mitigation C in a match: side 1's saves are never settled from frame 400 to the end. At most 2 in a row are
+// skipped, then one is kept: the match finishes, both PCs agree on every frame, the driver never asks for lockstep
+// (these refusals alone never push the last good checkpoint past the drain limit) and never reaches the
+// save-failure limit.
+void UnsettledSaves() {
+    Run r;
+    r.name = "unsettled_saves";
+    r.link = Link(130, 36, 0.02);
+    r.seed = 24;
+    r.frames = 1500;
+    r.unsettle_from = 400;
+    r.unsettle_to = 1 << 30;
+    r.state_hash = true;
+    Match(r);
+    const Outcome o = Play(r);
+    const Side& b = *o.s[1];
+    const auto& st = b.drv->Stats();
+    CHECK(o.finished && !b.drv->Ended(), "unsettled: ended: '%s'", b.drv->EndText().c_str());
+    CHECK(st.unsettled_refused > 0 && st.skipped_saves >= st.unsettled_refused,
+          "unsettled: refused %llu, skipped %llu", (unsigned long long)st.unsettled_refused,
+          (unsigned long long)st.skipped_saves);
+    CHECK(b.lockstep_asks == 0, "unsettled: the driver asked for lockstep %llu times",
+          (unsigned long long)b.lockstep_asks);
+    CHECK(st.saves > b.saves_at_unsettle_from + 50, "unsettled: only %llu saves kept after frame 400",
+          (unsigned long long)(st.saves - b.saves_at_unsettle_from));
+    CHECK(st.replays > 0, "unsettled: no rewind was served from an older checkpoint");
+    std::printf("  unsettled_saves: side 1 refused %llu not-settled saves, kept %llu saves after frame 400, "
+                "%llu rewinds from an older checkpoint (%llu extra re-runs), lockstep asked %llu\n",
+                (unsigned long long)st.unsettled_refused, (unsigned long long)(st.saves - b.saves_at_unsettle_from),
+                (unsigned long long)st.replays, (unsigned long long)st.replayed_frames,
+                (unsigned long long)b.lockstep_asks);
+}
+
+// Mitigation A: loads of some frames find a thread waiting elsewhere (refused before memory is touched). The driver
+// loads the newest older checkpoint whose sites match and re-runs up to the frame asked for. The match finishes, both
+// PCs agree, and side 1's state after every frame equals the run without the fault.
+void SiteFallbackMatch() {
+    Run r;
+    r.name = "site_fallback";
+    r.link = Link(130, 36, 0.02);
+    r.seed = 25;
+    r.frames = 1500;
+    r.state_hash = true;
+    const Outcome clean = Play(r);
+    r.site_from = 300;
+    r.site_to = 1200;
+    Match(r);
+    const Outcome o = Play(r);
+    const Side& b = *o.s[1];
+    const auto& st = b.drv->Stats();
+    CHECK(o.finished && !b.drv->Ended(), "site fallback: ended: '%s'", b.drv->EndText().c_str());
+    CHECK(b.site_refused > 0 && st.site_fallbacks > 0, "site fallback: %llu loads refused, %llu fallbacks",
+          (unsigned long long)b.site_refused, (unsigned long long)st.site_fallbacks);
+    CHECK(st.site_fallback_tries >= st.site_fallbacks && st.replays >= st.site_fallbacks && st.replayed_frames > 0,
+          "site fallback: tries %llu, replays %llu, re-runs %llu", (unsigned long long)st.site_fallback_tries,
+          (unsigned long long)st.replays, (unsigned long long)st.replayed_frames);
+    const Side& c = *clean.s[1];
+    const Frame upto = std::min<Frame>(r.frames - 2 * kWindow, Frame(std::min(c.cs.size(), b.cs.size())));
+    Frame differ = -1;
+    for (Frame f = 0; f < upto && differ < 0; ++f) {
+        if (c.cs[size_t(f)] != b.cs[size_t(f)] || !(c.fin[size_t(f)] == b.fin[size_t(f)]))
+            differ = f;
+    }
+    CHECK(clean.finished && upto >= r.frames - 2 * kWindow && differ < 0,
+          "site fallback: state differs from the run without the fault at frame %d (compared %d)", differ, upto);
+    std::printf("  site_fallback: side 1 %llu loads refused for the thread sites, %llu served from an older "
+                "checkpoint (%llu tried, %llu extra re-runs), state equal to the clean run for %d frames\n",
+                (unsigned long long)b.site_refused, (unsigned long long)st.site_fallbacks,
+                (unsigned long long)st.site_fallback_tries, (unsigned long long)st.replayed_frames, upto);
+}
+
 void ForcedDesync() {
     Run cfg;
     cfg.name = "desync_60ms";
@@ -830,7 +999,8 @@ void Units() {
           "fold values");
     CHECK(Resim::Driver::FoldRegions(in, 3, out) == 3 && out[2] == in[2] && out[3] == 0, "fold short");
     for (const auto st : {Snapshot::Status::StackMismatch, Snapshot::Status::WorkerRaced,
-                          Snapshot::Status::WorkerNotParked, Snapshot::Status::FrameNotSaved}) {
+                          Snapshot::Status::WorkerNotParked, Snapshot::Status::FrameNotSaved,
+                          Snapshot::Status::WorkerNotSettled, Snapshot::Status::WorkerSiteMismatch}) {
         const std::string t = Resim::Driver::RefusalText(st);
         CHECK(t.rfind("Netplay stopped: ", 0) == 0 && t.find(std::string("roll") + "back") == std::string::npos,
               "text '%s'", t.c_str());
@@ -904,5 +1074,20 @@ int main(int argc, char** argv) {
     RejoinRefusedFirstSave();
     AnchorWithoutWaits();
     SaveBudget();
+    UnsettledUnit();
+    UnsettledSaves();
+    SiteFallbackMatch();
+    {
+        // No older checkpoint matches either (every load from frame 400 on refused): the match still ends, with the
+        // plain reason, after a bounded number of tries.
+        Run r;
+        r.link = Link(130, 36, 0.02);
+        r.seed = 26;
+        r.frames = 2000;
+        r.site_from = 400;
+        r.site_to = 1 << 30;
+        r.site_all = true;
+        Refusal("refuse_site_everywhere", r, "somewhere else");
+    }
     return Check::Finish("resim_test");
 }

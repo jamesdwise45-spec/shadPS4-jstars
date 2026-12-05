@@ -165,6 +165,10 @@ public:
     void RecordFrame(Frame frame, const Token& token);
     /// The sites recorded for `frame` (nullptr if none).
     const Token* Recorded(Frame frame) const;
+    /// Quick look, no wait and no gate: every registered thread except `self` is at the site
+    /// recorded for `frame` right now (false if nothing is recorded for it). CheckRestore still
+    /// decides; this only picks which saved frame is worth asking it about.
+    bool SitesMatchNow(Frame frame, int self = -1) const;
     /// Restore check: everything parked (bounded wait) and at the same sites as at `frame`.
     /// With the gate on, a site mismatch opens the gate for retry_us and tries again until
     /// timeout_us is spent (threads finishing a frame's work reach their idle waits).

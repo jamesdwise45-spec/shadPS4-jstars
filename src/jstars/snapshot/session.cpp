@@ -54,6 +54,8 @@ double Ms(TimeClock::time_point a, TimeClock::time_point b) {
 } // namespace
 
 Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
+    const bool strict = refuse_unsettled_next;
+    refuse_unsettled_next = false;
     if (!configured) {
         return Refuse(Status::NotConfigured);
     }
@@ -93,6 +95,12 @@ Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
         if (st != Status::Ok) {
             return Refuse(st); // gate released
         }
+    }
+    if (strict && settle && workers.GateEnabled() && cfg.settle_us != 0 && !last_settled) {
+        // A thread may sit at a passing wait (mid-job): a checkpoint here could not be rewound to
+        // once it moves on. The caller skips this frame's checkpoint instead.
+        workers.Release();
+        return Refuse(Status::WorkerNotSettled);
     }
     const auto t1 = TimeClock::now();
     if (const Status st = Parked(false, frame, token); st != Status::Ok) {

@@ -26,7 +26,13 @@
 // the requested one with the inputs they last ran with (all of them before the first wrong prediction, so final on
 // both PCs: the game ends up in the same state either way). WantsLockstep() asks the caller to turn prediction off
 // while the frames since the last good save exceed the drain limit; only when saves keep failing for
-// SetSaveFailLimit() first-run frames (2 s) does the match end.
+// SetSaveFailLimit() first-run frames (2 s) does the match end. A save whose threads did not settle (one may sit at a
+// passing wait, mid-job) is skipped the same way (WorkerNotSettled), a few in a row at most (SetUnsettledSkip), so no
+// checkpoint records a thread at a wait it will have left when a rewind comes back.
+//
+// A Load refused because a thread waits elsewhere than when the frame was saved (WorkerSiteMismatch, memory untouched)
+// tries an older checkpoint still in the ring whose recorded sites match the current ones, then re-runs up to the
+// requested frame as above; only when none matches does the match end.
 //
 // Every (re)configuration of the snapshot session starts with BeginSession(): the previous session's checkpoints are
 // forgotten (they are not in the new ring) and the driver takes an anchor save of the frame the guest is at, at the
@@ -116,6 +122,9 @@ struct DriverStats {
     uint64_t waits = 0;          // Boundary() returned Wait or Handshaking
     uint64_t anchors = 0;        // anchor saves taken (BeginSession)
     uint64_t anchor_refused = 0; // anchor saves refused (tried again at the next boundary)
+    uint64_t unsettled_refused = 0; // of skipped_saves + anchor_refused: a thread not settled (WorkerNotSettled)
+    uint64_t site_fallbacks = 0; // rewinds served from an older checkpoint after the target's thread sites differed
+    uint64_t site_fallback_tries = 0; // older checkpoints tried for them (Load attempts after the first refusal)
     int max_rewind_depth = 0;    // frames between the guest frame and the Load target
 };
 
@@ -150,6 +159,11 @@ public:
     /// WantsLockstep() once a refused save left more than this many frames since the last good save (default: the
     /// largest prediction window).
     void SetDrainAfter(Netcore::Frame frames) { drain_after_ = frames; }
+    /// Saves whose threads did not settle (Session::RefuseUnsettledNextSave) are skipped like a refused save, at most
+    /// this many in a row (default 0 = never; the resim link uses 2): the next one is kept even if not settled, and none is refused that
+    /// way while the last good checkpoint is more than half the drain limit old. So these refusals alone never ask for
+    /// lockstep and never reach the save-failure limit.
+    void SetUnsettledSkip(uint32_t saves) { unsettled_skip_ = saves; }
     /// Saves are being refused and a rewind would have to re-run more than the drain limit: turn prediction off
     /// (lockstep) until saves work again. Same rule on both PCs; each decides from its own saves.
     bool WantsLockstep() const {
@@ -196,11 +210,23 @@ public:
 private:
     bool Arrive(Snapshot::BoundaryFrame* f);        // runs the queued requests up to the next Advance
     bool RunOne(Snapshot::BoundaryFrame* f, const Netcore::Request& q, bool* advanced);
+    // strict: refuse the save if its threads did not settle (Session::RefuseUnsettledNextSave).
     Snapshot::Status DoSave(Snapshot::BoundaryFrame* f, Netcore::Frame frame, uint64_t* checksum,
-                            std::array<uint64_t, Netcore::kMaxRegions>* regions, int* nreg);
+                            std::array<uint64_t, Netcore::kMaxRegions>* regions, int* nreg, bool strict = false);
     static bool SoftSaveRefusal(Snapshot::Status s) {
-        return s == Snapshot::Status::WorkerNotParked || s == Snapshot::Status::WorkerRaced;
+        return s == Snapshot::Status::WorkerNotParked || s == Snapshot::Status::WorkerRaced ||
+               s == Snapshot::Status::WorkerNotSettled;
     }
+    // Whether the next Save request / anchor save may be refused for threads not settled (SetUnsettledSkip).
+    bool StrictSave() const;
+    bool StrictAnchor() const { return unsettled_run_ < unsettled_skip_; }
+    // Load of `from` refused with the thread sites of another frame: the newest older checkpoint (down to the oldest
+    // kept) whose sites match now, loaded instead; *between gets the frames to re-run up to `target`.
+    Snapshot::Status SiteFallback(Snapshot::BoundaryFrame* f, Netcore::Frame target, Netcore::Frame* from,
+                                  std::vector<std::pair<Netcore::Frame, Netcore::InputFrame>>* between,
+                                  const Snapshot::BoundaryContext** ctx);
+    bool Between(Netcore::Frame from, Netcore::Frame target,
+                 std::vector<std::pair<Netcore::Frame, Netcore::InputFrame>>* out) const;
     void Discard();
     Result Stop(const std::string& reason);
     Result Advanced();
@@ -224,6 +250,8 @@ private:
     uint64_t first_runs_ = 0;
     uint64_t save_fail_limit_ = 120;
     Netcore::Frame drain_after_ = Netcore::kMaxPredictionLimit;
+    uint32_t unsettled_skip_ = 0;
+    uint32_t unsettled_run_ = 0;                       // saves refused in a row for threads not settled
     std::deque<std::pair<Netcore::Frame, Netcore::InputFrame>> ran_; // inputs each frame last ran with
     std::deque<std::pair<Netcore::Frame, uint64_t>> saved_rsp_;              // boundary rsp of every saved frame
     uint32_t region_count_ = 0;

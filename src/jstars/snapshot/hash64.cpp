@@ -219,6 +219,8 @@ const char* StatusName(Status s) {
         return "FpControlMismatch";
     case Status::SyncStateMismatch:
         return "SyncStateMismatch";
+    case Status::WorkerNotSettled:
+        return "WorkerNotSettled";
     }
     return "?";
 }

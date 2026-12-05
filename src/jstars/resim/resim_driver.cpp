@@ -111,12 +111,77 @@ void Driver::BeginSession() {
     anchor_wanted_ = true;
     anchor_tried_ = kNoFrame;
     anchor_frame_ = kNoFrame;
+    unsettled_run_ = 0;
+}
+
+bool Driver::StrictSave() const {
+    return unsettled_run_ < unsettled_skip_ && last_good_ != kNoFrame && guest_ != kNoFrame &&
+           guest_ - last_good_ <= drain_after_ / 2;
+}
+
+bool Driver::Between(Frame from, Frame target, std::vector<std::pair<Frame, Netcore::InputFrame>>* out) const {
+    out->clear();
+    if (from == kNoFrame || from > target) {
+        return false;
+    }
+    for (Frame k = from; k < target; ++k) {
+        bool found = false;
+        for (const auto& r : ran_) {
+            if (r.first == k) {
+                out->emplace_back(r);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Status Driver::SiteFallback(Snapshot::BoundaryFrame* f, Frame target, Frame* from,
+                            std::vector<std::pair<Frame, Netcore::InputFrame>>* between,
+                            const Snapshot::BoundaryContext** ctx) {
+    // Load refused before memory was touched: a thread waits elsewhere than when *from was saved (a job thread caught
+    // at a passing wait then, or now). An older checkpoint saved while it sat where it sits now restores just as well;
+    // the frames from there up to the target re-run with the inputs they last ran with (all before the correction).
+    // Only checkpoints whose recorded sites match right now are asked (each refused check costs the park timeout).
+    constexpr int kMaxTries = 2;
+    Snapshot::Engine& eng = snap_.GetEngine();
+    const Frame oldest = eng.Oldest();
+    int tries = 0;
+    Status st = Status::WorkerSiteMismatch;
+    std::vector<std::pair<Frame, Netcore::InputFrame>> run;
+    for (Frame k = *from - 1; oldest != kNoFrame && k >= oldest && tries < kMaxTries; --k) {
+        if (!eng.HasFrame(k) || SavedRsp(k) != f->ctx.rsp || !snap_.SitesMatchNow(k) || !Between(k, target, &run)) {
+            continue;
+        }
+        ++tries;
+        ++stats_.site_fallback_tries;
+        *ctx = nullptr;
+        st = snap_.Load(k, ctx);
+        if (st == Status::Ok || *ctx != nullptr) {
+            // Loaded, or memory was written (the caller resumes there and stops).
+            *from = k;
+            *between = std::move(run);
+            if (st == Status::Ok) {
+                ++stats_.site_fallbacks;
+            }
+            return st;
+        }
+        if (st != Status::WorkerSiteMismatch) {
+            break; // e.g. a thread not parked at all: no older frame helps, stop on the first reason
+        }
+    }
+    return Status::WorkerSiteMismatch;
 }
 
 std::string Driver::RefusalText(Status s) {
     const char* why = "the saved game state was not set up correctly";
     switch (s) {
     case Status::WorkerNotParked:
+    case Status::WorkerNotSettled:
         why = "a game thread was still busy at the frame boundary";
         break;
     case Status::WorkerSiteMismatch:
@@ -217,7 +282,7 @@ void Driver::Discard() {
 }
 
 Status Driver::DoSave(Snapshot::BoundaryFrame* f, Frame frame, uint64_t* checksum,
-                      std::array<uint64_t, Netcore::kMaxRegions>* regions, int* nreg) {
+                      std::array<uint64_t, Netcore::kMaxRegions>* regions, int* nreg, bool strict) {
     Snapshot::Engine& eng = snap_.GetEngine();
     if (eng.HasFrame(frame)) {
         // Already saved at this boundary (a checksum save, then the session's Save of the same frame).
@@ -230,10 +295,16 @@ Status Driver::DoSave(Snapshot::BoundaryFrame* f, Frame frame, uint64_t* checksu
     }
     Snapshot::SaveResult res;
     const Net::PerfSteps::Scope ps(Net::PerfSteps::kSave);
+    snap_.RefuseUnsettledNextSave(strict);
     const Status st = snap_.Save(frame, &res, &f->ctx);
+    if (st == Status::WorkerNotSettled) {
+        ++unsettled_run_;
+        ++stats_.unsettled_refused;
+    }
     if (st != Status::Ok) {
         return st;
     }
+    unsettled_run_ = 0;
     ++stats_.saves;
     region_count_ = res.region_count;
     saved_rsp_.emplace_back(frame, f->ctx.rsp);
@@ -265,7 +336,7 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
         if (q.slot < 0 || q.slot >= int(slots_.size())) {
             return order("save slot");
         }
-        const Status st = DoSave(f, q.frame, nullptr, nullptr, nullptr);
+        const Status st = DoSave(f, q.frame, nullptr, nullptr, nullptr, StrictSave());
         if (st == Status::Ok) {
             fail_since_ = UINT64_MAX;
             last_good_ = q.frame;
@@ -322,21 +393,13 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
         if (q.frame > guest_) {
             return order("load of a later frame");
         }
-        // The frame to load: the requested one, or (its save was refused) the newest checkpoint before it, followed
-        // by re-runs of the frames in between with the inputs they last ran with.
-        const Frame from = ckpt_[size_t(q.slot)];
+        // The frame to load: the requested one, or (its save was refused) the newest checkpoint before it, or (the
+        // threads wait elsewhere than at that one: SiteFallback) an older one, followed by re-runs of the frames in
+        // between with the inputs they last ran with.
+        Frame from = ckpt_[size_t(q.slot)];
         std::vector<std::pair<Frame, Netcore::InputFrame>> between;
         if (from != q.frame) {
-            for (Frame k = from; from != kNoFrame && k < q.frame; ++k) {
-                for (const auto& r : ran_) {
-                    if (r.first == k) {
-                        between.emplace_back(r);
-                        break;
-                    }
-                }
-            }
-            if (from == kNoFrame || from > q.frame || between.size() != size_t(q.frame - from) ||
-                !snap_.GetEngine().HasFrame(from)) {
+            if (!Between(from, q.frame, &between) || !snap_.GetEngine().HasFrame(from)) {
                 Stop(RefusalText(Status::FrameNotSaved));
                 return false;
             }
@@ -348,7 +411,10 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
             return false;
         }
         const Snapshot::BoundaryContext* ctx = nullptr;
-        const Status st = snap_.Load(from, &ctx);
+        Status st = snap_.Load(from, &ctx);
+        if (st == Status::WorkerSiteMismatch && ctx == nullptr) {
+            st = SiteFallback(f, q.frame, &from, &between, &ctx);
+        }
         if (st != Status::Ok) {
             if (ctx != nullptr) {
                 // Memory already holds q.frame (a thread raced the copy, or a host sync object
@@ -370,6 +436,9 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
             if (slots_[i] != kNoFrame && slots_[i] > q.frame) {
                 slots_[i] = kNoFrame;
                 ckpt_[i] = kNoFrame;
+            } else if (ckpt_[i] != kNoFrame && ckpt_[i] > from) {
+                // Loaded an older checkpoint than asked (SiteFallback): the ring no longer holds this one.
+                ckpt_[i] = from;
             }
         }
         while (!saved_rsp_.empty() && saved_rsp_.back().first > from) {
@@ -456,7 +525,7 @@ Driver::Result Driver::Boundary(Snapshot::BoundaryFrame* f, const Netcore::Input
             // same on both PCs, then the anchor. (Tried only at an empty queue on entry, it waited for a boundary
             // that had to wait for input: a rematch re-armed 15 times without one, GATEB_ARM_FLAGS.md flag 2.)
             anchor_tried_ = guest_;
-            const Status st = DoSave(f, guest_, nullptr, nullptr, nullptr);
+            const Status st = DoSave(f, guest_, nullptr, nullptr, nullptr, StrictAnchor());
             if (st == Status::Ok) {
                 anchor_wanted_ = false;
                 last_good_ = guest_;

@@ -128,6 +128,8 @@ struct Options {
     u32 verify = 60;
     // JSTARS_NETPLAY_RESIM_SETTLE_FAST=0: settled saves always pay the full settle pause.
     bool settle_fast = true;
+    // JSTARS_NETPLAY_RESIM_REFUSE_UNSETTLED=0: keep the checkpoint of a save whose threads did not settle.
+    bool refuse_unsettled = true;
     // JSTARS_NETPLAY_RESIM_WORKERS=auto|<n>: compare helper threads beside the saving thread for the
     // hinted saves/loads (auto: 0-2 by the bytes to compare). Full and verified ones use all 8.
     u32 workers = Snapshot::EngineConfig::kAutoHelpers;
@@ -325,6 +327,7 @@ Options ParseOptions() {
     }
     o.dirty = DirtyHintRequested();
     o.settle_fast = !EnvOff("JSTARS_NETPLAY_RESIM_SETTLE_FAST");
+    o.refuse_unsettled = !EnvOff("JSTARS_NETPLAY_RESIM_REFUSE_UNSETTLED");
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_VERIFY"); v != nullptr && *v != '\0') {
         o.verify = static_cast<u32>(std::strtoul(v, nullptr, 10));
     }
@@ -938,11 +941,14 @@ void LogStats(State& s, bool force) {
              PhaseName(s.phase), st.frames, st.resim_frames, st.rewinds, st.max_rewind_depth, st.saves,
              st.checksums, s.hashed_live, st.waits, fps, n.confirmed, n.finalized, n.checkpoints_agreed, n.agreed,
              n.mispredicted, n.predicted, n.masked, n.delay, n.rtt_ms, n.limit);
-    if (st.skipped_saves != 0) {
+    if (st.skipped_saves != 0 || st.unsettled_refused != 0 || st.site_fallback_tries != 0) {
         LOG_WARNING(Lib_Pad,
-                    "jstars resim: {} saves refused (a game thread busy at the frame boundary) and skipped; {} rewinds "
-                    "loaded an older checkpoint and re-ran {} frames to reach their frame",
-                    st.skipped_saves, st.replays, st.replayed_frames);
+                    "jstars resim: {} saves refused (a game thread busy at the frame boundary) and skipped; {} saves "
+                    "refused because a game thread had not settled (first saves included); {} rewinds loaded an older checkpoint and "
+                    "re-ran {} frames to reach their frame; {} rewinds went to an older checkpoint because a game "
+                    "thread waited elsewhere ({} tried)",
+                    st.skipped_saves, st.unsettled_refused, st.replays, st.replayed_frames, st.site_fallbacks,
+                    st.site_fallback_tries);
     }
     // Stale pointer chains (fight 2 load): equal on both copies when the guest bytes are equal.
     LOG_INFO(Lib_Pad,
@@ -1659,6 +1665,9 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
             }
             return true;
         });
+        // Saves whose parked threads did not settle get no checkpoint (2 in a row at most): a rewind to one could
+        // find a job thread waiting elsewhere and stop the match (SAVE_REFUSAL_RUN_D.md, mitigation C).
+        s.driver->SetUnsettledSkip(s.opt.refuse_unsettled ? 2 : 0);
         Net::GameLink::SetPredictionLimit(0);
         s.list_ok = LoadList(s);
         s.reader_frame.fill(Netcore::kNoFrame);

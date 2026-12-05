@@ -37,6 +37,7 @@ enum class Status : u32 {
     NoContext,          // boundary: no CPU context stored for that frame
     FpControlMismatch,  // boundary: MXCSR or x87 control word differs from the session's value
     SyncStateMismatch,  // host sync object (event flag, semaphore, mutex...) differs at restore
+    WorkerNotSettled,   // quiescence: Save asked for settled threads (RefuseUnsettledNextSave) and they were not
 };
 
 const char* StatusName(Status s);

@@ -436,6 +436,24 @@ const Quiescence::Token* Quiescence::Recorded(Frame frame) const {
     return nullptr;
 }
 
+bool Quiescence::SitesMatchNow(Frame frame, int self) const {
+    const Token* at = Recorded(frame);
+    if (!at) {
+        return false;
+    }
+    const u32 n = std::max(high_water.load(std::memory_order_acquire), at->workers);
+    for (u32 i = 0; i < n; ++i) {
+        if (static_cast<int>(i) == self || i >= kMaxWorkers || !slots[i].used.load()) {
+            continue;
+        }
+        const ParkSite then = i < at->workers ? at->site[i] : ParkSite{};
+        if (!(Site(static_cast<int>(i)) == then)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Status Quiescence::CheckRestore(Frame frame, u64 timeout_us, Token* token, int* offender,
                                 int self, u64 retry_us) {
     const Token* at = Recorded(frame);
