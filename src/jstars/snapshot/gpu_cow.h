@@ -100,17 +100,9 @@ public:
     /// its page is journaled but flagged, and Restore() skips it unless asked.
     Fault OnWriteFault(uintptr_t addr, bool other_writer);
 
-    /// The other writer (GPU thread) finished a packet: the pages its faults made writable since are
-    /// write-protected again, so a later game write to them faults and keeps its own pre-image.
-    /// RestoreToEpoch then keeps what the GPU thread wrote and puts back what the game wrote.
-    void OnOtherWritesDone();
-    bool OtherPending() const {
-        return other_pending.load(std::memory_order_relaxed);
-    }
-
     struct RestoreResult {
         u64 restored = 0;
-        u64 skipped_other = 0; // pages with GPU-thread writes: those bytes kept, the rest put back
+        u64 skipped_other = 0;
     };
     /// Disarm(), then writes every journaled pre-image back (outside the arbiter lock).
     RestoreResult Restore(bool include_other);
@@ -187,9 +179,6 @@ private:
     // Pages made writable without a pre-image (store full): write-protected again at the next
     // epoch, so later epochs journal them (the epochs they were dropped in cannot be restored).
     std::vector<uintptr_t> dropped_pages;
-    // Pages the other writer's faults made writable since its last OnOtherWritesDone().
-    std::vector<uintptr_t> other_lifted;
-    std::atomic<bool> other_pending{false};
     bool restoring = false; // RestoreToEpoch is copying outside the lock: no Compact()
     u8* slab = nullptr;
     size_t slab_committed = 0;
@@ -225,14 +214,6 @@ inline CowJournal::Fault GuestWriteFault(uintptr_t addr, bool other_writer) {
         return CowJournal::Fault::NotOurs;
     }
     return j->OnWriteFault(addr, other_writer);
-}
-/// The GPU command processor finished a packet (liverpool.cpp): see CowJournal::OnOtherWritesDone.
-/// One atomic load when nothing is pending.
-inline void GuestGpuWritesDone() {
-    CowJournal* j = Detail::g_guest_journal.load(std::memory_order_acquire);
-    if (j != nullptr && j->OtherPending()) [[unlikely]] {
-        j->OnOtherWritesDone();
-    }
 }
 
 } // namespace JStars::Snapshot

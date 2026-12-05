@@ -260,8 +260,6 @@ void CowJournal::Arm(std::vector<Range> r) {
     entries.clear();
     epochs.clear();
     dropped_pages.clear();
-    other_lifted.clear();
-    other_pending.store(false, std::memory_order_relaxed);
     live_start = 0;
     armed_pages = faults = passed_on = other_faults = other_pages = dropped = 0;
     ranges = std::move(r);
@@ -318,8 +316,6 @@ CowJournal::Fault CowJournal::OnWriteFault(uintptr_t addr, bool other_writer) {
         entries.push_back({pg, other_writer});
         if (other_writer) {
             ++other_pages;
-            other_lifted.push_back(pg);
-            other_pending.store(true, std::memory_order_relaxed);
         }
     } else {
         ++dropped;
@@ -332,19 +328,6 @@ CowJournal::Fault CowJournal::OnWriteFault(uintptr_t addr, bool other_writer) {
     }
     arbiter.Unlock();
     return writable ? Fault::Retry : Fault::PassOn;
-}
-
-void CowJournal::OnOtherWritesDone() {
-    arbiter.Lock();
-    // Per-frame epochs only (resim): Restore() (synctest windows) keeps one pre-image per page.
-    if (armed.load(std::memory_order_relaxed) && !restoring && !epochs.empty()) {
-        for (const uintptr_t pg : other_lifted) {
-            arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, pg, page, kAccessRead);
-        }
-    }
-    other_lifted.clear();
-    other_pending.store(false, std::memory_order_relaxed);
-    arbiter.Unlock();
 }
 
 CowJournal::RestoreResult CowJournal::Restore(bool include_other) {
@@ -385,8 +368,6 @@ void CowJournal::NewEpoch(u64 tag) {
         arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, pg, page, kAccessRead);
     }
     dropped_pages.clear();
-    other_lifted.clear(); // protected again above
-    other_pending.store(false, std::memory_order_relaxed);
     epochs.push_back({tag, entries.size(), dropped});
     arbiter.Unlock();
 }
@@ -444,60 +425,14 @@ bool CowJournal::RestoreToEpoch(u64 tag, bool include_other, RestoreResult* out)
     std::vector<Entry> todo(entries.begin() + static_cast<std::ptrdiff_t>(from),
                             entries.begin() + static_cast<std::ptrdiff_t>(to));
     restoring = true;
-    other_lifted.clear();
-    other_pending.store(false, std::memory_order_relaxed);
     arbiter.Unlock();
-    // Each page's pre-images, oldest first: the page goes back to its oldest one. Between two
-    // pre-images (or the newest one and the page now) only that entry's writer wrote the page: the
-    // game after a game fault, the GPU thread after a GPU-thread fault (OnOtherWritesDone protects
-    // the page again after the GPU thread's packet, so the game's next write faults). Unless
-    // include_other, what the GPU thread wrote stays: the bytes its stretches changed are laid over
-    // the oldest pre-image. (Putting them back can undo a fence or label the GPU already wrote, and
-    // the game would wait for it forever; keeping the whole page, as before, kept the game's own
-    // writes of that frame next to restored neighbours: torn lists, a main thread walking a cycle.)
-    std::vector<size_t> order(todo.size());
-    for (size_t j = 0; j < order.size(); ++j) {
-        order[j] = j;
-    }
-    std::stable_sort(order.begin(), order.end(),
-                     [&](size_t a, size_t b) { return todo[a].page < todo[b].page; });
-    std::vector<u8> merged, now;
-    for (size_t a = 0; a < order.size();) {
-        size_t b = a + 1;
-        bool any_other = todo[order[a]].other;
-        while (b < order.size() && todo[order[b]].page == todo[order[a]].page) {
-            any_other = any_other || todo[order[b]].other;
-            ++b;
-        }
-        u8* const dst = reinterpret_cast<u8*>(todo[order[a]].page);
-        const u8* const oldest = slab + (from + order[a]) * page;
-        if (!any_other || include_other) {
-            std::memcpy(dst, oldest, page);
-        } else {
-            merged.assign(oldest, oldest + page);
-            for (size_t k = a; k < b; ++k) {
-                if (!todo[order[k]].other) {
-                    continue;
-                }
-                const u8* pre = slab + (from + order[k]) * page;
-                const u8* next = nullptr;
-                if (k + 1 < b) {
-                    next = slab + (from + order[k + 1]) * page;
-                } else {
-                    now.assign(dst, dst + page);
-                    next = now.data();
-                }
-                for (size_t x = 0; x < page; ++x) {
-                    if (next[x] != pre[x]) {
-                        merged[x] = next[x];
-                    }
-                }
-            }
-            std::memcpy(dst, merged.data(), page);
+    for (size_t j = todo.size(); j-- > 0;) {
+        if (todo[j].other && !include_other) {
             ++res.skipped_other;
+            continue;
         }
+        std::memcpy(reinterpret_cast<void*>(todo[j].page), slab + (from + j) * page, page);
         ++res.restored;
-        a = b;
     }
     arbiter.Lock();
     restoring = false;
