@@ -44,6 +44,8 @@
 #include "jstars/resim/run_ahead.h"
 #include "jstars/resim/synctest_glue.h"
 #include "jstars/resim/synctest_regions.h"
+#include "jstars/net/glue/native_glue.h"
+#include "jstars/net/native_local.h"
 #include "jstars/snapshot/boundary.h"
 #include "jstars/snapshot/gpu_cow.h"
 #include "jstars/snapshot/snapshot.h"
@@ -224,6 +226,7 @@ struct State {
     int timer_item = -1, grng_item = -1;
     FightClock clock;
     u64 scene_mark = 0; // clock.scene_changes at the last configuration
+    u64 local_mark = 0; // Net::NativeGlue::LocalGeneration() at the last configuration (per-PC ranges)
     // the arm decision both PCs share (fight_clock.h ArmAgreement): fed with confirmed frames from this ring
     static constexpr size_t kRecRing = 256;
     std::array<FrameRecord, kRecRing> rec{};
@@ -363,6 +366,14 @@ const SavedStack* LastStack(const State& s, int id) {
 Status OnSave(State& s, Snapshot::Frame frame, const Snapshot::Quiescence::Token& token) {
     ++(s.snap.LastSettled() ? s.settled_saves : s.unsettled_saves);
     const Snapshot::Frame oldest = s.snap.GetEngine().Oldest();
+    // Native online's per-PC SaveLocal bytes (native_local.h; none otherwise): this PC's own copy, first (it can refuse).
+    if (oldest != Snapshot::kNoFrame) {
+        Net::NativeGlue::DiscardLocalBefore(static_cast<s32>(oldest));
+    }
+    if (!Net::NativeGlue::SaveLocal(static_cast<s32>(frame))) {
+        LOG_WARNING(Lib_Pad, "jstars resim: save of frame {} refused: per-PC bytes not readable", frame);
+        return Status::BadRegion;
+    }
     while (!s.side.empty() && s.side.front().frame < oldest) {
         s.side.pop_front();
     }
@@ -443,6 +454,10 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
         LOG_ERROR(Lib_Pad, "jstars resim: rewind to frame {} refused: wait objects not saved with it", frame);
         return Status::FrameNotSaved;
     }
+    if (!Net::NativeGlue::CanRestoreLocal(static_cast<s32>(frame))) {
+        LOG_ERROR(Lib_Pad, "jstars resim: rewind to frame {} refused: per-PC bytes not saved with it", frame);
+        return Status::FrameNotSaved;
+    }
     // The region set and the GPU-mapped ranges were resolved at Configure: a guest map, unmap or
     // protect since then can leave saved bytes pointing at memory that moved (the 30-frame check in
     // the Resim phase only stops prediction; loads must not wait for it).
@@ -503,6 +518,10 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
         ++s.stacks_restored;
     }
     Net::DetTime::RestoreMain(fs->clock);
+    // this PC's own per-PC bytes back (excluded from the engine's copy, hash and compare)
+    if (!Net::NativeGlue::RestoreLocal(static_cast<s32>(frame))) {
+        LOG_ERROR(Lib_Pad, "jstars resim: rewind to frame {}: a per-PC range could not be written back", frame);
+    }
     while (!s.side.empty() && s.side.back().frame > frame) {
         s.side.pop_back();
     }
@@ -558,6 +577,15 @@ bool Configure(State& s, u64 boundary_rsp) {
     }
     std::vector<std::string> notes;
     s.regions = SR::RemoveOverlaps(rl.regions, &notes);
+    // Native online's per-PC ranges (native_local.h): never copied, hashed or compared by the engine (SaveLocal ones
+    // are saved and restored as this PC's own by the parked hook instead).
+    s.local_mark = Net::NativeGlue::LocalGeneration();
+    if (const auto local = Net::NativeLocal::Current(); !local->Empty()) {
+        for (const auto& r : local->Ranges()) {
+            s.regions.ExcludeRange(reinterpret_cast<const void*>(r.addr), r.size);
+        }
+        LOG_INFO(Lib_Pad, "jstars resim: per-PC ranges left out of the fight state: {}", local->Describe());
+    }
     if (s.regions.Finalize() != Status::Ok) {
         LOG_ERROR(Lib_Pad, "jstars resim: region list rejected");
         return false;
@@ -1053,6 +1081,8 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
                               kAnchorWait, s.driver->Stats().anchor_refused);
         } else if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
             why = "guest mappings changed (" + Park::EventDiff(s.ev_config, Park::Events(), false) + ")";
+        } else if (Net::NativeGlue::LocalGeneration() != s.local_mark) {
+            why = "per-PC ranges changed (native online battle entered or left)";
         } else if (s.clock.SceneChangedSince(s.scene_mark)) {
             why = fmt::format("scene changed ({:#x})", s.clock.scene_key);
         } else if (s.boundaries % s.opt.retry_frames != 0) {
@@ -1651,7 +1681,7 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
             }
             Net::GameLink::TraceRun(r.frame, r.inputs, r.resim, reader, rewound, was_at);
             if (reader == 0 || reader == 1) {
-                Net::GameLink::ApplyInput(r.inputs[reader], data, count);
+                Net::GameLink::ApplyRead(r.inputs, reader, data, count);
             }
             // Frame-paced audio for this frame (re-runs: consumed, not heard) and the held pad effects.
             Net::GameLink::OnResimAudio(r.frame, r.resim, s.phase != Phase::Lockstep, reader);

@@ -20,6 +20,7 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/threads/thread_state.h"
 #include "core/linker.h"
+#include "jstars/net/native_local.h"
 #include "jstars/m0/fight_root.h"
 #include "jstars/m0/m0_internal.h"
 #include "jstars/m0/safe_copy.h"
@@ -507,6 +508,8 @@ std::vector<u64> FightHashes() {
             out.push_back(0);
             continue;
         }
+        // native online: this PC's per-PC bytes (me, views, ...) never reach the cross-PC checksum (native_local.h)
+        Net::NativeLocal::MaskCurrent(a, bytes.data(), bytes.size());
         out.push_back(Snapshot::Hash64(bytes.data(), bytes.size(), 0x5eed) | 1);
     }
     return out;

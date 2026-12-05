@@ -139,7 +139,9 @@ void TestStore() {
     CHECK(!st.Restore(2, other, m.W()), "a different set refused");
     Mem bad;
     bad.base = 0x5000;
-    CHECK(!st.Save(9, s, bad.R()), "unreadable: not saved");
+    const size_t before = st.Frames();
+    CHECK(!st.Save(2, s, bad.R()), "unreadable: not saved");
+    CHECK(st.Frames() == before && st.Has(2), "a failed save drops nothing");
     st.Clear();
     CHECK(st.Frames() == 0, "clear");
 }

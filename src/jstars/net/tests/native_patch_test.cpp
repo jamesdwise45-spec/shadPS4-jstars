@@ -50,15 +50,19 @@ struct Mem {
 };
 
 const PatchDef kDefs[] = {
-    {"a", 0x100, 4, {1, 2, 3, 4}, {9, 9, 9, 9}, true, ""},
-    {"b", 0x200, 3, {5, 6, 7}, {8, 8, 8}, true, ""},
-    {"c", 0x300, 2, {0xA, 0xB}, {0xC, 0xD}, false, "unconfirmed"},
+    {"a", 0x100, 4, 6, {1, 2, 3, 4, 0x41, 0x42}, {9, 9, 9, 9}, true, ""},
+    {"b", 0x200, 3, 3, {5, 6, 7}, {8, 8, 8}, true, ""},
+};
+const PatchDef kWithUnconfirmed[] = {
+    kDefs[0],
+    kDefs[1],
+    {"c", 0x300, 2, 2, {0xA, 0xB}, {0xC, 0xD}, false, "unconfirmed"},
 };
 
 Mem Fresh() {
     Mem m;
-    for (const auto& d : kDefs)
-        m.Put(d.offset, d.expected, d.size);
+    for (const auto& d : kWithUnconfirmed)
+        m.Put(d.offset, d.expected, d.check_size);
     return m;
 }
 
@@ -66,22 +70,27 @@ void TestApplyRevert() {
     Mem m = Fresh();
     Table t(kDefs);
     Result r = t.Apply(m.base, m.Fn());
-    CHECK(r.ok && t.Applied() && r.applied == 2 && r.skipped == 1, "apply: %s", r.text.c_str());
+    CHECK(r.ok && t.Applied() && r.applied == 2 && r.skipped == 0, "apply: %s", r.text.c_str());
     CHECK(m.Is(0x100, kDefs[0].repl, 4) && m.Is(0x200, kDefs[1].repl, 3), "written");
-    CHECK(m.Is(0x300, kDefs[2].expected, 2), "unconfirmed not written");
-    CHECK(r.text.find("unconfirmed: c") != std::string::npos, "%s", r.text.c_str());
+    CHECK(m.b[0x104] == 0x41 && m.b[0x105] == 0x42, "the checked tail is not written");
     CHECK(t.Apply(m.base, m.Fn()).ok, "second apply: no-op");
     r = t.Revert(m.base, m.Fn());
     CHECK(r.ok && r.applied == 2 && !t.Applied(), "revert: %s", r.text.c_str());
     CHECK(m.Is(0x100, kDefs[0].expected, 4) && m.Is(0x200, kDefs[1].expected, 3), "back");
     CHECK(t.Revert(m.base, m.Fn()).ok, "revert twice: no-op");
 
-    // allowed unconfirmed
-    Table all(kDefs, true);
+    // an unconfirmed patch refuses the whole table (nothing written), unless allowed
+    Table unc(kWithUnconfirmed);
+    const std::vector<uint8_t> before = m.b;
+    r = unc.Apply(m.base, m.Fn());
+    CHECK(!r.ok && !unc.Applied() && r.skipped == 1 && m.b == before, "unconfirmed refuses: %s", r.text.c_str());
+    CHECK(r.text.find("unconfirmed") != std::string::npos, "%s", r.text.c_str());
+    Table all(kWithUnconfirmed, true);
     r = all.Apply(m.base, m.Fn());
-    CHECK(r.ok && r.applied == 3 && m.Is(0x300, kDefs[2].repl, 2), "unconfirmed allowed: %s", r.text.c_str());
+    CHECK(r.ok && r.applied == 3 && m.Is(0x300, kWithUnconfirmed[2].repl, 2), "unconfirmed allowed: %s",
+          r.text.c_str());
     all.Revert(m.base, m.Fn());
-    CHECK(m.Is(0x300, kDefs[2].expected, 2), "reverted");
+    CHECK(m.Is(0x300, kWithUnconfirmed[2].expected, 2), "reverted");
 }
 
 void TestRefuse() {
@@ -93,7 +102,8 @@ void TestRefuse() {
     Result r = t.Apply(m.base, m.Fn());
     CHECK(!r.ok && !t.Applied(), "mismatch refuses");
     CHECK(m.b == before && m.writes == 0, "nothing written");
-    CHECK(r.text.find("01 02 77 04") != std::string::npos && r.text.find("expected 01 02 03 04") != std::string::npos,
+    CHECK(r.text.find("01 02 77 04 41 42") != std::string::npos &&
+              r.text.find("expected 01 02 03 04 41 42") != std::string::npos,
           "names the bytes: %s", r.text.c_str());
 
     // the second patch mismatches: the first must not be written either
@@ -103,12 +113,21 @@ void TestRefuse() {
     Table t2(kDefs);
     CHECK(!t2.Apply(m2.base, m2.Fn()).ok && m2.writes == 0 && m2.Is(0x100, kDefs[0].expected, 4), "all or nothing");
 
-    // already applied (replacement reads back): counted as applied, not rewritten
+    // only the checked tail differs (the written bytes look right): refused
+    Mem mt = Fresh();
+    mt.b[0x105] = 0x99;
+    Table tt(kDefs);
+    CHECK(!tt.Apply(mt.base, mt.Fn()).ok && mt.writes == 0, "tail mismatch refuses");
+
+    // already applied (replacement reads back): counted as applied, not rewritten, and not reverted (not ours)
     Mem m3 = Fresh();
     m3.Put(0x100, kDefs[0].repl, 4);
     Table t3(kDefs);
     r = t3.Apply(m3.base, m3.Fn());
     CHECK(r.ok && r.applied == 2 && m3.writes == 1, "already there: %s", r.text.c_str());
+    r = t3.Revert(m3.base, m3.Fn());
+    CHECK(r.ok && r.applied == 1 && m3.Is(0x100, kDefs[0].repl, 4) && m3.Is(0x200, kDefs[1].expected, 3),
+          "revert only what it wrote: %s", r.text.c_str());
 
     // a failed write takes back the ones done
     Mem m4 = Fresh();
@@ -162,10 +181,17 @@ void TestArm() {
     // the game moved one word since: left as the game set it
     const uint32_t moved = 5;
     std::memcpy(m.b.data() + 0x14, &moved, 4);
-    r = a.Disarm(m.Fn());
+    r = a.Disarm(sp, m.Fn());
     std::memcpy(v, m.b.data() + 0x10, 16);
     CHECK(!r.ok && r.applied == 3 && v[0] == 7 && v[1] == 5 && v[2] == 1 && v[3] == 0, "disarm: %s", r.text.c_str());
-    CHECK(!a.Armed() && a.Disarm(m.Fn()).ok, "disarm twice: no-op");
+    CHECK(!a.Armed() && a.Disarm(sp, m.Fn()).ok, "disarm twice: no-op");
+    // the share pad was replaced before the disarm: nothing written into the old memory
+    ArmWrites g(words);
+    CHECK(g.Arm(sp, m.Fn()).ok, "arm again");
+    const std::vector<uint8_t> snap = m.b;
+    r = g.Disarm(sp + 0x100, m.Fn());
+    CHECK(r.ok && !g.Armed() && m.b == snap && r.text.find("gone") != std::string::npos, "stale share pad: %s",
+          r.text.c_str());
     ArmWrites b(words);
     CHECK(!b.Arm(0, m.Fn()).ok && !b.Armed(), "no share pad: refused");
     CHECK(!b.Arm(m.base + 0x2000, m.Fn()).ok, "unreadable: refused");
@@ -186,16 +212,47 @@ void TestArm() {
     CHECK(hs && act && req && sync, "kArmWrites: handshake done, inactive, no start request, sync 2");
 }
 
+void TestTakeover() {
+    const NativeAddr::WordWrite words[] = {{"x", 0x0, 1}, {"y", 0x4, 0}};
+    // all or nothing: patches and words in one step
+    Mem m = Fresh();
+    const uint64_t sp = m.base + 0x800;
+    Takeover t(kDefs, words);
+    Result r = t.Arm(false, m.base, sp, m.Fn(), m.Fn());
+    CHECK(!r.ok && !t.Any() && m.writes == 0, "no mode object: refused, nothing written");
+    r = t.Arm(true, m.base, sp, m.Fn(), m.Fn());
+    CHECK(r.ok && t.Armed(), "armed: %s", r.text.c_str());
+    uint32_t w0 = 9;
+    std::memcpy(&w0, m.b.data() + 0x800, 4);
+    CHECK(w0 == 1 && m.Is(0x100, kDefs[0].repl, 4), "both parts there");
+    r = t.Disarm(m.base, sp, m.Fn(), m.Fn());
+    CHECK(r.ok && !t.Any() && m.Is(0x100, kDefs[0].expected, 4) && m.b[0x800] == 0xCC, "both parts back: %s",
+          r.text.c_str());
+    // the words fail (share pad not readable): the patches are taken back
+    Mem m2 = Fresh();
+    Takeover t2(kDefs, words);
+    r = t2.Arm(true, m2.base, m2.base + 0x5000, m2.Fn(), m2.Fn());
+    CHECK(!r.ok && !t2.Any() && m2.Is(0x100, kDefs[0].expected, 4) && m2.Is(0x200, kDefs[1].expected, 3),
+          "half takeover taken back: %s", r.text.c_str());
+    // an unconfirmed patch: the words are never written
+    Mem m3 = Fresh();
+    Takeover t3(kWithUnconfirmed, words);
+    const std::vector<uint8_t> before = m3.b;
+    CHECK(!t3.Arm(true, m3.base, m3.base + 0x800, m3.Fn(), m3.Fn()).ok && m3.b == before, "unconfirmed: nothing");
+}
+
 void TestShippedTable() {
     for (const auto& d : NativeAddr::kPatches) {
-        CHECK(d.size > 0 && d.size <= 16, "%s: size", d.name);
+        CHECK(d.size > 0 && d.size <= 8 && d.check_size >= 16, "%s: sizes", d.name);
         CHECK(std::memcmp(d.expected, d.repl, d.size) != 0, "%s: replacement differs", d.name);
     }
-    // the pad take: returns 1 at once (mov eax,1; ret) over the prologue read from the v1.02 eboot
+    // the pad take: returns 1 at once (mov eax,1; ret) over 16 bytes read from the v1.02 eboot
     const auto& p = NativeAddr::kPatches[0];
-    const uint8_t prologue[] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50};
+    const uint8_t prologue[] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89,
+                                0xfb, 0xe8, 0x02, 0x80, 0x02, 0x00, 0x48, 0x89};
     const uint8_t ret1[] = {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3};
-    CHECK(p.offset == 0xab780 && p.size == 6 && std::memcmp(p.expected, prologue, 6) == 0 &&
+    CHECK(p.offset % 8 == 0 && p.size <= 8, "one aligned 8-byte store");
+    CHECK(p.offset == 0xab780 && p.size == 6 && p.check_size == 16 && std::memcmp(p.expected, prologue, 16) == 0 &&
               std::memcmp(p.repl, ret1, 6) == 0,
           "pad take entry");
     CHECK(Hex(ret1, 3) == "b8 01 00", "hex");
@@ -209,6 +266,7 @@ int main(int argc, char** argv) {
     TestRefuse();
     TestGate();
     TestArm();
+    TestTakeover();
     TestShippedTable();
     return Check::Finish("native_patch_test");
 }

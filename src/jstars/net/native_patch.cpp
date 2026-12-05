@@ -37,7 +37,7 @@ Result Table::Apply(uint64_t base, const CodeAccess& code) {
     Result r;
     if (applied_) {
         r.ok = true;
-        r.applied = int(live_.size());
+        r.applied = int(defs_.size());
         r.text = "already applied";
         return r;
     }
@@ -50,7 +50,7 @@ Result Table::Apply(uint64_t base, const CodeAccess& code) {
     // 1. check every patch before anything is written
     for (size_t i = 0; i < defs_.size(); ++i) {
         const auto& d = defs_[i];
-        if (d.size == 0 || d.size > sizeof d.expected) {
+        if (d.size == 0 || d.size > 8 || d.check_size < d.size || d.check_size > sizeof d.expected) {
             r.text = "refused: " + At(d) + " has a bad size";
             return r;
         }
@@ -60,19 +60,25 @@ Result Table::Apply(uint64_t base, const CodeAccess& code) {
             continue;
         }
         uint8_t cur[16];
-        if (!code.read(base + d.offset, cur, d.size)) {
+        if (!code.read(base + d.offset, cur, d.check_size)) {
             r.text = "refused: " + At(d) + " not readable";
             return r;
         }
-        if (std::memcmp(cur, d.expected, d.size) == 0) {
+        const bool tail_ok = std::memcmp(cur + d.size, d.expected + d.size, size_t(d.check_size - d.size)) == 0;
+        if (tail_ok && std::memcmp(cur, d.expected, d.size) == 0) {
             todo.push_back(i);
-        } else if (std::memcmp(cur, d.repl, d.size) == 0) {
+        } else if (tail_ok && std::memcmp(cur, d.repl, d.size) == 0) {
             already.push_back(i);
         } else {
-            r.text = "refused: " + At(d) + " reads " + Hex(cur, d.size) + ", expected " + Hex(d.expected, d.size) +
-                     " (another game version or code changed); no patch written";
+            r.text = "refused: " + At(d) + " reads " + Hex(cur, d.check_size) + ", expected " +
+                     Hex(d.expected, d.check_size) + " (another game version or code changed); no patch written";
             return r;
         }
+    }
+    if (r.skipped != 0) {
+        r.text = "refused: unconfirmed patch(es) " + skipped +
+                 " (not yet proven at run time; JSTARS_NETPLAY_NATIVE_UNCONFIRMED=1 for a test run); no patch written";
+        return r;
     }
     // 2. write; a failed write takes back the ones done
     std::vector<size_t> done;
@@ -86,13 +92,11 @@ Result Table::Apply(uint64_t base, const CodeAccess& code) {
         }
         done.push_back(i);
     }
-    live_ = done;
-    live_.insert(live_.end(), already.begin(), already.end());
+    written_ = done;
     applied_ = true;
     r.ok = true;
-    r.applied = int(live_.size());
-    r.text = std::to_string(done.size()) + " written, " + std::to_string(already.size()) + " already there, " +
-             std::to_string(r.skipped) + " skipped" + (skipped.empty() ? "" : " (unconfirmed: " + skipped + ")");
+    r.applied = int(done.size() + already.size());
+    r.text = std::to_string(done.size()) + " written, " + std::to_string(already.size()) + " already there";
     return r;
 }
 
@@ -104,7 +108,7 @@ Result Table::Revert(uint64_t base, const CodeAccess& code) {
         return r;
     }
     std::string left;
-    for (size_t i : live_) {
+    for (size_t i : written_) {
         const auto& d = defs_[i];
         uint8_t cur[16];
         if (code.read && code.read(base + d.offset, cur, d.size) && std::memcmp(cur, d.repl, d.size) == 0 &&
@@ -114,7 +118,7 @@ Result Table::Revert(uint64_t base, const CodeAccess& code) {
             left += (left.empty() ? "" : ", ") + At(d);
         }
     }
-    live_.clear();
+    written_.clear();
     applied_ = false;
     r.ok = left.empty();
     r.text = std::to_string(r.applied) + " reverted" + (left.empty() ? "" : "; NOT reverted (changed since): " + left);
@@ -163,11 +167,20 @@ Result ArmWrites::Arm(uint64_t sp, const CodeAccess& mem) {
     return r;
 }
 
-Result ArmWrites::Disarm(const CodeAccess& mem) {
+Result ArmWrites::Disarm(uint64_t sp_now, const CodeAccess& mem) {
     Result r;
     if (!armed_) {
         r.ok = true;
         r.text = "not armed";
+        return r;
+    }
+    if (sp_now != sp_) {
+        // the share pad was freed or replaced since the arm: its memory is not ours to write
+        armed_ = false;
+        sp_ = 0;
+        old_.clear();
+        r.ok = true;
+        r.text = "share pad gone (nothing written back)";
         return r;
     }
     std::string left;
@@ -185,6 +198,44 @@ Result ArmWrites::Disarm(const CodeAccess& mem) {
     old_.clear();
     r.ok = left.empty();
     r.text = std::to_string(r.applied) + " words restored" + (left.empty() ? "" : "; left as the game set them: " + left);
+    return r;
+}
+
+Result Takeover::Arm(bool mode_ok, uint64_t eboot, uint64_t sp, const CodeAccess& code, const CodeAccess& data) {
+    Result r;
+    if (Armed()) {
+        r.ok = true;
+        r.text = "already armed";
+        return r;
+    }
+    if (!mode_ok) {
+        r.text = "refused: the online mode object is not there (vptr)";
+        return r;
+    }
+    const Result p = patches_.Apply(eboot, code);
+    if (!p.ok) {
+        r.text = "patches " + p.text;
+        return r;
+    }
+    const Result w = words_.Arm(sp, data);
+    if (!w.ok) {
+        const Result back = patches_.Revert(eboot, code);
+        r.text = "share pad " + w.text + "; patches taken back (" + back.text + ")";
+        return r;
+    }
+    r.ok = true;
+    r.applied = p.applied + w.applied;
+    r.text = "patches " + p.text + "; share pad " + w.text;
+    return r;
+}
+
+Result Takeover::Disarm(uint64_t eboot, uint64_t sp_now, const CodeAccess& code, const CodeAccess& data) {
+    const Result w = words_.Disarm(sp_now, data);
+    const Result p = patches_.Revert(eboot, code);
+    Result r;
+    r.ok = w.ok && p.ok;
+    r.applied = w.applied + p.applied;
+    r.text = "patches " + p.text + "; share pad " + w.text;
     return r;
 }
 

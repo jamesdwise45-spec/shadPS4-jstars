@@ -816,6 +816,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/glue/autostart_glue.h
             src/jstars/net/glue/match_glue.cpp
             src/jstars/net/glue/match_glue.h
+            src/jstars/net/glue/native_glue.cpp
+            src/jstars/net/glue/native_glue.h
             src/jstars/net/handshake.cpp
             src/jstars/net/handshake.h
             src/jstars/net/host_effects.cpp

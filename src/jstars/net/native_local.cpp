@@ -123,7 +123,6 @@ bool PreservingWrite(const RangeSet& set, const ReadFn& read, const WriteFn& wri
 }
 
 bool Store::Save(int32_t frame, const RangeSet& set, const ReadFn& read) {
-    DropAfter(frame - 1);
     Saved s;
     s.frame = frame;
     s.bytes.resize(size_t(set.Bytes(Mode::SaveLocal)));
@@ -135,6 +134,7 @@ bool Store::Save(int32_t frame, const RangeSet& set, const ReadFn& read) {
             return false;
         at += size_t(r.size);
     }
+    DropAfter(frame - 1); // only once the copy succeeded
     frames_.push_back(std::move(s));
     return true;
 }

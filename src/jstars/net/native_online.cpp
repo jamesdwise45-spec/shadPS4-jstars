@@ -50,16 +50,11 @@ uint32_t DirBits(float x, float y, uint32_t up) {
 void Put32(uint8_t* p, uint32_t v) {
     std::memcpy(p, &v, 4); // little-endian guest
 }
-uint32_t Get32(const uint8_t* p) {
-    uint32_t v = 0;
-    std::memcpy(&v, p, 4);
-    return v;
-}
 
 } // namespace
 
 bool SettingOn(const char* v) {
-    return v != nullptr && v[0] == '1';
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 bool Enabled() {
@@ -117,6 +112,80 @@ CommandTable DefaultCommandTable() {
     return t;
 }
 
+Netcore::Input8 SenderInput(Netcore::Input8 in, uint32_t camera_options) {
+    if (camera_options & 1u)
+        in.rx = uint8_t(255 - in.rx);
+    if (camera_options & 2u)
+        in.ry = uint8_t(255 - in.ry);
+    return in;
+}
+
+std::vector<Controller> FindControllers(const GuestMem& mem, uint64_t eboot) {
+    std::vector<Controller> out;
+    if (!mem.read || eboot == 0)
+        return out;
+    const auto q = [&](uint64_t a) {
+        uint64_t v = 0;
+        return a != 0 && mem.read(a, &v, sizeof v) ? v : 0;
+    };
+    const uint64_t battle = q(eboot + NativeAddr::kBattle);
+    if (battle == 0)
+        return out;
+    for (uint32_t k = 0; k < NativeAddr::kFighterRootCount; ++k) {
+        const uint64_t root = q(battle + NativeAddr::kFighterRoots + 8ull * k);
+        if (root == 0)
+            continue;
+        for (uint32_t off = NativeAddr::kRootScanLo; off <= NativeAddr::kRootScanHi; off += 8) {
+            const uint64_t comp = q(root + off);
+            if (comp == 0)
+                continue;
+            const uint64_t vt = q(comp);
+            if (vt != eboot + NativeAddr::kInputVptrA && vt != eboot + NativeAddr::kInputVptrB)
+                continue;
+            Controller c;
+            c.ctrl = comp + NativeAddr::kCtrl;
+            mem.read(c.ctrl + NativeAddr::kCtrlPlayer, &c.player, 4);
+            mem.read(c.ctrl + NativeAddr::kCtrlSource, &c.source, 4);
+            mem.read(c.ctrl + NativeAddr::kCtrlCamera, &c.camera, 4);
+            bool dup = false;
+            for (const auto& o : out)
+                dup = dup || o.ctrl == c.ctrl;
+            if (!dup)
+                out.push_back(c);
+            break;
+        }
+    }
+    return out;
+}
+
+bool SourcesOk(const PlayerTable& t, const std::vector<Controller>& cs, std::string* why) {
+    for (int i = 0; i < kPlayers; ++i) {
+        if (t.net[size_t(i)] < 0)
+            continue;
+        const Controller* c = nullptr;
+        for (const auto& x : cs)
+            if (x.player == i)
+                c = &x;
+        if (c == nullptr) {
+            *why = "human fighter " + std::to_string(i) + " has no controller found";
+            return false;
+        }
+        if (c->source != NativeAddr::kSourceOnline) {
+            *why = "human fighter " + std::to_string(i) + " is on source type " + std::to_string(c->source) +
+                   " (want 2, online records)";
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t MyCamera(const std::vector<Controller>& cs, int me) {
+    for (const auto& c : cs)
+        if (c.player == me)
+            return c.camera;
+    return 0;
+}
+
 RecordLayout DefaultLayout() {
     RecordLayout l;
     l.stride = NativeAddr::kSlotStride;
@@ -143,11 +212,11 @@ uint32_t Command(const CommandTable& t, uint32_t game_bits) {
     return c;
 }
 
-bool EncodeRecord(const RecordLayout& l, const CommandTable& t, const Netcore::Input8& in, uint8_t* rec) {
+bool EncodeRecord(const RecordLayout& l, const CommandTable& t, const Netcore::Input8& in, uint32_t old_prev,
+                  uint8_t* rec) {
     if (!t.known)
         return false;
     const uint32_t cur = Command(t, GameButtons(in));
-    const uint32_t old_prev = l.prev >= 0 ? Get32(rec + l.prev) : 0;
     if (l.buttons >= 0)
         Put32(rec + l.buttons, cur);
     if (l.sticks >= 0) {
@@ -156,16 +225,12 @@ bool EncodeRecord(const RecordLayout& l, const CommandTable& t, const Netcore::I
         rec[l.sticks + 0] = QuantiseAxis(x);
         rec[l.sticks + 1] = QuantiseAxis(-y);
         StickAxes(in.rx, in.ry, &x, &y);
-        if (t.invert_rx)
-            x = -x;
-        if (t.invert_ry)
-            y = -y;
         rec[l.sticks + 2] = QuantiseAxis(x);
         rec[l.sticks + 3] = QuantiseAxis(-y);
     }
     if (l.flags >= 0)
         Put32(rec + l.flags, l.flags_value);
-    // The game's pad take after a successful pop: [rec+0xC] = cur; [rec+0x10] = cur & ~old [rec+0xC].
+    // The game's pad take after a successful pop: [rec+0xC] = cur; [rec+0x10] = cur & ~(the previous take's cur).
     if (l.pressed >= 0)
         Put32(rec + l.pressed, cur & ~old_prev);
     if (l.prev >= 0)
@@ -247,15 +312,35 @@ bool Active(const Netcore::Input8& in) {
     return x != 0 || y != 0;
 }
 
-void SlotBufferSink::OnFrame(Netcore::Frame, const Netcore::InputFrame& in) {
+void SlotBufferSink::OnFrame(Netcore::Frame frame, const Netcore::InputFrame& in) {
     ++stats_.frames;
+    const bool first_run = newest_ == Netcore::kNoFrame || frame > newest_;
+    if (first_run) {
+        ++stats_.first_runs;
+        newest_ = frame;
+    }
+    // the edge base: this player's input of frame - 1 as it last ran (a re-run after a rewind replays frame - 1 first,
+    // so a corrected input replaces the mispredicted one); none known (the first frame) = no button held
+    const size_t prev_k = size_t(uint32_t(frame - 1) % kRing);
+    const bool have_prev = frame >= 1 && ring_frame_[prev_k] == frame - 1;
+    const Netcore::InputFrame prev_in = have_prev ? ring_in_[prev_k] : Netcore::InputFrame{};
+    const size_t k = size_t(uint32_t(frame) % kRing);
+    ring_frame_[k] = frame;
+    ring_in_[k] = in;
     if (cfg_.base == 0 || !map_.ok || !mem_.read || !mem_.write)
         return;
+    if (cfg_.mode_obj != 0) {
+        uint64_t vt = 0;
+        if (!mem_.read(cfg_.mode_obj, &vt, sizeof vt) || vt != cfg_.mode_vptr) {
+            ++stats_.stale_mode;
+            return;
+        }
+    }
     const uint32_t stride = cfg_.layout.stride;
     uint8_t rec[64];
     if (stride == 0 || stride > sizeof rec)
         return;
-    const bool local_active = local_player_ >= 0 && local_player_ < Netcore::kMaxPlayers &&
+    const bool local_active = first_run && local_player_ >= 0 && local_player_ < Netcore::kMaxPlayers &&
                               Active(in[size_t(local_player_)]);
     if (local_active)
         ++stats_.local_active;
@@ -263,12 +348,14 @@ void SlotBufferSink::OnFrame(Netcore::Frame, const Netcore::InputFrame& in) {
         const int s = map_.slot_of_player[size_t(p)];
         if (s < 0 || s >= kSlots || uint32_t(s) >= cfg_.count)
             continue;
+        const CommandTable& t = cfg_.tables[size_t(s)];
         const uint64_t a = cfg_.base + uint64_t(s) * stride;
         if (!mem_.read(a, rec, stride)) {
             ++stats_.failed;
             continue;
         }
-        if (!EncodeRecord(cfg_.layout, cfg_.tables[size_t(s)], in[size_t(p)], rec)) {
+        const uint32_t prev = have_prev && t.known ? Command(t, GameButtons(prev_in[size_t(p)])) : 0;
+        if (!EncodeRecord(cfg_.layout, t, in[size_t(p)], prev, rec)) {
             ++stats_.no_table;
             continue;
         }
@@ -277,7 +364,7 @@ void SlotBufferSink::OnFrame(Netcore::Frame, const Netcore::InputFrame& in) {
             continue;
         }
         ++stats_.writes;
-        if (p == local_player_ && local_active && s < kSlots)
+        if (p == local_player_ && local_active)
             ++stats_.local_to_slot[size_t(s)];
     }
 }
@@ -315,12 +402,11 @@ OwnVerdict CheckOwnership(const OwnFacts& f) {
             ++holders;
         }
     }
-    const bool view_known = f.view >= 0;
-    const int drawn = view_known ? f.view : f.me;
     uint64_t elsewhere = 0;
     for (int s = 0; s < kSlots; ++s)
         if (s != v.slot)
             elsewhere += f.local_to_slot[size_t(s)];
+    // Swaps are checked before unknowns: a proven swap is reported even while another fact is still missing.
     if (!lp_ok || !f.map.ok) {
         v.own = Own::Unknown;
         why = f.map.ok ? "no local player" : "no slot map: " + f.map.why;
@@ -333,20 +419,37 @@ OwnVerdict CheckOwnership(const OwnFacts& f) {
     } else if (v.fighter != f.me) {
         v.own = Own::Swapped;
         why = "the pad's slot drives fighter " + std::to_string(v.fighter) + ", not me";
-    } else if (drawn != f.me) {
+    } else if (f.my_member >= 0 && f.table.member[size_t(f.me)] != f.my_member) {
         v.own = Own::Swapped;
-        why = "the drawn view is fighter " + std::to_string(drawn) + ", not me";
+        why = "me (fighter " + std::to_string(f.me) + ") is member " + std::to_string(f.table.member[size_t(f.me)]) +
+              ", this PC is member " + std::to_string(f.my_member);
+    } else if (f.me_net_now >= 0 && f.me_net_now != v.slot) {
+        v.own = Own::Swapped;
+        why = "me's controller now reads slot " + std::to_string(f.me_net_now);
+    } else if (f.view >= 0 && f.view != f.me) {
+        v.own = Own::Swapped;
+        why = "the drawn view is fighter " + std::to_string(f.view) + ", not me";
     } else if (elsewhere != 0) {
         v.own = Own::Swapped;
         why = std::to_string(elsewhere) + " local inputs went to another slot";
+    } else if (f.me_source >= 0 && f.me_source != 2) {
+        v.own = Own::Swapped;
+        why = "me's controller is on source type " + std::to_string(f.me_source) + ", not the online records";
+    } else if (f.me_source < 0) {
+        v.own = Own::Unknown;
+        why = "me's controller not found";
+    } else if (f.view < 0) {
+        v.own = Own::Unknown;
+        why = "slot and controller ok; the drawn-view address is not known yet";
     } else {
         v.own = Own::Ok;
         why = f.local_active == 0 ? "no local input yet" : std::to_string(f.local_active) + " local inputs, all there";
     }
     v.line = "ownership: pad 1 -> player " + std::to_string(f.local_player + 1) + " -> slot " +
              std::to_string(v.slot) + " -> fighter " + std::to_string(v.fighter) + " (me " + std::to_string(f.me) +
-             ", view " + (view_known ? std::to_string(f.view) : std::string("= me, view address not found yet")) +
-             "): " + ToString(v.own) + " (" + why + ")";
+             ", me's controller source " + std::to_string(f.me_source) + ", view " +
+             (f.view >= 0 ? std::to_string(f.view) : std::string("unknown")) + "): " + ToString(v.own) + " (" + why +
+             ")";
     return v;
 }
 

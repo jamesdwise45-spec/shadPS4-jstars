@@ -20,9 +20,13 @@
 //    own room member's fighter, which the ownership check proves (4).
 // 2. Per-PC state: native_local.h.
 // 3. The game's online netcode: native_patch.h.
-// 4. Ownership: this PC's pad 1 -> session player L -> slot S -> the fighter with net slot S must be `me`, and `me`
-//    must be the fighter whose view is drawn; plus the inputs actually written: every non-neutral local input went
-//    to slot S. One log line per online battle (CheckOwnership).
+// 4. Ownership: this PC's pad 1 -> session player L -> slot S -> the fighter with net slot S must be `me`; `me` must be
+//    this PC's room member, its controller must read the online records (source 2) from slot S as re-read at check
+//    time, and `me` must be the fighter whose view is drawn; every non-neutral local input went to slot S. A proven
+//    swap is reported even while another fact is missing; a missing fact (the drawn-view address today) gives
+//    "unknown", never "ok". Logged at the battle start, every 900 frames (4 times) and at the end (CheckOwnership).
+// The takeover (glue) arms only when every human fighter reads the online records (SourcesOk), the mode object is the
+// online one, the slot map, record base and command table are known, and every patch is confirmed.
 // Ported in part from the owner's earlier project (jsp_net_native_fight: the record layout with previous / newly
 // pressed words, the per-slot take, the swapped-control check), rewritten for the PS4 eboot.
 #pragma once
@@ -31,6 +35,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "jstars/netcore/types.h"
 
@@ -71,22 +76,25 @@ RecordLayout DefaultLayout();
 
 /// One fighter's command conversion (0x85300 / 0x85ac0): action bit i is set when mask[i] != 0 and the game bits hold
 /// every bit of it; 0x100000 is also set while a left-stick direction (0xF000) is held. Sticks: q(lx), q(-ly),
-/// q(rx'), q(-ry') with rx' / ry' negated by the owning player's camera invert options. Both PCs read the same table
-/// and options from guest memory (the same save), so both write identical records.
+/// q(rx), q(-ry): the camera invert is the sender's (SenderInput), so both PCs write identical records.
 inline constexpr int kActions = 29;
 struct CommandTable {
     bool known = false; // false: no record is written for this slot (refused, counted)
     std::array<uint32_t, kActions> mask{};
-    bool invert_rx = false, invert_ry = false;
 };
+/// This PC's input as sent: rx / ry negated (byte 255 - b) per this PC's own camera options (camera bit 0 rx, bit 1
+/// ry), as the game's online sender does. The value sent, recorded and replayed is the post-invert one.
+Netcore::Input8 SenderInput(Netcore::Input8 in, uint32_t camera_options);
 /// The defaults the game writes (native_addresses.h kDefaultCommandMasks), known.
 CommandTable DefaultCommandTable();
 uint32_t Command(const CommandTable& t, uint32_t game_bits);
 
-/// Fills `rec` (layout.stride bytes, already holding the guest's current record) for input `in`: the previous-command
-/// word read from `rec` becomes the edge base, as the game's own pad take does. False (rec untouched) without a known
-/// table.
-bool EncodeRecord(const RecordLayout& layout, const CommandTable& table, const Netcore::Input8& in, uint8_t* rec);
+/// Fills `rec` (layout.stride bytes) for input `in`: command, sticks, flags, previous = `prev_command` (the command of
+/// the same player's input of the previous frame, from netcore's history, never from guest memory: a rewind cannot
+/// leave a stale edge base) and newly pressed = cur & ~prev, as the game's own pad take makes them. False (rec
+/// untouched) without a known table.
+bool EncodeRecord(const RecordLayout& layout, const CommandTable& table, const Netcore::Input8& in,
+                  uint32_t prev_command, uint8_t* rec);
 
 // ---- slots ---------------------------------------------------------------------------------------------------------
 
@@ -138,6 +146,9 @@ struct GuestMem {
 
 struct SlotBufferConfig {
     uint64_t base = 0; // record 0 (resolved); 0 = not known: only the pad 1 read is served
+    // Re-checked before every record write: the qword at mode_obj must still be mode_vptr (the online mode object the
+    // base came from; a freed or replaced object is never written). 0 = no check.
+    uint64_t mode_obj = 0, mode_vptr = 0;
     uint32_t count = 4;
     RecordLayout layout;
     std::array<CommandTable, kSlots> tables{}; // per slot: the fighter on it
@@ -155,7 +166,7 @@ public:
     bool PadRead(int read_player, const Netcore::InputFrame& in, Netcore::Input8* out) const override;
 
     struct Stats {
-        uint64_t frames = 0, writes = 0, failed = 0, no_table = 0;
+        uint64_t frames = 0, writes = 0, failed = 0, no_table = 0, stale_mode = 0, first_runs = 0;
         std::array<uint64_t, kSlots> local_to_slot{}; // frames whose non-neutral local input went to each slot
         uint64_t local_active = 0;                    // frames with a non-neutral local input
     };
@@ -174,17 +185,41 @@ private:
     int num_players_ = 2;
     SlotMap map_;
     Stats stats_;
+    // the inputs each recent frame last ran with (re-runs overwrite): the edge base of the next frame
+    static constexpr size_t kRing = 64;
+    std::array<Netcore::Frame, kRing> ring_frame_{};
+    std::array<Netcore::InputFrame, kRing> ring_in_{};
+    Netcore::Frame newest_ = Netcore::kNoFrame;
 };
 
 /// A non-neutral input (any button, or a stick outside the game's deadzone).
 bool Active(const Netcore::Input8& in);
+
+// ---- fighter controllers ------------------------------------------------------------------------------------------
+
+struct Controller {
+    uint64_t ctrl = 0;    // component + 0x200
+    int32_t player = -1;  // battle player index (ctrl+0x10)
+    int32_t source = 0;   // 1 pad, 2 online records, 3 CPU, 4 replay (ctrl+0x14)
+    uint32_t camera = 0;  // ctrl+0x37c
+};
+/// The fighter controllers (native_addresses.h): reads through `mem.read`, eboot base `eboot`.
+std::vector<Controller> FindControllers(const GuestMem& mem, uint64_t eboot);
+/// Native online needs every human fighter (net slot >= 0) on source type 2 (online records): a human still on its
+/// pad (type 1) would read this PC's own pad on both PCs (desync). False with *why.
+bool SourcesOk(const PlayerTable& t, const std::vector<Controller>& c, std::string* why);
+/// The camera options of `me`'s controller (0 when not found).
+uint32_t MyCamera(const std::vector<Controller>& c, int me);
 
 // ---- ownership -----------------------------------------------------------------------------------------------------
 
 struct OwnFacts {
     int local_player = -1; // this PC's session player (pad 1 sends it)
     int me = -1;           // guest `me`
-    int view = -1;         // the fighter whose view is drawn; -1 = address unknown (then `me` is taken as drawn)
+    int view = -1;         // the fighter whose view is drawn; -1 = address unknown (verdict Unknown, never "ok")
+    int me_source = -1;    // source type of me's controller (ctrl+0x14; 2 = reads the online records), -1 = not found
+    int me_net_now = -1;   // me's net slot re-read from the player table at check time (what its controller reads)
+    int my_member = -1;    // this PC's room member id (Route B': host 1, joiner 2), -1 = unknown: me's member must be it
     PlayerTable table;
     SlotMap map;
     std::array<uint64_t, kSlots> local_to_slot{}; // SlotBufferSink::Stats

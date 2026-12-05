@@ -17,7 +17,7 @@ namespace JStars::Net::NativeAddr {
 
 /// Bumped whenever anything below changes; part of the handshake config text ("native=<version>"), so two PCs with
 /// different tables never link.
-inline constexpr uint32_t kTableVersion = 2;
+inline constexpr uint32_t kTableVersion = 3;
 
 // ---- battle globals ------------------------------------------------------------------------------------------------
 // G = *(eboot+0x7e4fe8). G+4: battle kind (1 Free Battle, 2 Online Battle).
@@ -49,9 +49,12 @@ inline constexpr uint32_t kSlotStride = 20, kSlotCount = 4;
 // Command (0x85300 offline, 0x85ac0 online sender): 29 u32 masks, bit i set when mask_i != 0 and (game & mask_i) ==
 // mask_i; bit 20 (0x100000) also while game & 0xF000. The online sender reads the global table at eboot+0x80935c
 // (bss, filled at boot; the fighter's ctrl+0x2f8..0x368 copy holds the same defaults): read live, logged.
-// Sticks: q(lx), q(-ly), q(rx'), q(-ry') of the deadzoned floats, rx' / ry' negated per the OWNING player's camera
-// invert option (ctrl+0x37c bit 0 rx, bit 1 ry; player options 0x274380; the address per player is TBD: not inverted
-// until then, the same on both PCs). q = 0x34350: clamp [-1, 1], (u8)trunc((f + 1) / (2 / 255)); neutral 127.
+// Sticks: q(lx), q(-ly), q(rx'), q(-ry') of the deadzoned floats; q = 0x34350: clamp [-1, 1],
+// (u8)trunc((f + 1) / (2 / 255)); neutral 127. rx' / ry' = rx / ry negated by the SENDER's own camera invert options,
+// as the game's online sender 0x85ac0 does: this PC inverts its own pad before netcore sends it (the input sent,
+// recorded and replayed is the post-invert value), so every PC writes identical records without any per-player
+// option. This PC's options: ctrl(me)+0x37c (bit 0 rx, bit 1 ry), which in online mode only me's controller gets
+// (from the player-options object 0x3b770(me), vcalls +0xd8 / +0xe0).
 // The fighter controller 0x84ff3 forces bytes 4..5 neutral itself while bit 0x100000 is clear.
 inline constexpr const char* kCommandTable = "eboot+0x80935c";
 inline constexpr uint32_t kCommandMasks = 29;
@@ -63,6 +66,16 @@ inline constexpr int kRecButtons = 0x00, kRecSticks = 0x04, kRecFlags = 0x08, kR
 inline constexpr bool kRecFlagsKnown = true;
 inline constexpr uint32_t kRecFlagsValue = 0;
 
+// ---- fighter controllers (logging, the source-type gate, the camera options) ----------------------------------------
+// battle = *(eboot+0x7e5bb8); fighter root k (0..8) = *(battle+0xd0+8*k); in each root one qword of +0x60..+0x118
+// points to the input component (vptr eboot+0x7b1e20 or +0x7b1e30); ctrl = component+0x200: +0x10 battle player
+// index, +0x14 source type (1 pad, 2 online records, 3 CPU, 4 replay), +0x37c camera options (per-PC online).
+inline constexpr uint64_t kBattle = 0x7e5bb8;
+inline constexpr uint32_t kFighterRoots = 0xd0, kFighterRootCount = 9, kRootScanLo = 0x60, kRootScanHi = 0x118;
+inline constexpr uint64_t kInputVptrA = 0x7b1e20, kInputVptrB = 0x7b1e30;
+inline constexpr uint32_t kCtrl = 0x200, kCtrlPlayer = 0x10, kCtrlSource = 0x14, kCtrlCamera = 0x37c;
+inline constexpr int32_t kSourceOnline = 2;
+
 // ---- per-PC state (restored on rewind as this PC's own value, never hashed or compared across PCs) -----------------
 // G+0x48150 / +0x48154: the viewers (offline: v1, v2; online: 0x3c370 returns me, -1), G+0x48158: me. One range.
 inline constexpr const char* kViewWords = "eboot+0x7e4fe8->0x48150";
@@ -72,6 +85,7 @@ inline constexpr uint32_t kViewWordsSize = 12;
 // +0x7fc handshake done. Kept live (never rewound).
 inline constexpr const char* kSharePad = "eboot+0x808ee8->0x3bc18->0x0"; // = SP
 inline constexpr uint32_t kSharePadWords = 0x7ec, kSharePadWordsSize = 0x14;
+// ctrl+0x37c of every fighter controller (above): per-PC in online mode (save-local).
 // Camera / view and HUD (the 16 callers of 0x3c370, camera code 0x4a700, render caches): TBD from run B2 (the "me
 // diff"); add them to native_glue.cpp LocalItems().
 
@@ -101,25 +115,36 @@ inline constexpr uint64_t kPadTake = 0xab780;
 // dropped while armed, the others kept. Not a byte patch (it needs the code): TBD, a filtering hook.
 inline constexpr uint64_t kErrorReport = 0x2c38c0;
 
-/// One guarded instruction patch: `expected` must read back at eboot+offset (all patches are checked before any is
-/// written; one mismatch refuses the whole table). `confirmed` = proven at run time by the address lane; an
-/// unconfirmed entry is never applied (logged as skipped), so a guess cannot reach the game.
+/// One guarded instruction patch: `expected` (check_size bytes, more than the write: a generic prologue alone is a weak
+/// version guard) must read back at eboot+offset; all patches are checked before any is written; one mismatch refuses
+/// the whole table. `size` bytes of `repl` are written over the start. `confirmed` = proven at run time by the address
+/// lane; an unconfirmed entry refuses the whole takeover (unless allowed for a test run), so a guess cannot reach the
+/// game.
 struct PatchDef {
     const char* name;
-    uint64_t offset; // eboot-relative
-    uint8_t size;    // bytes of expected / repl used (<= 16), whole instructions only
+    uint64_t offset;    // eboot-relative
+    uint8_t size;       // bytes of repl written (<= 8: one aligned 8-byte store), whole instructions only
+    uint8_t check_size; // bytes of expected compared (>= size, <= 16)
     uint8_t expected[16];
     uint8_t repl[16];
     bool confirmed;
     const char* note;
 };
-// Expected bytes read from the v1.02 eboot. Main thread only: the battle mode's update runs on it, and the glue writes
-// at a frame boundary on that thread.
+// Expected bytes read from the v1.02 eboot. 0xab780 is 16-aligned, so the 6-byte write goes out as one 8-byte store.
 inline constexpr PatchDef kPatches[] = {
-    {"pad take", kPadTake, 6, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50}, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3}, false,
-     "0xab780 (mode vtable slot 4): push rbp; mov rbp,rsp; push rbx; push rax -> mov eax,1; ret (records come "
-     "from the sink)"},
+    {"pad take", kPadTake, 6, 16,
+     {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89, 0xfb, 0xe8, 0x02, 0x80, 0x02, 0x00, 0x48, 0x89},
+     {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3}, false,
+     "0xab780 (mode vtable slot 4): push rbp; mov rbp,rsp; push rbx; push rax; mov rbx,rdi; call ... -> mov eax,1; ret "
+     "(records come from the sink)"},
 };
+
+/// The online mode object's vtable (ctor 0xab070): checked before arming, before every record write and before the
+/// share pad words are written back.
+inline constexpr uint64_t kOnlineModeVptr = 0x7b8070;
+/// The mode object itself (the record base minus 0x168): same chain without the last offset.
+inline constexpr const char* kModeObject = "eboot+0x7e6f40->0x0->0x90->0x40->0x0";
+inline constexpr uint32_t kModeRecords = 0x168;
 
 /// Online battle scene: G+4 == kBattleKindOnline AND the scene manager's key reads 0 (the battle scene, no_pause.h).
 
