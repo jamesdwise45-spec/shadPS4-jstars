@@ -226,6 +226,23 @@ void AddWritableMappings(RegionLoad& rl) {
             continue;
         }
         u64 kept = 0, readable = 0;
+        // Hang diag: thread stacks that sit inside an ordinary (heap) mapping are left out of the
+        // fight state; name them (a dead thread's stack the game reused as heap would be a hole).
+        for (const SR::Range& st : stacks) {
+            if (st.end > r.start && st.start < r.end) {
+                std::string who = "?";
+                auto* ts = Libraries::Kernel::ThrState::Instance();
+                std::scoped_lock lk{ts->thread_list_lock};
+                for (const Libraries::Kernel::Pthread* t : ts->threads) {
+                    if (t != nullptr && reinterpret_cast<u64>(t->attr.stackaddr_attr) == st.start) {
+                        who = fmt::format("'{}'{}", t->GetName(),
+                                          t->state == Libraries::Kernel::PthreadState::Dead ? " DEAD" : "");
+                    }
+                }
+                LOG_INFO(Lib_Pad, "jstars {}: thread stack {:#x}-{:#x} ({}) inside mapping {}:{} left out", rl.tag,
+                         st.start, st.end, who, r.type, r.name);
+            }
+        }
         for (const SR::Range& p : SR::Subtract({r.start, r.end}, stacks)) {
             kept += p.end - p.start;
             for (const SR::Range& run : ReadableRuns(p.start, p.end)) {
