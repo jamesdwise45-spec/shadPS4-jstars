@@ -434,7 +434,7 @@ int main(int argc, char** argv) {
     {
         Settings st;
         st.game_dir = "D:\\Games\\CUSA01593";
-        Model m(st, ModelConfig{true, false, "tb1-test"});
+        Model m(st, ModelConfig{true, {}, {}, "tb1-test"});
         View v = m.BuildView();
         CHECK(v.page == Page::Main && v.rows.size() == kLabels.size(), "main page: %zu rows", v.rows.size());
         for (std::size_t i = 0; i < v.rows.size() && i < kLabels.size(); ++i) {
@@ -444,7 +444,7 @@ int main(int argc, char** argv) {
             for (const bool enh : {false, true}) {
                 Settings sm = st;
                 sm.mode = enh ? Mode::Mode::Enhanced : Mode::Mode::Base;
-                Model mm(sm, ModelConfig{true, false, "tb1-test"});
+                Model mm(sm, ModelConfig{true, {}, {}, "tb1-test"});
                 mm.Point(static_cast<int>(i));
                 const View dv = mm.BuildView();
                 std::vector<std::pair<const char*, L::Measure>> prose = {{"prose estimate", Prose}};
@@ -462,7 +462,7 @@ int main(int argc, char** argv) {
             }
         }
         {
-            Model mm(st, ModelConfig{true, false, "tb1-test"});
+            Model mm(st, ModelConfig{true, {}, {}, "tb1-test"});
             mm.Point(1);
             const std::string d = mm.BuildView().help;
             CHECK(d.find("Both players need the same mode") != std::string::npos, "mode row: both players, same mode");
@@ -506,7 +506,7 @@ int main(int argc, char** argv) {
                     CHECK(false, "%gx%g: row %zu has no mouse target", w, h, i);
                     continue;
                 }
-                Model mm(st, ModelConfig{true, false, "tb1-test"});
+                Model mm(st, ModelConfig{true, {}, {}, "tb1-test"});
                 mm.Point(row);
                 const View pv = mm.BuildView();
                 CHECK(row == static_cast<int>(i) && pv.rows[i].focused, "%gx%g: the mouse points at row %zu", w, h, i);
@@ -541,7 +541,7 @@ int main(int argc, char** argv) {
         }
         RESULT("mouse_clicks", "%d", clicks);
         // Left / Right change the mode on its row, and only there
-        Model mk(st, ModelConfig{true, false, "tb1-test"});
+        Model mk(st, ModelConfig{true, {}, {}, "tb1-test"});
         mk.Feed(Input::Down);
         const Mode::Mode before = mk.GetSettings().mode;
         CHECK(mk.BuildView().rows[1].toggle && mk.Feed(Input::Right) == Action::SaveSettings &&

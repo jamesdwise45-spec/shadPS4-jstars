@@ -115,6 +115,128 @@ int main(int argc, char** argv) {
     const fs::path work = argc > 1 ? fs::path(argv[argc - 1]) : fs::temp_directory_path() / "launcher_test";
     fs::create_directories(work);
 
+    // ---- display settings: the Display and Resolution rows over the emulator's own window keys ----
+    {
+        namespace D = JStars::Launcher::Display;
+        using D::Config;
+        using D::Size;
+        // the mapping, each way
+        const Config def{};
+        CHECK(!def.full_screen && def.full_screen_mode == "Windowed" && def.width == 1280 && def.height == 720,
+              "display: emulator defaults");
+        CHECK(D::ModeOf(def) == D::Mode::Windowed, "display: default is windowed");
+        CHECK(D::ModeOf(Config{true, "Windowed", 1280, 720}) == D::Mode::Borderless,
+              "display: the old On row (full screen, mode Windowed) reads as borderless, as the game shows it");
+        CHECK(D::ModeOf(Config{true, "Fullscreen", 1280, 720}) == D::Mode::Fullscreen, "display: exclusive");
+        CHECK(D::ModeOf(Config{true, "Fullscreen (Borderless)", 1280, 720}) == D::Mode::Borderless,
+              "display: borderless");
+        CHECK(D::ModeOf(Config{false, "Fullscreen", 1280, 720}) == D::Mode::Windowed, "display: off = windowed");
+        const struct {
+            D::Mode mode;
+            bool full;
+            const char* key;
+            const char* name;
+        } want[] = {{D::Mode::Windowed, false, "Windowed", "Windowed"},
+                    {D::Mode::Fullscreen, true, "Fullscreen", "Full screen"},
+                    {D::Mode::Borderless, true, "Fullscreen (Borderless)", "Borderless full screen"}};
+        for (const auto& w : want) {
+            Config c{true, "junk", 1600, 900};
+            D::SetMode(c, w.mode);
+            CHECK(c.full_screen == w.full && c.full_screen_mode == w.key && c.width == 1600 && c.height == 900,
+                  "display: SetMode writes the expected keys, size kept");
+            CHECK(D::ModeOf(c) == w.mode && std::string(D::ModeName(w.mode)) == w.name, "display: round trip");
+        }
+        CHECK(D::NextMode(D::Mode::Windowed, 0) == D::Mode::Fullscreen &&
+                  D::NextMode(D::Mode::Fullscreen, 1) == D::Mode::Borderless &&
+                  D::NextMode(D::Mode::Borderless, 1) == D::Mode::Windowed &&
+                  D::NextMode(D::Mode::Windowed, -1) == D::Mode::Borderless,
+              "display: cycles both ways");
+
+        // sizes that fit the screen
+        const Size s1080{1920, 1080};
+        auto ch = D::SizeChoices(s1080, Size{1280, 720});
+        CHECK(ch.size() == 3 && ch[0] == (Size{1280, 720}) && ch[1] == (Size{1600, 900}) &&
+                  ch[2] == (Size{1920, 1080}),
+              "display: a 1080p screen offers 720p, 900p, 1080p");
+        CHECK(D::SizeChoices(Size{3840, 2160}, Size{1280, 720}).size() == 5, "display: a 4K screen offers all five");
+        CHECK(D::SizeChoices(Size{}, Size{1280, 720}).size() == 5, "display: unknown screen offers all five");
+        ch = D::SizeChoices(s1080, Size{1366, 768});
+        CHECK(ch.size() == 4 && ch[1] == (Size{1366, 768}), "display: a size set elsewhere stays in the list");
+        CHECK(D::SizeChoices(Size{1920, 1200}, Size{1280, 720}).size() == 3, "display: 16:10 screen fits 1080p");
+        CHECK(D::NextSize(s1080, Size{1920, 1080}, 1) == (Size{1280, 720}) &&
+                  D::NextSize(s1080, Size{1280, 720}, -1) == (Size{1920, 1080}) &&
+                  D::NextSize(s1080, Size{1280, 720}, 0) == (Size{1600, 900}),
+              "display: sizes cycle both ways");
+        CHECK(D::SizeText(Size{1920, 1080}, s1080) == "1920 x 1080 (your screen)" &&
+                  D::SizeText(Size{1280, 720}, s1080) == "1280 x 720",
+              "display: the screen's own size is marked");
+        CHECK(D::ShownSize(Config{true, "Fullscreen (Borderless)", 1280, 720}, s1080) == s1080 &&
+                  D::ShownSize(Config{true, "Fullscreen", 1280, 720}, s1080) == (Size{1280, 720}),
+              "display: borderless shows the screen size");
+
+        // the rows: nothing changes unless the player changes it
+        Settings st;
+        st.game_dir = "D:\\g";
+        ModelConfig mc;
+        mc.screen = s1080;
+        Model m(st, mc);
+        CHECK(m.GetDisplay() == Config{}, "display: default model leaves the config as it is");
+        m.Feed(Input::Down);
+        m.Feed(Input::Down);
+        m.Feed(Input::Down);
+        m.Feed(Input::Confirm); // Settings
+        View v = m.BuildView();
+        CHECK(v.page == Page::Settings, "display: settings page");
+        CHECK(RowValue(v, RowId::Display) == "Windowed" && RowValue(v, RowId::Resolution) == "1280 x 720",
+              "display: rows show the config");
+        for (int i = 0; i < 6; ++i) {
+            m.Feed(Input::Down);
+            m.Feed(Input::Up);
+        }
+        m.Feed(Input::Back);
+        CHECK(m.GetDisplay() == Config{}, "display: walking past the rows changes nothing");
+        m.Feed(Input::Confirm); // Settings again (focus restored on the Settings row)
+        m.Feed(Input::Down);    // Display
+        CHECK(Focused(m.BuildView()) == RowId::Display, "display: focus");
+        m.Feed(Input::Down); // Resolution
+        CHECK(m.Feed(Input::Right) == Action::SaveDisplay && m.GetDisplay().width == 1600 &&
+                  m.GetDisplay().height == 900 && !m.GetDisplay().full_screen,
+              "display: Right picks 1600 x 900, still windowed");
+        CHECK(m.Feed(Input::Right) == Action::SaveDisplay &&
+                  RowValue(m.BuildView(), RowId::Resolution) == "1920 x 1080 (your screen)",
+              "display: 1080p marked");
+        m.Feed(Input::Up); // Display
+        CHECK(m.Feed(Input::Right) == Action::SaveDisplay &&
+                  m.GetDisplay() == (Config{true, "Fullscreen", 1920, 1080}),
+              "display: full screen at 1920 x 1080");
+        CHECK(m.Feed(Input::Right) == Action::SaveDisplay &&
+                  m.GetDisplay() == (Config{true, "Fullscreen (Borderless)", 1920, 1080}),
+              "display: borderless");
+        m.Feed(Input::Down); // Resolution, fixed in borderless
+        v = m.BuildView();
+        bool greyed = false, toggle = true;
+        for (const auto& r : v.rows) {
+            if (r.id == RowId::Resolution) {
+                greyed = !r.enabled;
+                toggle = r.toggle;
+            }
+        }
+        CHECK(Focused(v) == RowId::Resolution && greyed && !toggle, "display: resolution greyed in borderless");
+        CHECK(m.Feed(Input::Right) == Action::None && m.Feed(Input::Confirm) == Action::None &&
+                  m.GetDisplay().width == 1920,
+              "display: resolution fixed in borderless");
+        m.Feed(Input::Up);
+        CHECK(m.Feed(Input::Right) == Action::SaveDisplay &&
+                  m.GetDisplay() == (Config{false, "Windowed", 1920, 1080}),
+              "display: back to windowed, size kept");
+        // a config this code did not write is kept until the player changes it
+        ModelConfig odd;
+        odd.screen = s1080;
+        odd.display = Config{true, "Windowed", 1366, 768};
+        Model m2(st, odd);
+        CHECK(m2.GetDisplay() == odd.display, "display: an unusual config is not rewritten");
+    }
+
     // ---- the opening swallows the press that ends it (mashing Cross must not start the game) ----
     {
         namespace LL = JStars::Overlay::LauncherLayout;
@@ -306,7 +428,7 @@ int main(int argc, char** argv) {
         CHECK(F::WithBlockHint("", true).empty(), "empty stays empty");
 
         // the launcher page: Try anyway is the default (always allow, owner 2026-12-04), Back is one Right away
-        Model fm(Settings{}, ModelConfig{true, false, "tb1-test"});
+        Model fm(Settings{}, ModelConfig{true, {}, {}, "tb1-test"});
         fm.SetBusy("Starting");
         fm.FirewallBlocked();
         View fv = fm.BuildView();
@@ -323,7 +445,7 @@ int main(int argc, char** argv) {
         CHECK(fm.Feed(Input::Confirm) == Action::LinkAnyway, "Try anyway: Cross at once");
         // one firewall question for every first online action: before the first lobby match too (Action::LinkCheck)
         {
-            Model lm(Settings{}, ModelConfig{true, false, "tb1-test"});
+            Model lm(Settings{}, ModelConfig{true, {}, {}, "tb1-test"});
             CHECK(!lm.FirewallAskDue() && lm.AskFirewallBefore(Action::LinkCheck) == Action::LinkCheck,
                   "rule present: the lobby match goes straight to the fallback checks");
             lm.SetFirewallNeeded(true);
@@ -334,11 +456,11 @@ int main(int argc, char** argv) {
             CHECK(!lm.FirewallAskDue(), "asked once");
             CHECK(lm.Feed(Input::Confirm) == Action::AllowFirewall, "Allow: the one UAC prompt");
             CHECK(lm.FirewallDone(true) == Action::LinkCheck && !lm.FirewallAskDue(), "rule added: the match goes on");
-            Model ln(Settings{}, ModelConfig{true, false, "tb1-test"});
+            Model ln(Settings{}, ModelConfig{true, {}, {}, "tb1-test"});
             ln.SetFirewallNeeded(true);
             ln.AskFirewallBefore(Action::LinkCheck);
             CHECK(ln.Feed(Input::Back) == Action::LinkCheck, "Not now: the fallback checks (prompt / block message)");
-            Model lr(Settings{}, ModelConfig{true, false, "tb1-test"});
+            Model lr(Settings{}, ModelConfig{true, {}, {}, "tb1-test"});
             lr.SetFirewallNeeded(true);
             lr.AskFirewallBefore(Action::LinkCheck);
             lr.Feed(Input::Confirm);
@@ -375,7 +497,7 @@ int main(int argc, char** argv) {
             for (const bool on : {false, true}) {
                 Settings s2 = st;
                 s2.online = on;
-                Model m(s2, ModelConfig{available, false, available ? "tb1-test" : "tb0-x"});
+                Model m(s2, ModelConfig{available, {}, {}, available ? "tb1-test" : "tb0-x"});
                 View v = m.BuildView();
                 CHECK(RowIndex(v, RowId::Online) < 0 && RowIndex(v, RowId::OnlineLobby) < 0 &&
                           RowIndex(v, RowId::HostMatch) < 0 && RowIndex(v, RowId::JoinMatch) < 0,
@@ -401,11 +523,11 @@ int main(int argc, char** argv) {
             }
         }
         // a fresh install counts as online (launcher.json says off, or nothing); a setup-check build has none
-        Model m(st, ModelConfig{true, false, "tb1-test"});
+        Model m(st, ModelConfig{true, {}, {}, "tb1-test"});
         CHECK(m.GetSettings().online && m.GetDialog() == DialogKind::None, "fresh install: online, nothing asked");
         Settings on = st;
         on.online = true;
-        CHECK(!Model(on, ModelConfig{false, false, "tb0-x"}).GetSettings().online, "tb0: none");
+        CHECK(!Model(on, ModelConfig{false, {}, {}, "tb0-x"}).GetSettings().online, "tb0: none");
     }
 
     // ---- the game folder check ----------------------------------------------------------------
@@ -703,7 +825,7 @@ int main(int argc, char** argv) {
     // ---- the page model -----------------------------------------------------------------------
     {
         // first run: Welcome, choose the folder, a refused folder, then a good one
-        Model m(Settings{}, ModelConfig{true, false, "tb1-test"});
+        Model m(Settings{}, ModelConfig{true, {}, {}, "tb1-test"});
         View v = m.BuildView();
         CHECK(v.page == Page::Welcome && Focused(v) == RowId::ChooseFolder && !v.body.empty(), "welcome");
         CHECK(v.status == "tb1-test", "build label");
@@ -784,9 +906,13 @@ int main(int argc, char** argv) {
         CHECK(v.page == Page::Settings && Focused(v) == RowId::RecordPerf, "settings page");
         CHECK(m.Feed(Input::Confirm) == Action::SaveSettings && !m.GetSettings().record_perf, "perf off");
         m.Feed(Input::Down);
-        CHECK(m.Feed(Input::Confirm) == Action::ToggleFullscreen, "fullscreen");
-        m.SetFullscreen(true);
-        CHECK(RowValue(m.BuildView(), RowId::Fullscreen) == "On", "fullscreen shown");
+        CHECK(Focused(m.BuildView()) == RowId::Display && RowValue(m.BuildView(), RowId::Display) == "Windowed",
+              "display row");
+        CHECK(m.Feed(Input::Confirm) == Action::SaveDisplay && m.GetDisplay().full_screen, "display: full screen");
+        CHECK(RowValue(m.BuildView(), RowId::Display) == "Full screen", "full screen shown");
+        CHECK(m.Feed(Input::Left) == Action::SaveDisplay && !m.GetDisplay().full_screen, "Left: back to windowed");
+        m.Feed(Input::Down);
+        CHECK(Focused(m.BuildView()) == RowId::Resolution, "resolution row");
         m.Feed(Input::Down);
         CHECK(m.Feed(Input::Confirm) == Action::RebuildArt, "rebuild art");
         CHECK(m.Feed(Input::Back) == Action::None && m.GetPage() == Page::Main &&
@@ -844,7 +970,7 @@ int main(int argc, char** argv) {
         Settings on;
         on.game_dir = "D:\\g";
         on.online = true;
-        Model t0(on, ModelConfig{false, false, "tb0-x"});
+        Model t0(on, ModelConfig{false, {}, {}, "tb0-x"});
         CHECK(!t0.GetSettings().online, "tb0 forces online off");
         v = t0.BuildView();
         CHECK(v.rows.size() == 6 && RowIndex(v, RowId::Online) < 0, "tb0: the same six rows");

@@ -149,8 +149,22 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
         error = true;
     }
     if (!error) {
-        SDL_SetWindowFullscreenMode(
-            window, EmulatorSettings.GetFullScreenMode() == "Fullscreen" ? displayMode : NULL);
+        // Exclusive full screen runs at the configured window size when the screen has that exact
+        // mode (at the desktop's refresh rate), else at the desktop mode. Borderless always uses
+        // the desktop.
+        const SDL_DisplayMode* fullscreen_mode = nullptr;
+        SDL_DisplayMode sized{};
+        if (EmulatorSettings.GetFullScreenMode() == "Fullscreen") {
+            fullscreen_mode = displayMode;
+            const int want_w = static_cast<int>(EmulatorSettings.GetWindowWidth());
+            const int want_h = static_cast<int>(EmulatorSettings.GetWindowHeight());
+            if (SDL_GetClosestFullscreenDisplayMode(displayIndex, want_w, want_h,
+                                                    displayMode->refresh_rate, false, &sized) &&
+                sized.w == want_w && sized.h == want_h) {
+                fullscreen_mode = &sized;
+            }
+        }
+        SDL_SetWindowFullscreenMode(window, fullscreen_mode);
     }
     SDL_SetWindowFullscreen(window, EmulatorSettings.IsFullScreen());
     SDL_SyncWindow(window);
