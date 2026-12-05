@@ -334,7 +334,12 @@ bool FindFightOwner(VAddr* owner) {
         if (n <= 64) {
             LOG_INFO(Lib_Pad, "jstars m0: fight clock owner {} ({}{}), change {}",
                      ok ? fmt::format("{:#x}", r.owner) : std::string("not found"), FightRoot::SourceName(r.source),
-                     r.source == FightRoot::Source::List ? fmt::format(" step {}", r.step) : std::string(), n);
+                     r.source == FightRoot::Source::List ? fmt::format(" step {}", r.step)
+                     : r.source == FightRoot::Source::Q
+                         ? fmt::format(" +{:#x}->+{:#x}", FightRoot::kQRoutes[r.step].first,
+                                       FightRoot::kQRoutes[r.step].second)
+                         : std::string(),
+                     n);
         }
     }
     *owner = r.owner;

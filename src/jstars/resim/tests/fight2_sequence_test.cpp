@@ -14,8 +14,9 @@
 // - fight 2 with the owner found: the new owner is found (the stale path is not used); configure 2
 // - fight 2 with no owner found (or a stale owner whose timer never counts): no configure at all; the fight stays in
 //   lockstep on both copies (the fighters' motion never arms)
-// - the two copies drain at different frames (this PC's confirmation timing) and still arm at the same frame or not
-//   at all: the gate reads guest state only and is tried at multiples of 30 frames
+// - the two copies confirm and drain at different times and still arm at the same frame or not at all: the arm
+//   decision (ArmAgreement) is fed with confirmed frames only and names a netcore frame `lead` frames ahead
+// - lobby fight 2: the owner hangs off the path's node Q (FightRoot candidate "path Q")
 // - an owner switch (stale -> new) is not proof by itself; the new timer has to count
 // - Explore (diagnostic) finds an owner two hops from the battle object
 
@@ -30,7 +31,9 @@
 
 using namespace JStars;
 namespace FR = M0::FightRoot;
+using Resim::ArmAgreement;
 using Resim::FightClock;
+using Resim::FrameRecord;
 
 static int fails = 0, checks = 0;
 #define CHECK(c)                                                                                                       \
@@ -119,6 +122,35 @@ static void TestFinder() {
         l.w[n1 + 0x0] = r0;
         CHECK(!Find(l, &r));
     }
+    // lobby fight 2: scene object 0, path R = [Q+0x10] = 0, the owner off Q through the routes (gate 6de5bf7)
+    {
+        Mem q;
+        const uint64_t p0 = 0x20f2f8950ull, q0 = 0x20f4fcdc0ull, t = 0x20f4fd430ull;
+        q.Owner(t, 0x20f865ec0ull, 0x20f52d268ull);
+        q.w[kEboot + FR::kPathBase] = p0;
+        q.w[p0 + 0xf0] = q0;
+        q.w[0x20f600000ull + 0x208] = t; // route 1 only: +0x100 -> +0x208
+        q.w[q0 + 0x100] = 0x20f600000ull;
+        CHECK(Find(q, &r) && r.owner == t && r.source == FR::Source::Q && r.step == 1);
+        q.w[0x20f610000ull + 0x88] = t; // route 0 too: the first route wins
+        q.w[q0 + 0xf8] = 0x20f610000ull;
+        CHECK(Find(q, &r) && r.owner == t && r.source == FR::Source::Q && r.step == 0);
+        // a stale object on a route (no vtables): skipped, the next route finds it
+        q.w[0x20f610000ull + 0x88] = 0x20f700000ull;
+        CHECK(Find(q, &r) && r.owner == t && r.step == 1);
+        // the path itself wins when it is valid (fight 1)
+        const uint64_t r0 = 0x20f800000ull, s0 = 0x20f810000ull, t1 = 0x20f4fd340ull;
+        q.Owner(t1, 0x20f866000ull, 0x20f52d300ull);
+        q.w[q0 + 0x10] = r0;
+        q.w[r0 + 0x10] = s0;
+        q.w[s0 + FR::kOwner] = t1;
+        CHECK(Find(q, &r) && r.owner == t1 && r.source == FR::Source::Path);
+        // nothing on any route: not found
+        Mem e;
+        e.w[kEboot + FR::kPathBase] = p0;
+        e.w[p0 + 0xf0] = q0;
+        CHECK(!Find(e, &r));
+    }
     // a garbage pointer in the path (above 2^40): no fault in the finder itself, nothing found
     {
         Mem g;
@@ -138,43 +170,49 @@ static void TestFinder() {
 
 // ---- the two-fight sequence through the fight clock ---------------------------------------------------------------
 
+// One PC. The guest state stream is the same on both PCs for confirmed frames; what differs is local timing: how far
+// behind its confirmed frame is while predicting (conf_lag) and how long a drain takes (drain_lag). The PC feeds the
+// agreement only confirmed frames and arms only at ArmNow, in lockstep, as resim_link's PhaseStep.
 struct Copy {
-    FightClock clock;
-    int configs = 0, drains = 0;
-    bool resim = false;
-    uint64_t lockstep_at = 0; // draining until this frame (this PC's confirmation timing)
-    uint64_t drain_lag = 0;
-    uint64_t mark = 0;
+    ArmAgreement agree;
+    const std::vector<FrameRecord>* stream = nullptr; // the confirmed record of every frame (index = frame)
+    uint64_t conf_lag, drain_lag;
+    enum { Lockstep, Resim, Draining } phase = Lockstep;
+    uint64_t drain_until = 0, offs_mark = 0, missed = 0;
+    std::vector<uint64_t> configures;
     std::vector<std::string> events;
 
-    explicit Copy(uint64_t lag) : drain_lag(lag) {}
+    Copy(uint64_t conf, uint64_t drain) : conf_lag(conf), drain_lag(drain) {}
 
-    // One frame, as resim_link's PhaseStep: lockstep tries at multiples of 30 frames (FightClock::TryAt) when the
-    // clock runs and the fight-clock require entry holds (Rewind::ResolveRegion: the owner is found, elapsed != 0,
-    // the timer proven); resim drains on a stopped clock (60), a scene change or the fight state gone, checked every
-    // 30 frames; draining ends after this copy's own lag.
-    void Frame(uint64_t f, uint64_t timer, uint32_t elapsed, uint64_t motion, uint64_t scene, bool battle,
-               uint64_t owner) {
-        clock.Update(owner != 0 ? timer : 0, motion, scene, owner);
-        if (!resim && f < lockstep_at) {
-            return; // draining
+    // The boundary before frame f runs: records 0..f-1 exist; as resim_link, frames up to f-2 are fed in lockstep
+    // (the last run's record is taken after the boundary), and up to f-1-conf_lag while predicting or draining.
+    void Boundary(uint64_t f) {
+        const uint64_t lag = phase == Lockstep ? 2 : conf_lag + 1;
+        if (f >= lag) {
+            const uint64_t upto = f - lag;
+            uint64_t g = agree.next == ArmAgreement::kNone ? upto : agree.next;
+            for (; g <= upto; ++g) {
+                agree.Feed((*stream)[g]);
+                agree.note_no_clock = false;
+            }
         }
-        if (!resim) {
-            if (!FightClock::TryAt(f, 30)) {
-                return;
-            }
-            const bool require = battle && owner != 0 && elapsed != 0 && clock.timer_proven;
-            if (clock.Running(4) && require) {
-                resim = true;
-                ++configs;
-                mark = clock.scene_changes;
-                events.push_back("configure@" + std::to_string(f) + (clock.UsesTimer() ? ":timer" : ":other"));
-            }
-        } else if (f % 30 == 0 && (clock.Stopped(60) || clock.SceneChangedSince(mark) || !battle || owner == 0)) {
-            resim = false;
-            ++drains;
-            lockstep_at = f + drain_lag;
+        if (phase == Resim && agree.offs != offs_mark) {
+            phase = Draining;
+            drain_until = f + drain_lag;
             events.push_back("drain@" + std::to_string(f));
+        }
+        if (phase == Draining && f >= drain_until) {
+            phase = Lockstep;
+        }
+        if (agree.ArmNow(f)) {
+            if (phase == Lockstep) {
+                phase = Resim;
+                offs_mark = agree.offs;
+                configures.push_back(f);
+                events.push_back("configure@" + std::to_string(f));
+            } else {
+                ++missed;
+            }
         }
     }
 };
@@ -183,82 +221,76 @@ static uint64_t H(uint64_t x) {
     return (x * 0x9e3779b97f4a7c15ull) | 1;
 }
 
-static std::vector<std::string> Configures(const Copy& c) {
-    std::vector<std::string> out;
-    for (const auto& e : c.events) {
-        if (e.rfind("configure@", 0) == 0) {
-            out.push_back(e);
-        }
+struct Pair {
+    Copy a, b;
+    std::vector<FrameRecord> stream;
+    Pair(uint64_t ca, uint64_t da, uint64_t cb, uint64_t db) : a(ca, da), b(cb, db) {
+        a.stream = &stream;
+        b.stream = &stream;
     }
-    return out;
-}
+    Pair(const Pair&) = delete;
+    void Frame(uint64_t timer, uint64_t motion, uint64_t scene, uint64_t owner) {
+        const uint64_t f = stream.size();
+        a.Boundary(f);
+        b.Boundary(f);
+        FrameRecord r;
+        r.frame = f;
+        r.timer = timer;
+        r.motion = motion;
+        r.scene = scene;
+        r.owner = owner;
+        stream.push_back(r); // what frame f left, confirmed later
+    }
+};
 
 // fight2: 0 = the owner is found in fight 2, 1 = no owner found, 2 = a stale owner (fight 1's) whose timer is frozen
 static void RunSequence(int fight2) {
-    // host drains fast, join slow (different confirmation timing): the arm frames must still agree
-    Copy a(3), b(17);
+    // host: confirms 2 frames behind, drains fast; join: 9 behind, drains slowly
+    Pair p(2, 3, 9, 25);
+    Copy &a = p.a, &b = p.b;
     const uint64_t kBattle = 0x5'007d0000ull, kCharsel = 0x5'007be340ull, kLoader = 0x0'007da4f0ull;
-    const uint64_t t1 = 0x20f4fd340ull, t2 = 0x20f600000ull;
+    const uint64_t t1 = 0x20f4fd340ull, t2 = 0x20f4fd430ull;
     const char* tag = fight2 == 0 ? "found" : fight2 == 1 ? "none" : "stale";
-    uint64_t f = 0;
-    auto both = [&](uint64_t timer, uint32_t elapsed, uint64_t motion, uint64_t scene, bool battle, uint64_t owner) {
-        ++f;
-        a.Frame(f, timer, elapsed, motion, scene, battle, owner);
-        b.Frame(f, timer, elapsed, motion, scene, battle, owner);
-    };
-    // character select, loading
-    for (int i = 0; i < 300; ++i) both(0, 0, 0, kCharsel, false, 0);
-    for (int i = 0; i < 300; ++i) both(0, 0, 0, kLoader, false, 0);
-    // fight 1 intro: battle scene, fighters animate, the timer exists but does not count yet
-    for (int i = 0; i < 400; ++i) both(H(1000), 0, H(i), kBattle, true, t1);
-    CHECK(a.configs == 0);
-    // fight 1: the timer counts
-    for (int i = 0; i < 3000; ++i) both(H(2000 + i), uint32_t(i + 1), H(5000 + i), kBattle, true, t1);
-    CHECK(a.configs == 1 && a.resim && b.configs == 1 && b.resim);
-    CHECK(!a.events.empty() && a.events[0].find(":timer") != std::string::npos);
-    // fight end: the clock stops, the fighters pose on the results screen
+    for (int i = 0; i < 300; ++i) p.Frame(0, 0, kCharsel, 0);
+    for (int i = 0; i < 300; ++i) p.Frame(0, 0, kLoader, 0);
+    // fight 1 intro: the timer exists, does not count
+    for (int i = 0; i < 400; ++i) p.Frame(H(1000), H(i), kBattle, t1);
+    CHECK(a.configures.empty() && b.configures.empty());
+    // fight 1
+    for (int i = 0; i < 3000; ++i) p.Frame(H(2000 + i), H(5000 + i), kBattle, t1);
+    CHECK(a.configures.size() == 1 && a.phase == Copy::Resim && b.configures.size() == 1 && b.phase == Copy::Resim);
+    // fight end: the clock stops, the fighters pose
     const uint64_t frozen = H(4999);
-    for (int i = 0; i < 600; ++i) both(frozen, 3000, H(9000 + i), kBattle, true, t1);
-    CHECK(!a.resim && a.drains == 1 && !b.resim && b.drains == 1);
-    CHECK(a.configs == 1); // no configuration while the fighters pose: the proven timer stands still
-    // results -> character select (pause -> Re-select goes the same way), loading; the owner is gone
-    for (int i = 0; i < 600; ++i) both(frozen, 3000, 0, kCharsel, false, fight2 == 2 ? t1 : 0);
-    for (int i = 0; i < 300; ++i) both(frozen, 3000, 0, kLoader, false, fight2 == 2 ? t1 : 0);
-    CHECK(a.configs == 1 && b.configs == 1);
+    for (int i = 0; i < 600; ++i) p.Frame(frozen, H(9000 + i), kBattle, t1);
+    CHECK(a.phase == Copy::Lockstep && b.phase == Copy::Lockstep && a.agree.offs == 1);
+    // results / pause -> Re-select -> character select, loading
+    for (int i = 0; i < 600; ++i) p.Frame(frozen, 0, kCharsel, fight2 == 2 ? t1 : 0);
+    for (int i = 0; i < 300; ++i) p.Frame(frozen, 0, kLoader, fight2 == 2 ? t1 : 0);
     const uint64_t owner2 = fight2 == 0 ? t2 : fight2 == 2 ? t1 : 0;
-    // fight 2 intro: the fighters move (the motion that armed resim in run 20261204-1816)
-    for (int i = 0; i < 400; ++i) {
-        both(fight2 == 0 ? H(7000) : frozen, fight2 == 0 ? 0 : 3000, H(20000 + i), kBattle, true, owner2);
-    }
-    CHECK(a.configs == 1 && b.configs == 1); // the intro never arms
-    // fight 2
-    for (int i = 0; i < 3000; ++i) {
-        both(fight2 == 0 ? H(30000 + i) : frozen, fight2 == 0 ? uint32_t(i + 1) : 3000, H(40000 + i), kBattle, true,
-             owner2);
-    }
+    // fight 2 intro: the fighters move
+    for (int i = 0; i < 400; ++i) p.Frame(fight2 == 0 ? H(7000) : frozen, H(20000 + i), kBattle, owner2);
+    CHECK(a.configures.size() == 1 && b.configures.size() == 1); // the intro never arms
+    for (int i = 0; i < 3000; ++i) p.Frame(fight2 == 0 ? H(30000 + i) : frozen, H(40000 + i), kBattle, owner2);
     if (fight2 == 0) {
-        CHECK(a.configs == 2 && a.resim && b.configs == 2 && b.resim); // fight 2 re-found: two configurations
-        CHECK(a.clock.UsesTimer());
+        CHECK(a.configures.size() == 2 && b.configures.size() == 2);
     } else {
-        // no owner, or one that never counts: this fight stays in lockstep on both copies
-        CHECK(a.configs == 1 && !a.resim && b.configs == 1 && !b.resim);
-        CHECK(!a.clock.UsesTimer() && a.clock.FightWithoutClock(4));
+        CHECK(a.configures.size() == 1 && b.configures.size() == 1 && a.phase == Copy::Lockstep);
+        CHECK(a.agree.clock.FightWithoutClock(4));
     }
-    // fight 2 ends, back to character select
-    for (int i = 0; i < 300; ++i) {
-        both(fight2 == 0 ? H(32999) : frozen, 3000, 0, kCharsel, false, fight2 == 2 ? t1 : 0);
-    }
-    CHECK(!a.resim && !b.resim);
-    CHECK(a.drains == b.drains);
-    // both copies armed at the same frames (or not at all), although they drained with different lags
-    CHECK(Configures(a) == Configures(b));
+    for (int i = 0; i < 300; ++i) p.Frame(fight2 == 0 ? H(32999) : frozen, 0, kCharsel, 0);
+    CHECK(a.phase == Copy::Lockstep && b.phase == Copy::Lockstep);
+    CHECK(a.configures == b.configures); // the same frames, although they confirm and drain at different times
+    CHECK(a.missed == 0 && b.missed == 0);
     for (const auto& e : a.events) {
-        std::printf("  %s %s\n", tag, e.c_str());
+        std::printf("  %s host %s\n", tag, e.c_str());
+    }
+    for (const auto& e : b.events) {
+        std::printf("  %s join %s\n", tag, e.c_str());
     }
 }
 
-// Two peers, randomised: the same guest-state stream, different drain lags (0..29 frames). Each pair must arm at the
-// same frames or not at all.
+// Randomised: the same guest-state stream, random confirmation lags (1..10) and drain lags (0..40) per PC. Each pair
+// arms at the same frames or not at all, and never misses an agreed frame.
 static void TestPeersArmAlike() {
     uint64_t seed = 0x1234567ull;
     auto rnd = [&]() {
@@ -267,38 +299,34 @@ static void TestPeersArmAlike() {
         seed ^= seed << 17;
         return seed;
     };
+    int armed_runs = 0;
     for (int run = 0; run < 200; ++run) {
-        Copy a(rnd() % 30), b(rnd() % 30);
-        uint64_t f = 0, timer = 0;
-        uint32_t elapsed = 0;
-        uint64_t owner = 0, scene = 1;
-        bool battle = false;
+        Pair p(1 + rnd() % 10, rnd() % 41, 1 + rnd() % 10, rnd() % 41);
+        uint64_t timer = 0, owner = 0, scene = 1;
         for (int seg = 0; seg < 12; ++seg) {
-            // a random stretch: menu, intro, counting fight, pause, or a fight whose owner is not found
+            // menu, intro, counting fight, pause, or a fight whose owner is not found
             const int kind = int(rnd() % 5);
-            const int len = 100 + int(rnd() % 400);
+            const int len = 50 + int(rnd() % 400);
+            bool battle = true;
             if (kind == 0) {
-                scene = 1 + rnd() % 3, battle = false, owner = 0, elapsed = 0;
+                scene = 1 + rnd() % 3, battle = false, owner = 0;
             } else if (kind == 4) {
-                scene = 9, battle = true, owner = 0;
+                scene = 9, owner = 0;
             } else {
-                scene = 9, battle = true, owner = 0x20f000000ull + (rnd() % 3) * 0x1000;
+                scene = 9, owner = 0x20f000000ull + (rnd() % 3) * 0x1000;
             }
             for (int i = 0; i < len; ++i) {
-                ++f;
                 if (kind == 2 || kind == 4) {
-                    ++elapsed, ++timer;
+                    ++timer;
                 }
-                const uint64_t motion = battle ? H(f) : 0;
-                a.Frame(f, H(timer), elapsed, motion, scene, battle, owner);
-                b.Frame(f, H(timer), elapsed, motion, scene, battle, owner);
+                p.Frame(battle ? H(timer + 1) : 0, battle ? H(p.stream.size() + 7) : 0, scene, owner);
             }
         }
-        CHECK(Configures(a) == Configures(b));
-        for (const auto& e : Configures(a)) {
-            CHECK(e.find(":timer") != std::string::npos);
-        }
+        CHECK(p.a.configures == p.b.configures);
+        CHECK(p.a.missed == 0 && p.b.missed == 0);
+        armed_runs += p.a.configures.empty() ? 0 : 1;
     }
+    CHECK(armed_runs > 50); // the random runs do arm
 }
 
 static void TestOwnerSwitch() {

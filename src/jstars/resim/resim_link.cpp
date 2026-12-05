@@ -225,7 +225,12 @@ struct State {
     int timer_item = -1, grng_item = -1;
     FightClock clock;
     u64 scene_mark = 0; // clock.scene_changes at the last configuration
-    u64 no_clock_logged = ~u64{0}; // clock.scene_changes when "fight without a fight clock" was last logged
+    // the arm decision both PCs share (fight_clock.h ArmAgreement): fed with confirmed frames from this ring
+    static constexpr size_t kRecRing = 256;
+    std::array<FrameRecord, kRecRing> rec{};
+    ArmAgreement agree;
+    u64 agree_offs_mark = 0; // agree.offs at the last configuration
+    u64 rec_missing = 0;     // confirmed frames fed without a record (ring overrun; should stay 0)
 
     // CPU regions: dirty-page hint (write protection through the shared arbiter)
     std::unique_ptr<Snapshot::RegionDirtyTracker> dirty;
@@ -667,9 +672,12 @@ u64 SceneKey() {
 }
 
 // One first run's fight-state hashes into the fight clock (timer, fighters' motion, scene).
-void ClockUpdate(State& s, const std::vector<u64>& h) {
+// What frame `frame`'s run left (guest state only): the record ArmAgreement is fed with once the frame is confirmed.
+FrameRecord MakeRecord(const State& s, Netcore::Frame frame, const std::vector<u64>& h) {
+    FrameRecord r;
+    r.frame = u64(frame);
     if (s.timer_item < 0 || size_t(s.timer_item) >= h.size()) {
-        return;
+        return r;
     }
     u64 motion = 0;
     bool any = false;
@@ -680,11 +688,78 @@ void ClockUpdate(State& s, const std::vector<u64>& h) {
         motion = (motion ^ h[i]) * 0x100000001b3ull;
         any = true;
     }
-    const bool was_proven = s.clock.timer_proven;
-    const u64 scenes = s.clock.scene_changes;
     VAddr owner = 0;
     M0::FightOwner(&owner); // 0 when not found
-    s.clock.Update(h[size_t(s.timer_item)], any ? (motion | 1) : 0, SceneKey(), owner);
+    r.timer = h[size_t(s.timer_item)];
+    r.motion = any ? (motion | 1) : 0;
+    r.scene = SceneKey();
+    r.owner = owner;
+    return r;
+}
+
+// Every run (first runs and re-runs) records what it left; a re-run overwrites the mispredicted run's record.
+void RecordFrame(State& s, const FrameRecord& r) {
+    if (r.frame != ~u64{0}) {
+        s.rec[size_t(r.frame % State::kRecRing)] = r;
+    }
+}
+
+// Feeds the agreement every newly confirmed frame (in order, only while no correction waits: a frame's record is
+// final once its inputs are confirmed and it was not mispredicted). At the boundary, the last run's own record is not
+// taken yet, so frames up to last_run - 1.
+void FeedAgreement(State& s) {
+    if (s.timer_item < 0 || s.last_run == Netcore::kNoFrame) {
+        return;
+    }
+    Net::GameLink::ResimNetInfo n;
+    if (!Net::GameLink::ResimNet(&n) || n.correction_pending || n.confirmed == Netcore::kNoFrame) {
+        return;
+    }
+    const Netcore::Frame upto = std::min<Netcore::Frame>(n.confirmed == Netcore::kFrameMax ? s.last_run : n.confirmed,
+                                                         s.last_run - 1);
+    if (upto < 0) {
+        return;
+    }
+    u64 f = s.agree.next == ArmAgreement::kNone ? u64(upto) : s.agree.next;
+    for (; f <= u64(upto); ++f) {
+        FrameRecord r = s.rec[size_t(f % State::kRecRing)];
+        if (r.frame != f) {
+            ++s.rec_missing;
+            r = FrameRecord{};
+            r.frame = f;
+        }
+        s.agree.Feed(r);
+        if (s.agree.note_no_clock) {
+            s.agree.note_no_clock = false;
+            LOG_WARNING(Lib_Pad,
+                        "jstars resim: frame {}: the fighters move but no counting fight clock ({}); lockstep (no "
+                        "resim) on both PCs until a fight clock counts in this scene",
+                        f,
+                        r.owner != 0 ? fmt::format("owner {:#x}, timer not counting", r.owner)
+                                     : std::string("fight clock owner not found"));
+            if (r.owner == 0) {
+                M0::LogFightOwnerSearch(f);
+            }
+        }
+        if (s.agree.arm_at == f + s.agree.lead && !s.agree.armed) {
+            LOG_INFO(Lib_Pad, "jstars resim: frame {}: the fight clock runs (owner {:#x}); both PCs arm at frame {}",
+                     f, r.owner, s.agree.arm_at);
+        }
+    }
+}
+
+void ClockUpdate(State& s, const std::vector<u64>& h) {
+    if (s.timer_item < 0 || size_t(s.timer_item) >= h.size()) {
+        return;
+    }
+    const FrameRecord r = MakeRecord(s, s.last_run, h);
+    RecordFrame(s, r);
+    if (s.last_resim) {
+        return; // re-runs only correct the record; the local clock follows first runs
+    }
+    const bool was_proven = s.clock.timer_proven;
+    const u64 scenes = s.clock.scene_changes;
+    s.clock.Update(r.timer, r.motion, r.scene, r.owner);
     Rewind::SetFightClockHint(s.clock.timer_proven);
     if (s.clock.scene_changes != scenes) {
         LOG_INFO(Lib_Pad, "jstars resim: boundary {}: scene {:#x} (change {}); fight clock {}", s.boundaries,
@@ -876,40 +951,38 @@ void LogPositions(Netcore::Frame frame, const Netcore::InputFrame& in) {
 
 void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
     const int window = Net::GameLink::ResimWindow();
+    FeedAgreement(s);
+    if (s.phase != Phase::Lockstep && s.last_run != Netcore::kNoFrame && s.agree.ArmNow(u64(s.last_run) + 1)) {
+        // the drain outlasted the lead (fight_clock.h): this PC skips the agreed arm and stays out of resim
+        LOG_WARNING(Lib_Pad, "jstars resim: frame {}: agreed arm frame missed ({}); no resim on this PC until the "
+                    "next agreement", s.last_run + 1, PhaseName(s.phase));
+    }
     switch (s.phase) {
-    case Phase::Lockstep:
-        // Tried only at frames that are multiples of retry_frames (not "N frames after this PC's drain", which
-        // depends on when this PC confirmed its frames): both PCs evaluate the gate, which reads guest state only,
-        // at the same simulated frames, so they arm at the same frame or not at all.
-        if (!s.list_ok || s.boundaries < s.next_try || !FightClock::TryAt(s.boundaries, s.opt.retry_frames)) {
+    case Phase::Lockstep: {
+        // Armed only at the frame the agreement (confirmed frames only, netcore frame numbers; fight_clock.h) chose:
+        // the same frame on both PCs, or not at all. Not boundaries: re-runs count as boundaries too.
+        if (!s.list_ok || s.timer_item < 0 || s.last_run == Netcore::kNoFrame) {
             return;
         }
-        if (FightClockStopped(s, 4)) {
-            // the fight clock is not running (yet, or any more). Fighters that move without a found owner or a
-            // counting timer: this fight stays in lockstep on both PCs; said once per scene.
-            if (s.timer_item >= 0 && s.clock.FightWithoutClock(4) && s.no_clock_logged != s.clock.scene_changes) {
-                s.no_clock_logged = s.clock.scene_changes;
-                VAddr owner = 0;
-                const bool have_owner = M0::FightOwner(&owner);
-                LOG_WARNING(Lib_Pad,
-                            "jstars resim: boundary {}: the fighters move but no counting fight clock ({}); "
-                            "lockstep (no resim) on both PCs until a fight clock counts in this scene",
-                            s.boundaries,
-                            have_owner ? fmt::format("owner {:#x}, timer not counting", owner)
-                                       : std::string("fight clock owner not found"));
-                if (!have_owner) {
-                    M0::LogFightOwnerSearch(s.boundaries);
-                }
-            }
+        const u64 next = u64(s.last_run) + 1; // lockstep: the frame this boundary runs
+        if (!s.agree.ArmNow(next)) {
             return;
         }
+        Rewind::SetFightClockHint(true); // the agreement proved the clock on confirmed frames
         if (Configure(s, f->ctx.rsp)) {
+            s.agree_offs_mark = s.agree.offs;
             Net::GameLink::SetPredictionLimit(window);
             s.phase = Phase::Resim;
-            LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from boundary {}", window, s.boundaries);
+            LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from frame {} (agreed; boundary {})", window,
+                     next, s.boundaries);
             Net::GameLink::TraceNote("phase", fmt::format("prediction on (window {})", window));
+        } else {
+            Rewind::SetFightClockHint(s.clock.timer_proven);
+            LOG_WARNING(Lib_Pad, "jstars resim: frame {}: agreed arm frame, but the configuration did not take; "
+                        "lockstep on this PC", next);
         }
         return;
+    }
     case Phase::Resim: {
         // Mappings and the scene: every boundary (counter compares), so a load drains at once and no rewind is
         // tried across it (review B1(c)). The region list and the clock: every retry_frames.
@@ -918,7 +991,9 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
         const bool saves_behind = s.driver && s.driver->WantsLockstep();
         std::string why;
         std::string note;
-        if (saves_behind) {
+        if (s.agree.offs != s.agree_offs_mark) {
+            why = fmt::format("agreed off at frame {} (confirmed fight clock)", s.agree.off_frame);
+        } else if (saves_behind) {
             why = fmt::format("{} saves refused (a game thread busy at the frame boundary)",
                               s.driver->Stats().skipped_saves);
         } else if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
@@ -1421,9 +1496,7 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                     break;
                 }
             }
-            if (!s.last_resim) {
-                ClockUpdate(s, out);
-            }
+            ClockUpdate(s, out); // every run records its frame; first runs also feed the local clock
             return true;
         });
         Net::GameLink::SetPredictionLimit(0);

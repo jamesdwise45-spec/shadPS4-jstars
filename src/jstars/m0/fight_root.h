@@ -14,7 +14,10 @@
 //   (vt eboot+0x7b99f0) and [T+0x28] the RNG object (vt eboot+0x7ad480). Candidates, first valid wins:
 //     1. scene: the scene manager's current scene object ([eboot+0x7e7060]+0x218, menu_probe.h) +0x188
 //     2. path:  the documented path eboot+0x7f1bd0->0xf0->0x10->0x10 then +0x188
-//     3. list:  from [[eboot+0x7f1bd0]+0xf0]+0x10, up to kListSteps further nodes through their +0x0 links (and the
+//     3. q:     the path's second node Q = [[eboot+0x7f1bd0]+0xf0], through the fixed routes kQRoutes ([Q+a]+b is T).
+//               Lobby gate 6de5bf7, fight 2 (both PCs, both games): scene object 0, path R = [Q+0x10] = 0, and the
+//               valid owner 0x20f4fd430 hung off Q through all seven kQRoutes (fight 1: 0x20f4fd340 via the path).
+//     4. list:  from [[eboot+0x7f1bd0]+0xf0]+0x10, up to kListSteps further nodes through their +0x0 links (and the
 //               same through +0x8), each node's +0x10 object +0x188
 //   The order is fixed and every read is a guest read, so both netplay copies pick the same T for the same guest
 //   bytes. A stale path whose freed objects no longer carry the two vtables is never used.
@@ -50,7 +53,16 @@ constexpr uint64_t kRngVt = 0x7ad480;        // eboot offset of the RNG object's
 constexpr int kListSteps = 16;
 constexpr uint64_t kBattle = 0x7e5bb8;       // eboot offset of the battle object pointer (FIGHT_STATE_MAP.md)
 
-enum class Source : int { None = 0, Scene, Path, List };
+enum class Source : int { None = 0, Scene, Path, List, Q };
+
+/// Candidate 3: [Q+first]+second is T. Every route seen pointing at fight 2's owner in the lobby gate, in Q's field
+/// order; the first valid one wins (Result::step = route index).
+struct QRoute {
+    uint64_t first, second;
+};
+constexpr QRoute kQRoutes[] = {{0xf8, 0x88},  {0x100, 0x208}, {0x108, 0x3e8}, {0x110, 0x88},
+                               {0x138, 0x3e8}, {0x140, 0x378}, {0x148, 0x308}};
+constexpr int kQRouteCount = int(sizeof(kQRoutes) / sizeof(kQRoutes[0]));
 
 inline const char* SourceName(Source s) {
     switch (s) {
@@ -60,6 +72,8 @@ inline const char* SourceName(Source s) {
         return "path";
     case Source::List:
         return "list";
+    case Source::Q:
+        return "path Q";
     default:
         return "none";
     }
@@ -68,7 +82,7 @@ inline const char* SourceName(Source s) {
 struct Result {
     uint64_t owner = 0; // T
     Source source = Source::None;
-    int step = 0; // list candidate: node index (link +0x0: 0..15, link +0x8: 16..31)
+    int step = 0; // list candidate: node index (link +0x0: 0..15, link +0x8: 16..31); Q candidate: route index
 };
 
 /// `read(addr, &value) -> bool` reads a guest u64 (false or 0: nothing there). `eboot` is the eboot base.
@@ -121,7 +135,16 @@ bool Find(Read&& read, uint64_t eboot, Result* out) {
             return true;
         }
     }
-    // 3. the list the path's two +0x10 hops walk, other positions
+    // 3. fixed routes from the path's node Q (fight 2 after a lobby relaunch: Q's +0x10 is 0)
+    for (int i = 0; i < kQRouteCount && q != 0; ++i) {
+        const uint64_t mid = Ptr(read, q + kQRoutes[i].first);
+        const uint64_t t = mid != 0 ? Ptr(read, mid + kQRoutes[i].second) : 0;
+        if (Valid(read, eboot, t)) {
+            *out = {t, Source::Q, i};
+            return true;
+        }
+    }
+    // 4. the list the path's two +0x10 hops walk, other positions
     for (int link = 0; link < 2 && r != 0; ++link) {
         uint64_t node = r;
         for (int i = 0; i < kListSteps; ++i) {

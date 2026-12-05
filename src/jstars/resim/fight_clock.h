@@ -21,6 +21,18 @@
 //   TryAt(boundary, every)   the lockstep tries: only at frames that are multiples of `every`, so both PCs evaluate
 //                            the (guest-state-only) gate at the same simulated frames
 //
+// ArmAgreement: the arm decision both PCs share. TryAt on resim_link's boundary count was not shared: re-runs count
+// as boundaries too, so after fight 1's resim the counts differ (lobby gate 6de5bf7: the fight-2 "no counting fight
+// clock" line at boundary 11940 on the host, 12000 on the join). ArmAgreement is fed only with CONFIRMED frames, in
+// netcore frame order, with the guest state each frame's last run left (timer/motion hashes, scene key, owner). Both
+// PCs feed the same sequence, so they decide the same frames:
+//   lockstep -> on a try frame f (f % every == 0) with the fight clock running and the owner found: arm at f + lead
+//   armed    -> on a confirmed frame whose clock stopped (stop frames), whose scene changed or whose owner is gone:
+//               agreed off (a PC drains then at the latest; it may drain earlier on its own, which is harmless)
+// Each PC executes "arm" at the boundary before it runs frame f + lead, in lockstep (lead > window + delay, so both
+// have confirmed f long before and have finished any drain). A PC that is not in lockstep then skips that arm and
+// logs it (does not happen while lead covers the drain).
+//
 // Pure, host-tested (resim/tests/fight2_sequence_test.cpp).
 
 #include <cstdint>
@@ -97,6 +109,73 @@ struct FightClock {
     }
     bool SceneChangedSince(uint64_t mark) const {
         return scene_changes != mark;
+    }
+};
+
+/// One confirmed frame's record (what its last run left; resim_link keeps a ring of them).
+struct FrameRecord {
+    uint64_t frame = ~uint64_t{0};
+    uint64_t timer = 0, motion = 0, scene = 0, owner = 0;
+};
+
+struct ArmAgreement {
+    static constexpr uint64_t kNone = ~uint64_t{0};
+    uint64_t every = 30; // try frames
+    uint64_t lead = 60;  // arm this many frames after the try frame that decided it (also: no try this soon after off)
+    uint64_t stop = 60;  // agreed off after the clock is still this long (0: never by the clock)
+
+    FightClock clock;           // fed with confirmed frames only
+    uint64_t next = kNone;      // next frame to feed (kNone: the first fed frame starts it)
+    uint64_t arm_at = kNone;    // agreed arm frame, pending or current
+    bool armed = false;         // agreed: resim on from arm_at
+    uint64_t scene_mark = 0;    // clock.scene_changes when armed
+    uint64_t arms = 0, offs = 0;
+    uint64_t off_frame = 0;          // frame of the last agreed off
+    uint64_t no_clock_scene = kNone; // scene_changes of the last "fighters move, no clock" note
+    bool note_no_clock = false;      // set by Feed when that note is due (at note_frame); the caller clears it
+    uint64_t note_frame = 0;
+
+    /// Feeds confirmed frame `r.frame` (must be `next`, or the first). False: out of order (ignored).
+    bool Feed(const FrameRecord& r) {
+        if (next != kNone && r.frame != next) {
+            return false;
+        }
+        next = r.frame + 1;
+        clock.Update(r.owner != 0 ? r.timer : 0, r.motion, r.scene, r.owner);
+        const bool live = r.owner != 0 && r.timer != 0;
+        if (armed) {
+            if (!live || clock.SceneChangedSince(scene_mark) || (stop != 0 && clock.Stopped(stop))) {
+                armed = false;
+                arm_at = kNone;
+                off_frame = r.frame;
+                ++offs;
+            }
+            return true;
+        }
+        if (arm_at != kNone) {
+            if (r.frame + 1 >= arm_at) {
+                // the frame before the arm frame is confirmed: from arm_at on the agreement is "armed"
+                armed = true;
+                scene_mark = clock.scene_changes;
+                ++arms;
+            }
+            return true;
+        }
+        if (!FightClock::TryAt(r.frame, every) || (offs != 0 && r.frame < off_frame + lead)) {
+            return true;
+        }
+        if (live && clock.Running(4)) {
+            arm_at = r.frame + lead;
+        } else if (clock.FightWithoutClock(4) && no_clock_scene != clock.scene_changes) {
+            no_clock_scene = clock.scene_changes;
+            note_no_clock = true;
+            note_frame = r.frame;
+        }
+        return true;
+    }
+    /// The PC is about to run `frame`: true when that is the agreed arm frame.
+    bool ArmNow(uint64_t frame) const {
+        return arm_at != kNone && frame == arm_at;
     }
 };
 
