@@ -152,6 +152,17 @@ void Recorder::SetItemRing(size_t frames) {
     }
 }
 
+void Recorder::Resim(Netcore::Frame from, uint32_t depth) {
+    if (from < 0 || depth == 0) {
+        return;
+    }
+    ++resim_total_;
+    resims_.emplace_back(from, depth);
+    while (resims_.size() > kMaxResims) {
+        resims_.pop_front();
+    }
+}
+
 void Recorder::Items(Netcore::Frame frame, const uint64_t* hashes, size_t count) {
     if (item_cap_ == 0 || frame < 0 || hashes == nullptr) {
         return;
@@ -276,7 +287,9 @@ std::string Recorder::NetplayJson(const EndFacts& end) const {
     j += "    \"first_part\": " + std::to_string(end.part) + ",\n";
     j += "    \"first_part_items\": \"" + JsonEscape(end.part_names) + "\",\n";
     j += "    \"local_value\": \"" + Hex16(end.local_value) + "\",\n";
-    j += "    \"remote_value\": \"" + Hex16(end.remote_value) + "\"\n";
+    j += "    \"remote_value\": \"" + Hex16(end.remote_value) + "\",\n";
+    j += "    \"local_part_value\": \"" + Hex16(end.local_part) + "\",\n";
+    j += "    \"remote_part_value\": \"" + Hex16(end.remote_part) + "\"\n";
     j += "  },\n";
     num("inputs_recorded", static_cast<long long>(inputs_.size()));
     num("last_input_frame", last_input_);
@@ -382,7 +395,8 @@ std::string Recorder::ReportText(const EndFacts& end, int year, int month, int d
     rep.note("end_kind: " + (end.kind.empty() ? std::string("still running") : end.kind));
     if (end.part >= 0) {
         rep.note("first differing part: " + std::to_string(end.part) + " (" + end.part_names + "), here " +
-                 Hex16(end.local_value) + ", other PC " + Hex16(end.remote_value));
+                 Hex16(end.local_part) + ", other PC " + Hex16(end.remote_part) + " (whole frame: here " +
+                 Hex16(end.local_value) + ", other PC " + Hex16(end.remote_value) + ")");
     }
     for (const auto& n : notes_) {
         rep.note(n);
@@ -405,6 +419,14 @@ std::string Recorder::ReportText(const EndFacts& end, int year, int month, int d
             }
         }
         rep.commit(static_cast<uint32_t>(c.frame), c.value, raw);
+    }
+    // the rewinds (the report keeps the newest kMaxResims; say how many there were when it could not hold them all)
+    if (resim_total_ > resims_.size()) {
+        rep.note("resims in all: " + std::to_string(resim_total_) + " (the newest " + std::to_string(resims_.size()) +
+                 " listed)");
+    }
+    for (const auto& [from, depth] : resims_) {
+        rep.resim(static_cast<uint32_t>(from), depth);
     }
     MR::Stamp st{year, month, day, hour, min, sec};
     return rep.render(st);

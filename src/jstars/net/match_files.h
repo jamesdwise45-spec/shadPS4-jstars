@@ -40,7 +40,8 @@ inline constexpr size_t kMaxInputFrames = 40000; // 22 minutes at 30 fps; 800 KB
 inline constexpr size_t kMaxChecksums = 8000;    // about 1.3 MB of CSV
 inline constexpr size_t kReportCommits = 120;    // match report: the newest checksums with their inputs
 inline constexpr size_t kMaxItemFrames = 600;    // fight_items.csv: frames kept at most
-inline constexpr size_t kMaxItems = 128;         // fight_items.csv: items per frame at most
+inline constexpr size_t kMaxItems = 128;
+inline constexpr size_t kMaxResims = 120;        // match report: the newest rewinds kept (the report's ring)         // fight_items.csv: items per frame at most
 
 struct Facts {
     std::string side;          // "host" / "join"
@@ -59,7 +60,8 @@ struct EndFacts {
     bool by_peer = false;
     int part = -1;             // desync: first differing checksum part
     std::string part_names;    // its fight-state items
-    uint64_t local_value = 0, remote_value = 0;
+    uint64_t local_value = 0, remote_value = 0; // desync: the whole frame's checksums
+    uint64_t local_part = 0, remote_part = 0;   // desync: the first differing part's own values (part >= 0)
     std::vector<std::string> item_names; // fight_items.csv header (item i = column i); "" = "item<i>"
 };
 
@@ -86,6 +88,11 @@ public:
     /// a frame older than the ring's oldest is ignored.
     void Items(Netcore::Frame frame, const uint64_t* hashes, size_t count);
     size_t ItemFrames() const { return items_.size(); }
+
+    /// A rewind: the game was on frame `from` and runs again from `from - depth + 1` (the report's [resims], newest
+    /// kMaxResims kept; the count covers them all).
+    void Resim(Netcore::Frame from, uint32_t depth);
+    uint64_t ResimCount() const { return resim_total_; }
 
     /// Handshake facts (remote null = no answer yet).
     void Handshake(const HandshakeInfo& local, const HandshakeInfo* remote, const std::string& verdict);
@@ -127,6 +134,8 @@ private:
     std::vector<std::string> files_;
     size_t item_cap_ = 0;
     std::deque<std::pair<Netcore::Frame, std::vector<uint64_t>>> items_;
+    std::deque<std::pair<Netcore::Frame, uint32_t>> resims_;
+    uint64_t resim_total_ = 0;
 };
 
 /// Who writes the session files (once per process) and how the exit path waits for that writer. The game thread

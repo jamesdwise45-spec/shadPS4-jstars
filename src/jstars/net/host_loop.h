@@ -139,7 +139,8 @@ struct EndInfo {
     Netcore::Frame frame = Netcore::kNoFrame; // Desync: first differing frame
     bool by_peer = false;                     // the other PC detected it and told us
     int region = -1;                          // Desync: first differing region (if known)
-    uint64_t local_value = 0, remote_value = 0;
+    uint64_t local_value = 0, remote_value = 0; // Desync: the whole frame's checksums
+    uint64_t local_part = 0, remote_part = 0;   // Desync: the first differing region's own values (region >= 0)
     std::string message;                      // plain language, ready to show
 };
 

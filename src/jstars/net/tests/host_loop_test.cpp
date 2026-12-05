@@ -87,6 +87,9 @@ static void ForcedDesync(int flip_side, Netcore::LinkParams link, uint64_t seed)
     CHECK(!a.by_peer || !b.by_peer, "desync: neither side detected it itself");
     const auto& own = a.by_peer ? b : a;
     CHECK(own.region == 0, "desync: first differing region %d, expected 0", own.region);
+    CHECK(own.local_part != own.remote_part && own.local_part != own.local_value,
+          "desync: the differing region's own values (here %016llx, other PC %016llx)",
+          (unsigned long long)own.local_part, (unsigned long long)own.remote_part);
 }
 
 static void Refusal(const char* name, void (*mutate)(Net::HandshakeInfo&), Net::Refusal want, const char* phrase) {

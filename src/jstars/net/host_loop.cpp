@@ -293,6 +293,10 @@ void HostLoop::DrainEvents(int64_t now) {
                 end_.region = e.region;
                 end_.local_value = e.local_value;
                 end_.remote_value = e.remote_value;
+                if (e.region >= 0 && e.region < e.region_count) {
+                    end_.local_part = e.local_regions[size_t(e.region)];
+                    end_.remote_part = e.remote_regions[size_t(e.region)];
+                }
                 send_end_ = true;
                 end_code_ = EndCode::Desync;
                 for (int k = 0; k < 3; ++k)

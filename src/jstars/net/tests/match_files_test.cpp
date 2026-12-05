@@ -70,6 +70,12 @@ int main(int argc, char** argv) {
     r.Handshake(local, &remote, "");
     r.Note("peer at 192.168.1.20:31415 said hello"); // must be scrubbed in the report
     r.Total("largest_datagram_bytes", "312");
+    // rewinds: more than the report keeps (tester match 7a7c769: 220 resims, the report said 0)
+    r.Resim(-1, 3);  // ignored
+    r.Resim(100, 0); // ignored
+    for (int k = 0; k < 130; ++k)
+        r.Resim(200 + k, uint32_t(1 + k % 4));
+    CHECK(r.ResimCount() == 130, "130 rewinds counted (%llu)", (unsigned long long)r.ResimCount());
 
     MatchFiles::EndFacts e;
     e.kind = "desync";
@@ -79,6 +85,8 @@ int main(int argc, char** argv) {
     e.part_names = "timer";
     e.local_value = 1;
     e.remote_value = 2;
+    e.local_part = 0x53259f468cca323dull;
+    e.remote_part = 0x1111222233334444ull;
 
     const std::string dir = work + "/sessions/20261204-120000";
     std::string err;
@@ -113,6 +121,16 @@ int main(int argc, char** argv) {
           "address scrubbed in the report");
     CHECK(report.find("first differing frame 412") != std::string::npos, "end reason");
     CHECK(report.find("598 000000000abc0256") != std::string::npos, "newest checksum line with its frame");
+    // [resims]: the newest kMaxResims listed, the full count in a note
+    CHECK(report.find("[resims]\ncount: 120  max_depth: 4") != std::string::npos, "resims section filled");
+    CHECK(report.find("\n329 2\n") != std::string::npos && report.find("\n209 2\n") == std::string::npos,
+          "newest rewind listed (from frame, depth), oldest dropped");
+    CHECK(report.find("resims in all: 130 (the newest 120 listed)") != std::string::npos, "full rewind count");
+    // the differing part: its own values here and on the other PC, the whole frame's beside them
+    CHECK(report.find("first differing part: 2 (timer), here 53259f468cca323d, other PC 1111222233334444 (whole "
+                      "frame: here 0000000000000001, other PC 0000000000000002)") != std::string::npos,
+          "part values in the report");
+    CHECK(nj.find("\"remote_part_value\": \"1111222233334444\"") != std::string::npos, "part value in netplay.json");
 
     // handshake.log: no eboot hash, says they differ
     const std::string hl = ReadAll(fs::path(dir) / "handshake.log");

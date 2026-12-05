@@ -1293,6 +1293,8 @@ void EndMatchFiles(State& s, const EndInfo& e) {
     }
     ef.local_value = e.local_value;
     ef.remote_value = e.remote_value;
+    ef.local_part = e.local_part;
+    ef.remote_part = e.remote_part;
     if (e.kind == EndKind::Desync && s.opt.window > 0 && s.opt.desync_items > 0) {
         const size_t n = Resim::Rewind::FightItemCount();
         for (size_t i = 0; i < n; ++i) {
@@ -3155,6 +3157,13 @@ void OnResimRun(Netcore::Frame frame, bool resim, bool predicting) {
         // The replay never predicts; the live run skipped the load gate on frames it first ran predicted: so does
         // the replay (the gate's passes and waits are part of what the game saw).
         predicting = s.feed->PredictingAt(frame);
+    }
+    if (resim && frame <= s.resim_run_frame && !s.opt.replay) {
+        // A rewind: the match report lists it ([resims]); the first re-run frame after the newest run.
+        std::lock_guard rk(s.rec_mutex);
+        if (s.rec.Begun() && !s.files_gate.Claimed()) {
+            s.rec.Resim(s.resim_run_frame, static_cast<uint32_t>(s.resim_run_frame - frame + 1));
+        }
     }
     s.resim_run_frame = frame;
     if (!resim) {
