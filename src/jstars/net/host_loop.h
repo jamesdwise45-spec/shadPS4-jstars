@@ -71,6 +71,7 @@ struct HostLoopConfig {
     // Latency options, all per PC (not negotiated); the defaults here are the netcore defaults (off), GameLink turns
     // them on under netplay:
     double time_sync_far_max = 0;     // two-speed slew (TimeSyncParams::far_max): up to this while >= 1 frame off
+    double time_sync_far_max_fast = 0; // its speed-up cap (TimeSyncParams::far_max_fast; 0 = far_max)
     double time_sync_max_fast = 0;    // TimeSyncParams::max_fast / max_slow (0 = netcore default 1 %)
     double time_sync_max_slow = 0;
     bool suggestions = false;         // SessionConfig::suggestions (SuggestLocal)
@@ -191,7 +192,8 @@ public:
     NetStats GetNetStats();
     std::string NetStatsLine();
     HostLoopStatus Status() const;
-    // Log line: "Delay-based - delay 2 - 34 ms - sync OK" (resim mode: "Resim window 8 - delay 1 - ...").
+    // Log line: "Delay-based - delay 2 - 34 ms - sync OK" (resim mode: "Resim window 8 - delay 1 - ...", before the
+    // arm "Resim window 8, lockstep now - delay 4 - ...").
     std::string StatusLine() const; // log only: developer words
     // On-screen line in plain words: "Connected, same network - You are player 1 (host)", "Waiting for the other
     // player - You are player 2", "Connection interrupted, waiting - ...", "Match ended". path_words: "" or the

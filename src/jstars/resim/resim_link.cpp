@@ -34,7 +34,9 @@
 #include "jstars/net/game_link.h"
 #include "jstars/net/host_effects.h"
 #include "jstars/net/netplay_profile.h"
+#include "jstars/net/pace.h"
 #include "jstars/pad_script.h"
+#include "jstars/resim/present_gate.h"
 #include "jstars/resim/fight_clock.h"
 #include "jstars/resim/park.h"
 #include "jstars/resim/resim_driver.h"
@@ -256,7 +258,24 @@ struct State {
     double rerun_ewma = 0;
     u64 rerun_samples = 0;
     double cost_sent = 0;
+    // Prediction depth cap while a save costs more than a frame (PredictionCap): every predicted frame then needs a
+    // save that overruns the frame, and a deep rewind replays many of them, so this PC waits instead.
+    double save_ewma = 0;
+    u64 save_samples = 0;
+    int pred_applied = -1; // the limit handed to the session since prediction went on (-1 = not on)
 };
+
+// Saves costlier than one pad read (16.7 ms): prediction capped at kSlowSaveCap frames; cheaper (measured over 20+
+// saves): the full window.
+constexpr int kSlowSaveCap = 4;
+constexpr double kFrameMs = 1000.0 / 60.0;
+
+int PredictionCap(const State& s, int window) {
+    if (s.save_samples >= 20 && s.save_ewma <= kFrameMs) {
+        return window;
+    }
+    return std::min(window, kSlowSaveCap);
+}
 
 // Guest map / unmap / mprotect count: the dirty tracker re-arms (full save) when it moves.
 u64 MappingGeneration(void*) {
@@ -1065,11 +1084,22 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
         std::string note;
         if (s.await_anchor && s.driver && s.driver->HasAnchor()) {
             s.await_anchor = false;
-            Net::GameLink::SetPredictionLimit(window);
+            s.pred_applied = PredictionCap(s, window);
+            Net::GameLink::SetPredictionLimit(s.pred_applied);
+            LOG_INFO(Lib_Pad, "jstars resim: prediction depth {} of window {} (saves {:.1f} ms avg over {}; capped at {} "
+                     "while a save costs more than a frame)", s.pred_applied, window, s.save_ewma, s.save_samples,
+                     kSlowSaveCap);
             LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from frame {} ({}; first save at frame {}; "
                      "boundary {})", window, s.last_run + 1, s.armed_agreed ? "agreed" : "re-joined the agreement",
                      s.driver->AnchorFrame(), s.boundaries);
+            // The plain line for log readers: what runs from here (the resim match was lockstep until now).
+            LOG_INFO(Lib_Pad, "jstars netplay: fight: resim on from frame {} (lockstep until here)", s.last_run + 1);
             Net::GameLink::TraceNote("phase", fmt::format("prediction on (window {})", window));
+        } else if (!s.await_anchor && s.pred_applied > 0 && PredictionCap(s, window) != s.pred_applied) {
+            s.pred_applied = PredictionCap(s, window);
+            Net::GameLink::SetPredictionLimit(s.pred_applied);
+            LOG_INFO(Lib_Pad, "jstars resim: prediction depth now {} of window {} (saves {:.1f} ms avg over {})",
+                     s.pred_applied, window, s.save_ewma, s.save_samples);
         }
         if (s.agree.offs != s.agree_offs_mark) {
             why = fmt::format("agreed off at frame {} (confirmed fight clock)", s.agree.off_frame);
@@ -1096,10 +1126,12 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
         }
         if (!why.empty()) {
             Net::GameLink::SetPredictionLimit(0);
+            s.pred_applied = -1;
             s.phase = Phase::Draining;
             ++s.drains;
             LOG_INFO(Lib_Pad, "jstars resim: boundary {}: {}; prediction off, finishing the predicted frames",
                      s.boundaries, why);
+            LOG_INFO(Lib_Pad, "jstars netplay: resim off after frame {} (lockstep from here): {}", s.last_run, why);
             Net::GameLink::TraceNote("phase", "prediction off: " + why);
         }
         return;
@@ -1151,6 +1183,10 @@ void RecordCosts(State& s) {
         s.seen_saves = c.saves;
         const auto& t = s.snap.LastSaveTiming();
         s.c_save.Add(t.total_ms);
+        if (t.total_ms < 100.0) { // the arm's first save (100+ ms) is a one-off, not the per-frame cost
+            s.save_ewma = s.save_samples == 0 ? t.total_ms : s.save_ewma + 0.1 * (t.total_ms - s.save_ewma);
+            ++s.save_samples;
+        }
         s.c_save_park.Add(t.park_ms);
         s.c_save_engine.Add(t.prep_ms + t.engine_ms);
         if (t.full) {
@@ -1531,6 +1567,12 @@ std::string StallState(void* ctx) {
                                   s.dirty ? (s.dirty->Armed() ? "armed" : "not armed") : "off",
                                   q.GateEnabled() ? (q.Closed() ? "CLOSED" : "open") : "off",
                                   arb == nullptr ? "none" : (arb->LockedNow() ? "HELD" : "free"));
+    // Present gate (a held present / vblank wait is a hypothesis for the multi-second intro freezes) and the pacing rate.
+    const auto pg = PresentGate::GetTotals();
+    out += fmt::format("; present gate {} (in re-run {}; gated flips {}, vblank waits {}, GPU idle waits {} / {} "
+                       "timed out); vblank pacing rate {:+.3f} %",
+                       PresentHeld() ? "HOLDING" : "open", InResim() ? "yes" : "no", pg.flips, pg.vblank_waits,
+                       pg.idle_waits, pg.idle_timeouts, (Net::Pace::Global().Rate() - 1.0) * 100.0);
     static constexpr const char* kState[] = {"free", "running", "parked", "leaving", "held"};
     for (u32 i = 0; i < q.WorkerCount(); ++i) {
         const auto st = q.State(static_cast<int>(i));

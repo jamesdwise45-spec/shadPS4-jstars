@@ -35,6 +35,9 @@ struct TimeSyncParams {
     double far_offset = 1.0;
     double far_gain = 0.025;
     double far_max = 0.0;
+    // Speed-up cap of the far slew (0 = far_max, symmetric). A PC that is behind is usually the slow one and cannot run
+    // faster than it does, so the catch-up is mostly the leading PC braking (far_max) with a small throttle here.
+    double far_max_fast = 0.0;
 };
 
 class TimeSync {
@@ -81,7 +84,8 @@ public:
             return 0.0;
         if (p_.far_max > 0 && std::fabs(off) >= p_.far_offset) {
             const double f = -p_.far_gain * off;
-            return f < -p_.far_max ? -p_.far_max : (f > p_.far_max ? p_.far_max : f);
+            const double up = p_.far_max_fast > 0 ? p_.far_max_fast : p_.far_max;
+            return f < -p_.far_max ? -p_.far_max : (f > up ? up : f);
         }
         double s = -p_.gain * off;
         if (s < -p_.max_slow)

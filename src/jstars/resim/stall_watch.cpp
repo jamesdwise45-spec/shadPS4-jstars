@@ -7,6 +7,7 @@
 #include <thread>
 #include <algorithm>
 #include <cstdio>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -220,7 +221,15 @@ void Watch() {
 u32 ThresholdSeconds() {
     static const u32 s = [] {
         const char* v = std::getenv("JSTARS_STALL_DUMP_S");
-        return v != nullptr && *v != '\0' ? static_cast<u32>(std::strtoul(v, nullptr, 10)) : 10u;
+        if (v != nullptr && *v != '\0') {
+            return static_cast<u32>(std::strtoul(v, nullptr, 10));
+        }
+        // Linked online matches: 2 s, so the multi-second freezes testers hit (both PCs waiting on one) leave a dump.
+        // Offline (run-ahead) and the replay player keep 10 s.
+        const char* np = std::getenv("JSTARS_NETPLAY");
+        const std::string_view role = np != nullptr ? np : "";
+        const bool linked = role.substr(0, 4) == "host" || role.substr(0, 5) == "join:";
+        return linked ? 2u : 10u;
     }();
     return s;
 }

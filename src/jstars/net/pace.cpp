@@ -19,7 +19,7 @@ void Pacer::SetRate(double rate) {
         return;
     if (!(rate > 0.0) || !std::isfinite(rate))
         rate = 1.0;
-    const double adj = std::clamp(rate - 1.0, -kMaxAdjust, kMaxAdjust);
+    const double adj = std::clamp(rate - 1.0, -kMaxSlow, kMaxAdjust);
     rate_ppb_.store(int64_t(std::llround(adj * 1e9)), std::memory_order_relaxed);
 }
 

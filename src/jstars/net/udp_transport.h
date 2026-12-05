@@ -116,6 +116,9 @@ public:
     // received datagram is held `lag_us` before Receive hands it up (both copies set it: lag each way), and every
     // sent datagram is dropped with probability `loss_pct` / 100 (deterministic per seed).
     void SetTestImpairment(int64_t lag_us, double loss_pct, uint64_t seed);
+    // Test-only jitter on top of the lag (JSTARS_NETPLAY_TEST_JITTER_MS): each received datagram is held a further
+    // 0..jitter_us (uniform, deterministic per seed); arrival order is kept.
+    void SetTestJitter(int64_t jitter_us, uint64_t seed);
     struct ImpairStats {
         uint64_t held = 0, dropped = 0;
     };
@@ -129,6 +132,9 @@ private:
         std::vector<uint8_t> bytes;
     };
     int64_t lag_us_ = 0;
+    int64_t jitter_us_ = 0;
+    uint64_t jitter_rng_ = 0;
+    int64_t last_due_ = 0;
     uint32_t loss_ppm_ = 0;
     uint64_t rng_ = 0;
     std::deque<Held> held_;

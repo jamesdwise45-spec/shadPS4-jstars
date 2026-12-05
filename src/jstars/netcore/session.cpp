@@ -337,7 +337,7 @@ Frame Session::RemoteConfirmed() const {
 double Session::LocalPos(int64_t now) const {
     if (state_ != State::Running)
         return 0.0;
-    const double period = double(kTickUs) / (1.0 + sync_.ClockRateAdjust());
+    const double period = FrameUs() / (1.0 + sync_.ClockRateAdjust());
     const double frac = std::clamp(double(now - last_adv_us_) / period, 0.0, 1.0);
     return double(cur_) + frac;
 }
@@ -956,10 +956,10 @@ void Session::HandleGame(int peer, const Proto::Game& g) {
             q.Confirm(blk.start + k, blk.inputs[size_t(k)]);
     }
     if (r.rtt.n > 0) {
-        const double one_way = r.rtt.srtt * 0.5 * 1000.0 / double(kTickUs);
+        const double one_way = r.rtt.srtt * 0.5 * 1000.0 / FrameUs();
         const double remote_pos = double(g.frame) + g.phase / 256.0;
         // Our position when the packet arrived (it may have waited in the receive queue meanwhile).
-        const double waited = double(now_ - arrival_) * (1.0 + sync_.ClockRateAdjust()) / double(kTickUs);
+        const double waited = double(now_ - arrival_) * (1.0 + sync_.ClockRateAdjust()) / FrameUs();
         const double local_adv = LocalPos(now_) - waited - (remote_pos + one_way);
         const double remote_adv = (g.flags & Proto::kFlagAdv) ? g.adv / 64.0 : std::nan("");
         sync_.Sample(peer, local_adv, remote_adv);
