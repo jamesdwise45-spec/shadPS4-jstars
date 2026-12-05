@@ -271,12 +271,18 @@ std::vector<std::pair<std::string, std::string>> NetplayEnv(const NetplayProfile
     put("JSTARS_NETPLAY_LOAD_SYNC", std::to_string(std::clamp(p.load_sync, 0, 2)));
     put("JSTARS_NETPLAY_EPOCH", std::to_string(p.epoch_s));
     put("JSTARS_FIGHTSTATE", p.fightstate);
-    // developer switches that must never reach a tester's match
-    for (const char* k : {"JSTARS_NETPLAY_TEST_LAG_MS", "JSTARS_NETPLAY_TEST_LOSS_PCT",
-                          "JSTARS_NETPLAY_TEST_SEED", "JSTARS_NETPLAY_TEST_LAG_WHEN",
-                          // lobby sessions only (the lobby sets them itself)
-                          "JSTARS_NETPLAY_NONCE", "JSTARS_NETPLAY_SID", "JSTARS_NETPLAY_TOKEN",
-                          "JSTARS_NETPLAY_KEY"}) {
+    // developer switches that must never reach a tester's match; the TEST ONLY lobby autopilot (lobby_autopilot.h,
+    // JSTARS_LOBBY_AUTOPILOT set) keeps the test impairment so automated pairs can run with lag and loss
+    const char* ap = std::getenv("JSTARS_LOBBY_AUTOPILOT");
+    const bool autopilot = ap != nullptr && *ap != '\0';
+    if (!autopilot) {
+        for (const char* k : {"JSTARS_NETPLAY_TEST_LAG_MS", "JSTARS_NETPLAY_TEST_LOSS_PCT",
+                              "JSTARS_NETPLAY_TEST_SEED", "JSTARS_NETPLAY_TEST_LAG_WHEN"}) {
+            env.emplace_back(k, std::string());
+        }
+    }
+    // lobby sessions only (the lobby sets them itself)
+    for (const char* k : {"JSTARS_NETPLAY_NONCE", "JSTARS_NETPLAY_SID", "JSTARS_NETPLAY_TOKEN", "JSTARS_NETPLAY_KEY"}) {
         env.emplace_back(k, std::string());
     }
     return env;
