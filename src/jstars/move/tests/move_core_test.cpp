@@ -432,7 +432,23 @@ int main(int argc, char** argv) {
         q.stick_yaw = 0;
         q.ly = 1;
         PreOut o = Pre(t, s, q);
-        CHECK(o.request == kActGuard && std::fabs(s.preset_z - t.wd_speed) < 1e-3f, "squat wavedash");
+        CHECK(o.request == kActStep && (s.flags & kFlagWdStep) && std::fabs(s.preset_z - t.wd_speed) < 1e-3f,
+              "squat wavedash requests the step (its look), our slide preset");
+        { // the step starts: our slide minus the step's drive; then per tick; position mode if the step stood still
+            FighterState w = s;
+            PostIn st = After(1102, kActStep);
+            st.a70_z = 7.5f;
+            PostOut po = Post(t, w, st, kActJump);
+            CHECK(po.set_impulse && std::fabs(po.imp_z - (t.wd_speed - 7.5f)) < 1e-3f && (w.flags & kFlagSlide),
+                  "wavedash step: slide minus the step's drive");
+            w.vel_x = w.vel_z = 0; // the step overrode the velocity
+            po = Post(t, w, After(1103, kActStep), kActStep);
+            CHECK(po.add_pos && po.pos_dz > 0 && (w.flags & kFlagWdPos), "step ignored the impulse: position moves");
+            w.slide_x = w.slide_z = 0.5f;
+            PreIn e = Idle(1104, kActStep);
+            PreOut eo = Pre(t, w, e);
+            CHECK(eo.request == kActStand && (w.flags & kFlagWdStep) == 0, "slide spent: the step ends in stand");
+        }
         FighterState a = Fresh(kActStand);
         Post(t, a, After(1200, kActJump), kActStand);
         PreIn air = q;
@@ -444,7 +460,8 @@ int main(int argc, char** argv) {
         PreIn land = Idle(1204, kActJump);
         land.phase_kind = 5;
         o = Pre(t, a, land);
-        CHECK(o.request == kActGuard && (a.flags & kFlagPreset), "and slides on landing");
+        CHECK(o.request == kActStep && (a.flags & kFlagPreset) && (a.flags & kFlagWdStep),
+              "and slides on landing (as the step)");
     }
 
     { // H10: a reversal changes the velocity at once, the facing over face_smooth_ticks

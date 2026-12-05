@@ -454,6 +454,26 @@ u64 Cam2Of(int i) {
     return 0;
 }
 
+// The player object of a player slot (ctrl+0x10), as 0x38810 finds it: manager = 0xd3930(*(eboot+0x7e6f40)),
+// player = *(mgr + 0x20 + 8 * slot); *(player + 0x8) = the fighter object it controls (+0x8 = fighter index).
+// The HUD (0x39250 -> 0x3b920(slot)), the team lists and every "fighter of player N" lookup go through it.
+u64 PlayerObj(s32 slot) {
+    if (slot < 0 || slot > 7) {
+        return 0;
+    }
+    const u64 root = Rd<u64>(g_base + 0x7e6f40);
+    if (root == 0) {
+        return 0;
+    }
+    u64 x = Rd<u64>(root + 0x8);
+    if (x == 0) {
+        const u64 r0 = Rd<u64>(root);
+        x = r0 ? Rd<u64>(r0 + 0x88) : 0;
+    }
+    const u64 mgr = x ? Rd<u64>(x + 0x30) : 0;
+    return mgr ? Rd<u64>(mgr + 0x20 + 8ull * u64(slot)) : 0;
+}
+
 // H11 experiment (probe runs only): exp 1 swaps the controller source; exp 2 swaps pad index, player slot, source and
 // replay slot (the outgoing fighter then reads the COM's virtual pad of the partner's slot) and points the outgoing
 // fighter's battle camera at the partner (+0xf4). The AI list nodes are logged for the next step.
@@ -462,6 +482,21 @@ void SwapControl(int a, int b, int exp) {
     if (ca == 0 || cb == 0) {
         return;
     }
+    // the player objects of both slots: each points at the fighter it controls; swapped with the slots below, so
+    // "player 0's fighter" (HUD face, name, bars, team lists) becomes the incoming fighter. Only when both point
+    // where we expect (else the layout is not the one 0x38810 reads and nothing is touched).
+    const s32 slot_a = Rd<s32>(ca + 0x10), slot_b = Rd<s32>(cb + 0x10);
+    const u64 pa = exp >= 2 ? PlayerObj(slot_a) : 0, pb = exp >= 2 ? PlayerObj(slot_b) : 0;
+    const u64 fa = FighterObj(a), fb = FighterObj(b);
+    const bool players_ok = pa && pb && fa && fb && Rd<u64>(pa + 0x8) == fa && Rd<u64>(pb + 0x8) == fb;
+    if (players_ok && g_tuning.ls_hud_swap) {
+        Wr<u64>(pa + 0x8, fb);
+        Wr<u64>(pb + 0x8, fa);
+    }
+    LOG_INFO(Lib_Pad, "jstars move: switch players slot {} p {:#x} -> f{} | slot {} p {:#x} -> f{} | {}", slot_a, pa,
+             pa ? Rd<s32>(Rd<u64>(pa + 0x8) + 0x8, -1) : -1, slot_b, pb,
+             pb ? Rd<s32>(Rd<u64>(pb + 0x8) + 0x8, -1) : -1,
+             players_ok ? (g_tuning.ls_hud_swap ? "swapped" : "match, not swapped") : "layout mismatch");
     const u32 offs2[] = {0x8, 0x10, 0x14, 0x18};
     const u32 offs1[] = {0x14};
     const u32* offs = exp >= 2 ? offs2 : offs1;
@@ -856,6 +891,10 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         }
         if (out.set_gravity_scale) {
             Wr<float>(f.grav + kGravScale, out.gravity_scale);
+        }
+        if (out.add_pos && f.tf) {
+            Wr<float>(f.tf + kTfPos, Rd<float>(f.tf + kTfPos) + out.pos_dx);
+            Wr<float>(f.tf + kTfPos + 8, Rd<float>(f.tf + kTfPos + 8) + out.pos_dz);
         }
         LogEvent(*s, f.idx, tick, in.action, ev0);
     }

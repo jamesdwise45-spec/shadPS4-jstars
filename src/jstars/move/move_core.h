@@ -97,6 +97,8 @@ struct Tuning {
     float wd_height = 1.5f;      // or: lower than this above the takeoff height
     float wd_speed = 18.0f;      // slide speed at full stick tilt (scaled by tilt)
     float wd_friction = 4.0f;    // slide friction (per second)
+    bool wd_step = true;         // owner 12-05: the wavedash plays the character's step (16) as the visual; our
+                                 // slide moves it and ends it (below slide_min_speed -> stand, or guard with R1)
     float wd_fall_t = 8.0f;      // gravity time forced on an airborne wavedash (lands in about 1 tick)
 
     // 11. leader switch (H11): L2 + a right-stick flick. Detection only for now (event + probe log); the switch
@@ -118,6 +120,7 @@ struct Tuning {
                                     // 0.48 -> 1.39 u/tick over the last 5 start ticks on top of our speed)
     bool dash_in_skip = false;      // H9 (off: run e, the timer write did not end the start phase; the first-tick drive does the work): push the dash's script phase timer past the dash-in on the start tick
     float dash_in_seconds = 0.54f;  // dash-in length (16 ticks) [R: run c 0.54 cut phase 1 to 9 ticks, run d 2.0 did nothing]; the timer is *(P+0x150) +0x10 (state +0x18, s +0x1c)
+    bool ls_hud_swap = true;        // H11: swap the player objects' fighter (HUD face / name / bars follow the switch)
     bool ls_suppress_l2 = true;     // H11: clear L2 on the switch tick (the stock support call)
     int ls_experiment = 0;          // H11 probe runs only: 1 = swap the controller sources of leader and partner
     bool probe_queue = false;       // log the arbiter queue (kind, id, flags, prio, phase) on each tick it is not empty
@@ -209,7 +212,9 @@ inline constexpr std::uint32_t kFlagPreset = 1u << 5;      // the next guard sta
 inline constexpr std::uint32_t kFlagAir = 1u << 6;         // we own the horizontal air velocity (slide_x/z)
 inline constexpr std::uint32_t kFlagBlockJumped = 1u << 7; // this jump came from a block jump
 inline constexpr std::uint32_t kFlagWavedash = 1u << 8;    // airborne wavedash: down now, guard-slide on landing
-inline constexpr std::uint32_t kFlagL2Hold = 1u << 10;     // H11: L2 of a switch still held: hidden from the game
+inline constexpr std::uint32_t kFlagL2Hold = 1u << 10;
+inline constexpr std::uint32_t kFlagWdStep = 1u << 11; // wavedash: the game's step (16) plays, the slide is ours
+inline constexpr std::uint32_t kFlagWdPos = 1u << 12;  // ... and the step ignored the impulse: we move the position     // H11: L2 of a switch still held: hidden from the game
 inline constexpr std::uint32_t kFlagBlockCancel = 1u << 9; // this guard came from a block cancel (R1 out of an attack)
 inline constexpr std::uint32_t kFlagKeepYaw = 1u << 4;  // guard-slide start: facing pointed at the target for the
                                                         // pick (no auto-turn), put back to keep_yaw after it
@@ -324,6 +329,8 @@ struct PostOut {
     int stamina = 0;
     bool set_gravity_scale = false;
     float gravity_scale = 0;
+    bool add_pos = false;          // move the transform position by (pos_dx, pos_dz) this tick (wavedash step that
+    float pos_dx = 0, pos_dz = 0;  // ignores the impulse)
 };
 
 /// Before the arbiter picks (once per tick per player fighter).

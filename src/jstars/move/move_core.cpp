@@ -113,10 +113,12 @@ void ForEachField(Tuning& t, F&& f) {
     f("wd_speed", t.wd_speed);
     f("wd_friction", t.wd_friction);
     f("wd_fall_t", t.wd_fall_t);
+    f("wd_step", t.wd_step);
     f("face_smooth_ticks", t.face_smooth_ticks);
     f("dash_start_drive", t.dash_start_drive);
     f("dash_in_skip", t.dash_in_skip);
     f("dash_rm_comp", t.dash_rm_comp);
+    f("ls_hud_swap", t.ls_hud_swap);
     f("dash_in_seconds", t.dash_in_seconds);
     f("ls_suppress_l2", t.ls_suppress_l2);
     f("ls_experiment", t.ls_experiment);
@@ -312,8 +314,9 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
     const int buf = std::max(1, t.buffer_ticks);
     const bool hitstun = t.InHitstun(in.action);
     const bool our_dash = in.action == kActDash && (s.flags & kFlagDash) != 0;
+    const bool wd_step = in.action == kActStep && (s.flags & kFlagWdStep) != 0;
     const bool sliding = (s.flags & kFlagSlide) != 0 &&
-                         (in.action == kActStand || in.action == kActGuard || in.action == kActTurn);
+                         (in.action == kActStand || in.action == kActGuard || in.action == kActTurn || wd_step);
 
     // ---- input buffers ----------------------------------------------------------------------------------------------
     if (in.r2.pressed) {
@@ -520,6 +523,17 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
         Note(s, kEvSlideStep, tick);
     }
 
+    // wavedash step: the step pose lasts while our slide runs; below slide_min_speed it ends (guard with R1 held)
+    if (wd_step && out.request < 0 && !in.queue_full && in.grounded &&
+        ((s.flags & kFlagSlide) == 0 || std::hypot(s.slide_x, s.slide_z) < t.slide_min_speed)) {
+        if (in.r1.held) {
+            RequestGuard(out, s, in, in.yaw);
+        } else {
+            out.request = kActStand;
+        }
+        s.flags &= ~(kFlagWdStep | kFlagWdPos | kFlagSlide);
+    }
+
     // ---- 6. guard-slide start (owner 12-05: skip the auto-turn) -------------------------------------------------------
     // R1 in a run, our dash or a skid goes straight into guard with the current facing. The arbiter inserts its
     // auto-turn (id 4) when the facing is far from the lock target, so for the pick the facing points at the target
@@ -550,7 +564,13 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
             Preset(s, in.stick_yaw, speed, t.wd_friction);
             Note(s, kEvWavedash, tick);
             if (squat && !in.queue_full && (out.request < 0 || out.request == kActJump)) {
-                RequestGuard(out, s, in, in.yaw); // still on the ground: straight into the slide
+                if (t.wd_step) {
+                    out.request = kActStep; // still on the ground: the step's look, our slide
+                    s.flags |= kFlagWdStep;
+                    s.flags &= ~kFlagWdPos;
+                } else {
+                    RequestGuard(out, s, in, in.yaw); // still on the ground: straight into the slide
+                }
                 s.jump_until = 0;
                 s.flags &= ~(kFlagAir | kFlagBlockJumped);
             } else if (low) {
@@ -585,7 +605,13 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
                     if (!wd) {
                         Preset(s, std::atan2(vx, vz), std::hypot(vx, vz), t.slide_friction);
                     }
-                    RequestGuard(out, s, in, in.yaw);
+                    if (wd && t.wd_step) {
+                        out.request = kActStep;
+                        s.flags |= kFlagWdStep;
+                        s.flags &= ~kFlagWdPos;
+                    } else {
+                        RequestGuard(out, s, in, in.yaw);
+                    }
                 } else if (std::hypot(vx, vz) >= t.slide_min_speed) {
                     s.flags |= kFlagSlide; // skid in the landing (stand), dash stop friction
                     s.slide_x = vx;
@@ -693,7 +719,7 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         const bool from_dash = pre_action == kActDash && (s.flags & kFlagDash) != 0;
         const bool from_run = pre_action == kActRun;
         const bool from_skid = (pre_action == kActStand || pre_action == kActTurn || pre_action == kActGuard ||
-                                pre_action == t.followup_attack) &&
+                                pre_action == t.followup_attack || pre_action == kActStep) &&
                                (s.flags & kFlagSlide) != 0;
         float vx = s.vel_x, vz = s.vel_z;
         if (from_dash) {
@@ -705,7 +731,8 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         }
         const float speed = std::hypot(vx, vz);
         float fric = -1;
-        if (in.action == kActGuard && (s.flags & kFlagPreset) != 0) {
+        const bool wd_step = in.action == kActStep && (s.flags & kFlagWdStep) != 0;
+        if ((in.action == kActGuard || wd_step) && (s.flags & kFlagPreset) != 0) {
             vx = s.preset_x; // attack cancel or wavedash: the preset slide
             vz = s.preset_z;
             fric = s.preset_fric;
@@ -729,10 +756,13 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         if (in.action != kActGuard) {
             s.flags &= ~(kFlagPreset | kFlagBlockCancel);
         }
+        if (in.action != kActStep) {
+            s.flags &= ~(kFlagWdStep | kFlagWdPos);
+        }
         if (fric >= 0) {
             out.set_impulse = true;
-            out.imp_x = vx;
-            out.imp_z = vz;
+            out.imp_x = vx - (wd_step ? in.a70_x : 0.0f); // the step's own drive is cancelled: the slide is ours
+            out.imp_z = vz - (wd_step ? in.a70_z : 0.0f);
             out.decay = fric;
             out.hold = 0;
             s.flags |= kFlagSlide;
@@ -753,6 +783,31 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
             s.slide_z = vz;
             Note(s, kEvAirCarry, tick);
         }
+    } else if ((s.flags & kFlagSlide) != 0 && in.action == kActStep && (s.flags & kFlagWdStep) != 0) {
+        // wavedash step: our slide every tick, the step's drive cancelled. Run b: the step's phases override the
+        // velocity (stock step: drive 7.5 + impulse 10.75 but 0 u/tick after its first tick). If last tick moved
+        // much less than the slide asked, move the position ourselves for the rest of this step.
+        const float want = std::hypot(s.slide_x, s.slide_z);
+        const float keep = std::max(0.0f, 1.0f - s.slide_fric * kTick);
+        if ((s.flags & kFlagWdPos) == 0 && want >= t.slide_min_speed &&
+            std::hypot(s.vel_x, s.vel_z) < 0.3f * want / std::max(keep, 1e-3f)) {
+            s.flags |= kFlagWdPos;
+        }
+        out.set_impulse = true;
+        out.decay = 0;
+        out.hold = 0;
+        if (s.flags & kFlagWdPos) {
+            out.imp_x = -in.a70_x;
+            out.imp_z = -in.a70_z;
+            out.add_pos = true;
+            out.pos_dx = s.slide_x * kTick;
+            out.pos_dz = s.slide_z * kTick;
+        } else {
+            out.imp_x = s.slide_x - in.a70_x;
+            out.imp_z = s.slide_z - in.a70_z;
+        }
+        s.slide_x *= keep;
+        s.slide_z *= keep;
     } else if ((s.flags & kFlagSlide) != 0 &&
                (in.action == kActStand || in.action == kActGuard || in.action == kActTurn ||
                 in.action == t.followup_attack)) {
