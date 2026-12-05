@@ -1,0 +1,560 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// move_v1.cpp -- see move_v1.h. Addresses: research/MOVEMENT_CODE_MAP.md, measured fields:
+// research/MOVEMENT_BASELINE.md.
+
+#include "jstars/move/move_v1.h"
+
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+#include "common/logging/log.h"
+#include "common/path_util.h"
+#include "common/singleton.h"
+#include "common/types.h"
+#include "core/linker.h"
+#include "jstars/m0/safe_copy.h"
+#include "jstars/mode/mode.h"
+#include "jstars/move/move_core.h"
+#include "jstars/net/game_link.h"
+
+namespace JStars::Move {
+
+namespace {
+
+// ---- eboot v1.02 addresses ----------------------------------------------------------------------------------------
+constexpr u64 kBattleSlot = 0x7e5bb8; // battle object; +0x90 fighter table, +0x50 tick (message clock)
+constexpr u64 kPick = 0x512a0;        // arbiter per-frame pick (msg 2)
+constexpr std::array<u8, 13> kPickPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41,
+                                              0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+constexpr u64 kHitCopy = 0x2b790; // attacker: hit record -> P+0xc10 (msg 0x22)
+constexpr std::array<u8, 13> kHitCopyPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41,
+                                                 0x56, 0x53, 0x50, 0x48, 0x89, 0xfb};
+constexpr u64 kRequest = 0x2eea0; // request(P, kind, kind, prio): msg 0x17 to the arbiter
+constexpr std::array<u8, 11> kRequestPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53};
+constexpr u64 kSnap = 0x2e680; // snap facing to a stick (P, &stick): the game's camera-relative direction
+constexpr std::array<u8, 10> kSnapPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec};
+
+// fighter object: +0x8 index, +0x18 component table. Components (slot): 0 transform, 1 input, 3 arbiter, 4 action
+// player wrapper (+0x28 = P), 6 status, 8 gravity, 9 ground.
+constexpr u32 kTfPos = 0x90, kTfVel = 0xb0, kTfYaw = 0xc4, kTfSetDirSlot = 0xa0;
+constexpr u32 kCtrl = 0x200, kCtrlSource = 0x14, kCtrlHeld = 0x1c, kCtrlPressed = 0x24, kCtrlLx = 0x2e8,
+              kCtrlRy = 0x2f4, kCtrlMasks = 0x2f8, kCtrlCamera = 0x37c;
+constexpr u32 kCmdCross = 7, kCmdR1 = 8, kCmdR2 = 9;
+constexpr u32 kPIdx = 0x8, kPTarget = 0xc, kPAction = 0xb4, kPPhaseKind = 0x160, kPA70 = 0xa70, kPA80 = 0xa80,
+              kPDecay = 0xad0, kPHold = 0xad4, kPBe4 = 0xbe4, kPTurn = 0xc04;
+constexpr u32 kStStamina = 0xb8, kStCost = 0x118, kStDrain = 0x11c;
+constexpr u32 kGravT = 0x28, kGravScale = 0x30;
+constexpr u32 kGroundBits = 0x80, kGrounded = 1u << 2;
+constexpr u32 kArbQueueCount = 0x80, kArbQueueMax = 8;
+
+using PickFn = u64(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64);
+using RequestFn = u32(PS4_SYSV_ABI*)(u64, u32, u32, float);
+using SnapFn = void(PS4_SYSV_ABI*)(u64, u64);
+using SetDirFn = void(PS4_SYSV_ABI*)(u64, u64);
+
+u64 g_base = 0;
+u64 g_block = 0; // absolute address of the Block
+PickFn g_pick = nullptr;
+PickFn g_hit = nullptr;
+RequestFn g_request = nullptr;
+SnapFn g_snap = nullptr;
+std::atomic<bool> g_tried{false};
+std::atomic<bool> g_active{false};
+
+Tuning g_tuning;        // read and written on the game's main thread only (pad read and battle tick)
+std::uint64_t g_digest = 0;
+std::filesystem::file_time_type g_tuning_time{};
+bool g_tuning_file = false;
+u64 g_boundaries = 0;
+std::atomic<u32> g_log_lines{0};
+constexpr u32 kMaxLogLines = 4000;
+
+template <class T>
+T Rd(u64 a, T dflt = T{}) {
+    T v{};
+    return a >= 0x10000 && M0::SafeCopy(&v, reinterpret_cast<const void*>(a), sizeof(T)) ? v : dflt;
+}
+template <class T>
+void Wr(u64 a, T v) {
+    if (a >= 0x10000) {
+        M0::SafeWrite(reinterpret_cast<void*>(a), &v, sizeof(T));
+    }
+}
+
+std::filesystem::path TuningPath() {
+    return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "jstars" / "movement_tuning.json";
+}
+
+void LoadTuning(bool first) {
+    const auto path = TuningPath();
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (!exists) {
+        if (first || g_tuning_file) {
+            g_tuning = Tuning{};
+            g_tuning_file = false;
+            g_digest = g_tuning.Digest();
+            LOG_INFO(Lib_Pad, "jstars move: tuning: built-in defaults (no {}), digest {:016x}", path.string(),
+                     g_digest);
+        }
+        return;
+    }
+    const auto when = std::filesystem::last_write_time(path, ec);
+    if (!first && g_tuning_file && when == g_tuning_time) {
+        return;
+    }
+    std::ifstream in{path, std::ios::binary};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    Tuning t;
+    std::string note;
+    if (!ParseTuning(ss.str(), &t, &note)) {
+        LOG_ERROR(Lib_Pad, "jstars move: tuning file {} not used: {}", path.string(), note);
+        g_tuning_time = when; // do not retry until it changes
+        g_tuning_file = true;
+        return;
+    }
+    g_tuning = t;
+    g_tuning_time = when;
+    g_tuning_file = true;
+    g_digest = g_tuning.Digest();
+    LOG_INFO(Lib_Pad, "jstars move: tuning {} from {} (digest {:016x}){}{}: {}", first ? "loaded" : "re-loaded",
+             path.string(), g_digest, note.empty() ? "" : "; ", note, TuningJson(g_tuning));
+}
+
+#ifdef _WIN32
+void PutAbsJump(u8* at, u64 target) {
+    at[0] = 0x48; // mov rax, imm64
+    at[1] = 0xB8;
+    std::memcpy(at + 2, &target, 8);
+    at[10] = 0xFF; // jmp rax
+    at[11] = 0xE0;
+}
+
+template <size_t N>
+bool Matches(u64 off, const std::array<u8, N>& bytes) {
+    return std::memcmp(reinterpret_cast<const void*>(g_base + off), bytes.data(), N) == 0;
+}
+
+template <size_t N>
+bool EntryHook(u64 off, const std::array<u8, N>& prologue, void* hook, PickFn* orig, const char* name) {
+    static_assert(N >= 12);
+    u8* fn = reinterpret_cast<u8*>(g_base + off);
+    if (!Matches(off, prologue)) {
+        LOG_WARNING(Lib_Pad, "jstars move: {} (eboot+{:#x}) is not the v1.02 code; hook refused", name, off);
+        return false;
+    }
+    u8* tramp = static_cast<u8*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (tramp == nullptr) {
+        return false;
+    }
+    std::memcpy(tramp, prologue.data(), N);
+    PutAbsJump(tramp + N, reinterpret_cast<u64>(fn + N));
+    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    DWORD old = 0;
+    if (!VirtualProtect(fn, N, PAGE_EXECUTE_READWRITE, &old)) {
+        return false;
+    }
+    std::array<u8, N> patch{};
+    patch.fill(0x90);
+    PutAbsJump(patch.data(), reinterpret_cast<u64>(hook));
+    *orig = reinterpret_cast<PickFn>(tramp);
+    std::memcpy(fn, patch.data(), N);
+    DWORD ignored = 0;
+    VirtualProtect(fn, N, old, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), fn, N);
+    return true;
+}
+#endif
+
+// The unused tail of the eboot's writable PT_LOAD mapping (between p_vaddr + p_memsz and the p_align end): the game
+// never addresses it, it reads zero at boot, and it is inside the eboot_data region of the snapshot and fight hash.
+u64 FindBlock() {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    for (s32 i = 0;; ++i) {
+        Core::Module* m = linker->GetModule(i);
+        if (m == nullptr) {
+            return 0;
+        }
+        if (m->GetBaseAddress() != g_base) {
+            continue;
+        }
+        for (const auto& ph : m->elf.GetProgramHeader()) {
+            if (static_cast<u32>(ph.p_type) != 1 || (static_cast<u32>(ph.p_flags) & 2) == 0 || ph.p_align == 0) {
+                continue;
+            }
+            const u64 used = ph.p_vaddr + ph.p_memsz;
+            const u64 end = (used + ph.p_align - 1) & ~(ph.p_align - 1);
+            const u64 start = (used + 0xff) & ~u64(0xff);
+            if (end >= start && end - start >= sizeof(Block)) {
+                LOG_INFO(Lib_Pad, "jstars move: state block at eboot+{:#x} ({} bytes; .bss ends at eboot+{:#x}, "
+                                  "mapping at eboot+{:#x})",
+                         start, sizeof(Block), used, end);
+                return g_base + start;
+            }
+            LOG_WARNING(Lib_Pad, "jstars move: .bss tail eboot+{:#x}..{:#x} too small for the state block ({} bytes)",
+                        used, end, sizeof(Block));
+        }
+        return 0;
+    }
+}
+
+// ---- per-fighter view ------------------------------------------------------------------------------------------------
+
+struct Fighter {
+    int idx = -1;
+    u64 comps = 0, tf = 0, input = 0, ctrl = 0, arb = 0, P = 0, status = 0, grav = 0, ground = 0;
+};
+
+u64 Comp(u64 comps, u32 slot) {
+    return Rd<u64>(comps + 8ull * slot);
+}
+
+bool Lookup(u64 arb, Fighter* f) {
+    const u64 fobj = Rd<u64>(arb + 0x10);
+    if (fobj == 0) {
+        return false;
+    }
+    f->idx = Rd<s32>(fobj + 0x8, -1);
+    f->comps = Rd<u64>(fobj + 0x18);
+    if (f->idx < 0 || f->idx >= kMaxFighters || f->comps == 0) {
+        return false;
+    }
+    f->arb = arb;
+    f->tf = Comp(f->comps, 0);
+    f->input = Comp(f->comps, 1);
+    const u64 wrap = Comp(f->comps, 4);
+    f->P = wrap ? Rd<u64>(wrap + 0x28) : 0;
+    f->status = Comp(f->comps, 6);
+    f->grav = Comp(f->comps, 8);
+    f->ground = Comp(f->comps, 9);
+    f->ctrl = f->input ? f->input + kCtrl : 0;
+    return f->tf && f->input && f->P && f->status && f->grav && f->ground &&
+           Rd<s32>(f->P + kPIdx, -1) == f->idx;
+}
+
+// Controller source: 1 local pad, 2 online records, 3 CPU, 4 replay.
+bool PlayerControlled(const Fighter& f) {
+    const s32 src = Rd<s32>(f.ctrl + kCtrlSource, 0);
+    return src == 1 || src == 2 || src == 4;
+}
+
+u32 Tick() {
+    const u64 battle = Rd<u64>(g_base + kBattleSlot);
+    return battle ? static_cast<u32>(Rd<u64>(battle + 0x50)) : 0;
+}
+
+Buttons Btn(const Fighter& f, u32 cmd) {
+    const u32 mask = Rd<u32>(f.ctrl + kCtrlMasks + 4 * cmd);
+    Buttons b;
+    if (mask != 0) {
+        b.held = (Rd<u32>(f.ctrl + kCtrlHeld) & mask) == mask;
+        b.pressed = b.held && (Rd<u32>(f.ctrl + kCtrlPressed) & mask) != 0;
+    }
+    return b;
+}
+
+float Yaw(const Fighter& f) {
+    return Rd<float>(f.tf + kTfYaw);
+}
+
+void SetYaw(const Fighter& f, float yaw) {
+    alignas(16) float dir[4] = {std::sin(yaw), 0.0f, std::cos(yaw), 0.0f};
+    const u64 vt = Rd<u64>(f.tf);
+    const u64 fn = vt ? Rd<u64>(vt + kTfSetDirSlot) : 0;
+    if (fn != 0) {
+        reinterpret_cast<SetDirFn>(fn)(f.tf, reinterpret_cast<u64>(dir));
+    }
+}
+
+bool StickActive(const Fighter& f, const Tuning& t) {
+    const float lx = Rd<float>(f.ctrl + kCtrlLx), ly = Rd<float>(f.ctrl + kCtrlLx + 4);
+    return std::hypot(lx, ly) >= t.stick_deadzone;
+}
+
+// The world yaw of the left stick by the game's own camera math (0x2e680 turns the facing to it); the facing is put
+// back by the caller (or replaced).
+bool StickYaw(const Fighter& f, const Tuning& t, float* out) {
+    if (!StickActive(f, t) || Rd<float>(f.P + kPBe4) <= 1e-6f) {
+        return false;
+    }
+    g_snap(f.P, f.ctrl + kCtrlLx);
+    *out = Yaw(f);
+    return true;
+}
+
+bool TargetYaw(const Fighter& f, float* out) {
+    const s32 tgt = Rd<s32>(f.P + kPTarget, -1);
+    if (tgt < 0 || tgt >= kMaxFighters || tgt == f.idx) {
+        return false;
+    }
+    const u64 battle = Rd<u64>(g_base + kBattleSlot);
+    const u64 table = battle ? Rd<u64>(battle + 0x90) : 0;
+    const u64 tobj = table ? Rd<u64>(table + 8ull * tgt) : 0;
+    const u64 tcomps = tobj ? Rd<u64>(tobj + 0x18) : 0;
+    const u64 ttf = tcomps ? Comp(tcomps, 0) : 0;
+    if (ttf == 0) {
+        return false;
+    }
+    const float dx = Rd<float>(ttf + kTfPos) - Rd<float>(f.tf + kTfPos);
+    const float dz = Rd<float>(ttf + kTfPos + 8) - Rd<float>(f.tf + kTfPos + 8);
+    if (dx * dx + dz * dz < 1e-4f) {
+        return false;
+    }
+    *out = std::atan2(dx, dz);
+    return true;
+}
+
+Block* GetBlock() {
+    return reinterpret_cast<Block*>(g_block);
+}
+
+void LogEvent(const FighterState& s, int fighter, u32 tick, int action, u32 events_before) {
+    if (s.events == events_before || g_log_lines.load() >= kMaxLogLines) {
+        return;
+    }
+    g_log_lines.fetch_add(1);
+    LOG_INFO(Lib_Pad, "jstars move: tick {} fighter {} action {} event {} (dash spd {:.2f} yaw {:.1f} age {})", tick,
+             fighter, action, s.last_event, s.dash_spd, s.dash_yaw * 57.2958f, s.dash_age);
+}
+
+thread_local int t_depth = 0;
+
+PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    Fighter f;
+    const bool outer = t_depth == 0;
+    bool run = false;
+    int pre_action = 0;
+    u32 tick = 0;
+    FighterState* s = nullptr;
+    const Tuning& t = g_tuning;
+    if (outer && g_active.load(std::memory_order_relaxed) && Lookup(arb, &f) && PlayerControlled(f)) {
+        tick = Tick();
+        Block* b = GetBlock();
+        if (b->magic != kBlockMagic) {
+            std::memset(b, 0, sizeof(Block));
+            b->magic = kBlockMagic;
+            b->version = 1;
+        }
+        if (b->tuning_digest != g_digest) {
+            b->tuning_digest = g_digest;
+        }
+        s = &b->f[f.idx];
+        pre_action = Rd<s32>(f.P + kPAction);
+        if (s->magic != kStateMagic || tick + 1 < s->done_tick) {
+            // first use, or a new battle (its clock starts again)
+            std::memset(s, 0, sizeof(FighterState));
+            s->magic = kStateMagic;
+            s->prev_action = pre_action;
+            s->action_tick = tick;
+        }
+        run = s->done_tick != tick + 1;
+    }
+    if (run) {
+        ++GetBlock()->ticks;
+        PreIn in;
+        in.tick = tick;
+        in.action = pre_action;
+        in.phase_kind = Rd<s32>(f.P + kPPhaseKind);
+        in.grounded = (Rd<u32>(f.ground + kGroundBits) & kGrounded) != 0;
+        in.cross = Btn(f, kCmdCross);
+        in.r1 = Btn(f, kCmdR1);
+        in.r2 = Btn(f, kCmdR2);
+        in.lx = Rd<float>(f.ctrl + kCtrlLx);
+        in.ly = Rd<float>(f.ctrl + kCtrlLx + 4);
+        in.ry = Rd<float>(f.ctrl + kCtrlRy);
+        if (Rd<s32>(f.ctrl + kCtrlSource) == 1 && (Rd<u32>(f.ctrl + kCtrlCamera) & 2) != 0) {
+            in.ry = -in.ry; // the local-pad path applied this player's camera invert
+        }
+        in.yaw = Yaw(f);
+        // The stick's world yaw only when a dash rule may use it (finding it turns the facing; put back below).
+        const bool dash_now = in.action == kActDash && (s->flags & kFlagDash) != 0;
+        const bool wants =
+            (t.dash || t.dash_cancel) && (dash_now || in.r2.pressed || (s->dash_until && tick < s->dash_until) ||
+                                          (s->cancel_until && tick < s->cancel_until));
+        if (wants) {
+            in.stick_yaw_ok = StickYaw(f, t, &in.stick_yaw);
+            in.target_ok = TargetYaw(f, &in.target_yaw);
+        }
+        const float be4 = Rd<float>(f.P + kPBe4);
+        if (be4 > 1e-6f) {
+            in.vel_x = Rd<float>(f.tf + kTfVel) / be4;
+            in.vel_z = Rd<float>(f.tf + kTfVel + 8) / be4;
+        }
+        in.a70_x = Rd<float>(f.P + kPA70);
+        in.a70_z = Rd<float>(f.P + kPA70 + 8);
+        in.stamina = Rd<s32>(f.status + kStStamina);
+        in.queue_full = Rd<s32>(arb + kArbQueueCount) >= s32(kArbQueueMax);
+        const u32 ev0 = s->events;
+        const PreOut out = Pre(t, *s, in);
+        if (out.set_yaw) {
+            SetYaw(f, out.yaw);
+        } else if (in.stick_yaw_ok) {
+            SetYaw(f, in.yaw);
+        }
+        if (out.set_gravity_scale) {
+            Wr<float>(f.grav + kGravScale, out.gravity_scale);
+        }
+        if (out.kick_gravity_t && Rd<float>(f.grav + kGravT) < out.gravity_t) {
+            Wr<float>(f.grav + kGravT, out.gravity_t);
+        }
+        if (out.request >= 0 && Rd<s32>(arb + kArbQueueCount) < s32(kArbQueueMax)) {
+            g_request(f.P, u32(out.request), u32(out.request), t.request_prio);
+        }
+        LogEvent(*s, f.idx, tick, in.action, ev0);
+    }
+    ++t_depth;
+    const u64 r = g_pick(arb, a1, a2, a3, a4, a5);
+    --t_depth;
+    if (run) {
+        PostIn in;
+        in.tick = tick;
+        in.action = Rd<s32>(f.P + kPAction);
+        in.phase_kind = Rd<s32>(f.P + kPPhaseKind);
+        in.yaw = Yaw(f);
+        if (t.dash && in.action == kActDash && (in.action != pre_action || (s->flags & kFlagDash) == 0)) {
+            in.stick_yaw_ok = StickYaw(f, t, &in.stick_yaw);
+            in.target_ok = TargetYaw(f, &in.target_yaw);
+        }
+        in.a70_x = Rd<float>(f.P + kPA70);
+        in.a70_z = Rd<float>(f.P + kPA70 + 8);
+        in.stamina = Rd<s32>(f.status + kStStamina);
+        const u32 ev0 = s->events;
+        const PostOut out = Post(t, *s, in, pre_action);
+        if (out.set_yaw) {
+            SetYaw(f, out.yaw);
+        } else if (in.stick_yaw_ok) {
+            SetYaw(f, in.yaw);
+        }
+        if (out.set_impulse) {
+            Wr<float>(f.P + kPA80, out.imp_x);
+            Wr<float>(f.P + kPA80 + 8, out.imp_z);
+            Wr<float>(f.P + kPDecay, out.decay);
+            Wr<float>(f.P + kPHold, out.hold);
+        }
+        if (out.set_turn_rate) {
+            Wr<float>(f.P + kPTurn, out.turn_rate);
+        }
+        if (out.zero_costs) {
+            Wr<s32>(f.status + kStCost, 0);
+            Wr<s32>(f.status + kStDrain, 0);
+        }
+        if (out.set_stamina) {
+            Wr<s32>(f.status + kStStamina, out.stamina);
+        }
+        if (out.set_gravity_scale) {
+            Wr<float>(f.grav + kGravScale, out.gravity_scale);
+        }
+        LogEvent(*s, f.idx, tick, in.action, ev0);
+    }
+    return r;
+}
+
+PS4_SYSV_ABI u64 HitHook(u64 P, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    if (g_active.load(std::memory_order_relaxed)) {
+        const s32 idx = Rd<s32>(P + kPIdx, -1);
+        if (idx >= 0 && idx < kMaxFighters) {
+            Block* b = GetBlock();
+            if (b->magic == kBlockMagic && b->f[idx].magic == kStateMagic) {
+                OnConnect(b->f[idx], Tick(), Rd<s32>(P + kPAction));
+            }
+        }
+    }
+    return g_hit(P, a1, a2, a3, a4, a5);
+}
+
+void Install() {
+#ifdef _WIN32
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    for (s32 i = 0;; ++i) {
+        Core::Module* m = linker->GetModule(i);
+        if (m == nullptr) {
+            break;
+        }
+        if (m->name == "eboot.bin" || m->name == "eboot" || m->file.stem().string() == "eboot") {
+            g_base = m->GetBaseAddress();
+            break;
+        }
+    }
+    if (g_base == 0) {
+        LOG_WARNING(Lib_Pad, "jstars move: no eboot yet");
+        return;
+    }
+    if (!Matches(kRequest, kRequestPrologue) || !Matches(kSnap, kSnapPrologue)) {
+        LOG_WARNING(Lib_Pad, "jstars move: request / snap code is not v1.02; movement v1 off");
+        return;
+    }
+    g_block = FindBlock();
+    if (g_block == 0) {
+        LOG_WARNING(Lib_Pad, "jstars move: no room for the state block; movement v1 off");
+        return;
+    }
+    g_request = reinterpret_cast<RequestFn>(g_base + kRequest);
+    g_snap = reinterpret_cast<SnapFn>(g_base + kSnap);
+    LoadTuning(true);
+    if (!EntryHook(kHitCopy, kHitCopyPrologue, reinterpret_cast<void*>(&HitHook), &g_hit, "hit record copy") ||
+        !EntryHook(kPick, kPickPrologue, reinterpret_cast<void*>(&PickHook), &g_pick, "arbiter pick")) {
+        LOG_WARNING(Lib_Pad, "jstars move: movement v1 off");
+        return;
+    }
+    g_active.store(true);
+    LOG_INFO(Lib_Pad, "jstars move: movement v1 ON (Enhanced, JSTARS_MOVE_V1=1): arbiter pick and hit copy hooked; "
+                      "player fighters only");
+#else
+    LOG_WARNING(Lib_Pad, "jstars move: not built on this platform");
+#endif
+}
+
+} // namespace
+
+bool On() {
+    static const bool on = [] {
+        const char* v = std::getenv("JSTARS_MOVE_V1");
+        const bool env = v != nullptr && v[0] == '1';
+        const bool enhanced = JStars::Mode::Allows(JStars::Mode::Feature::GameplayChanges);
+        if (env && !enhanced) {
+            LOG_INFO(Lib_Pad, "jstars move: JSTARS_MOVE_V1=1 ignored in Base mode");
+        }
+        return env && enhanced;
+    }();
+    return on;
+}
+
+void OnPadRead(bool boundary) {
+    if (!On()) {
+        return;
+    }
+    if (!g_tried.load(std::memory_order_acquire)) {
+        static std::mutex m;
+        std::lock_guard lk(m);
+        if (!g_tried.load(std::memory_order_relaxed)) {
+            Install();
+            g_tried.store(true, std::memory_order_release);
+        }
+    }
+    // Live tuning, offline only: a netplay session keeps the table it started with (both PCs must run the same rules).
+    if (boundary && g_active.load() && ++g_boundaries % 30 == 0 && !JStars::Net::GameLink::Enabled()) {
+        LoadTuning(false);
+    }
+}
+
+std::uint64_t BlockOffset() {
+    return g_block ? g_block - g_base : 0;
+}
+
+} // namespace JStars::Move

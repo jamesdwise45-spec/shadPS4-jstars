@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// move_core.h -- movement overhaul v1, the pure part (host tests, no emulator): the tuning table, the per-fighter
+// state kept in guest memory, and the per-tick rules. move_v1.cpp reads the game, calls Pre / Post around the action
+// arbiter's per-frame pick (eboot 0x512a0) and applies what they return.
+//
+// Rules (research/MOVEMENT_OVERHAUL_PLAN.md section H, owner v3): Enhanced only, player-controlled fighters only.
+// Everything here is a pure function of the fighter's game state, the synced pad input the game already holds for
+// this tick and the FighterState below (which lives in guest memory, so the snapshot, resim and the fight hash cover
+// it). No host clock, no host randomness.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace JStars::Move {
+
+// ---- tuning --------------------------------------------------------------------------------------------------------
+
+// Every number of the prototype. Speeds in game units per second (the game's own unit: run 6, stock dash loop 14),
+// angles in degrees, times in game ticks (30 per second). Defaults are the built-in values; a JSON file overrides any
+// subset (keys = the member names).
+struct Tuning {
+    // feature switches
+    bool fast_fall = true;
+    bool block_jump = true;
+    bool dash = true;
+    bool dash_cancel = true;
+    bool free_movement = true;
+    bool guard_slide = true;
+
+    // shared
+    float request_prio = 100.0f; // priority of our native action requests (the game's own are 1..3)
+    float stick_deadzone = 0.3f; // left stick magnitude below this = neutral
+    int buffer_ticks = 4;        // input buffer of every new input
+    int hitstun_lo = 47;         // damage / reaction action ids (seen: 47, 49, 55, 56, 58, 60, 62, 64; 83 is the
+    int hitstun_hi = 82;         // charge, so the range stops below it): nothing new starts from these
+
+    // 1. fast fall (right stick down flick in the air)
+    float ff_hi = 0.7f;            // right stick down past this ...
+    float ff_lo = 0.3f;            // ... coming from below this ...
+    int ff_flick_ticks = 2;        // ... within this many ticks
+    float ff_gravity_scale = 4.2f; // gravity scale (gravity +0x30) while fast falling; the stock jump uses 1.4
+    float ff_t_kick = 0.0f;        // if > 0: gravity time (+0x28) raised to at least this on activation (s)
+
+    // 2. block jump (R1 held, Cross, Cross)
+    int bj_window = 8; // second Cross within this many ticks of the first
+
+    // 3. ground dash
+    float dash_burst_speed = 16.0f;    // speed of the burst (first dash_burst_ticks ticks)
+    float dash_run_speed = 14.0f;      // speed while R2 stays held after the burst (stock dash loop: 14)
+    int dash_burst_ticks = 6;          // length of the burst
+    int dash_rhythm_ticks = 3;         // last ticks of the burst where a re-dash keeps top speed
+    float dash_turn_slow = 30.0f;      // turn rate (deg/tick) at speed 0
+    float dash_turn_fast = 6.0f;       // turn rate (deg/tick) at burst speed
+    float dash_skid_angle = 100.0f;    // stick this far from the dash direction = skid turn
+    float dash_skid_decel = 2.0f;      // speed lost per tick while skidding
+    float dash_reverse_angle = 135.0f; // stick flip + R2 inside the burst = instant reversal
+    float dash_early_factor = 0.6f;    // re-dash before the rhythm window: speed times this
+    float dash_redash_accel = 1.5f;    // speed gained per tick toward the target after a slow re-dash
+    float dash_settle_decel = 1.0f;    // speed lost per tick from burst to run speed
+    float dash_stop_friction = 6.0f;   // skid after release: the game's impulse decay (per second, P+0xad0)
+
+    // 4. dash cancel (R2 during an attack after it connected)
+    std::vector<int> cancel_actions; // action ids that may be cancelled; empty = the built-in list (23..46, 88..97)
+
+    // 5. movement is free: no stamina spent by these action ids
+    std::vector<int> free_actions; // empty = the built-in list (8, 9, 10, 11, 16, 22)
+
+    // 6. guard-slide (R1 during a dash or run keeps the speed)
+    float slide_friction = 3.0f; // impulse decay while sliding (per second, P+0xad0)
+    float slide_min_speed = 1.0f; // slower than this: no slide (stock dead stop)
+
+    bool InHitstun(int action) const {
+        return action >= hitstun_lo && action <= hitstun_hi;
+    }
+    bool CancelAllowed(int action) const;
+    bool Free(int action) const;
+    // FNV-1a 64 over every value (goes into the guest block, so the fight hash sees two different tables).
+    std::uint64_t Digest() const;
+};
+
+/// Overrides `t` with the keys of a JSON object. Unknown keys and bad values are listed in `note` (not fatal). False
+/// only when the text is not a JSON object.
+bool ParseTuning(std::string_view json_text, Tuning* t, std::string* note);
+/// The table as JSON (every key, the current values).
+std::string TuningJson(const Tuning& t);
+
+// ---- game constants (CUSA01593 v1.02, research/MOVEMENT_BASELINE.md) ------------------------------------------------
+
+inline constexpr int kActStand = 0, kActGuard = 1, kActTurn = 4, kActJump = 8, kActRun = 10, kActDash = 11,
+                     kActStep = 16, kActFreeFall = 22, kActCharge = 83;
+
+// ---- per-fighter state (guest memory, fixed layout) -----------------------------------------------------------------
+
+inline constexpr std::uint32_t kStateMagic = 0x3156534du; // "MSV1"
+
+struct FighterState {
+    std::uint32_t magic;
+    std::uint32_t done_tick;    // tick + 1 of the last Pre (0 = never)
+    std::uint32_t flags;        // kFlag*
+    std::int32_t prev_action;   // action after the last Post
+    std::uint32_t action_tick;  // tick the current action started
+    std::uint32_t hit_tick;     // tick + 1 of the last connect of an own attack (0 = none)
+    std::int32_t hit_action;    // action id during that connect
+    std::uint32_t cross_tick;   // tick + 1 of the last Cross press with R1 held (0 = none)
+    std::uint32_t jump_until;   // block jump buffered until this tick + 1 (0 = none)
+    std::uint32_t dash_until;   // R2 (dash) buffered until this tick + 1
+    std::uint32_t cancel_until; // R2 (dash cancel) buffered until this tick + 1
+    std::uint32_t ff_tick;      // tick + 1 of the last right stick down flick
+    float ry1, ry2;             // right stick y one and two ticks ago (down = +1)
+    float dash_yaw;             // dash direction (rad, 0 = +z, dir = (sin, cos))
+    float dash_spd;             // dash speed (u/s)
+    std::int32_t dash_age;      // ticks since the burst (re)started
+    float vel_x, vel_z;         // horizontal velocity of the last tick (u/s)
+    std::int32_t stamina_pre;   // stamina before the arbiter ran this tick
+    std::uint32_t events;       // count of rule events (debug, also hashed)
+    std::int32_t last_event;    // kEv* of the last event
+    std::uint32_t last_event_tick;
+    std::uint32_t reserved[9];
+};
+static_assert(sizeof(FighterState) == 128);
+
+inline constexpr std::uint32_t kFlagFastFall = 1u << 0;
+inline constexpr std::uint32_t kFlagDash = 1u << 1;    // our dash model runs this action
+inline constexpr std::uint32_t kFlagSlide = 1u << 2;   // guard-slide (or dash skid) carried into the action
+inline constexpr std::uint32_t kFlagStopping = 1u << 3; // we requested the end of the dash
+
+enum Event : std::int32_t {
+    kEvNone = 0,
+    kEvFastFall = 1,
+    kEvBlockJump = 2,
+    kEvDashStart = 3,
+    kEvDashReverse = 4,  // flip + R2 in the burst
+    kEvDashRhythm = 5,   // re-dash in the rhythm window
+    kEvDashEarly = 6,    // re-dash before the window
+    kEvDashLate = 7,     // re-dash after the burst
+    kEvDashStop = 8,
+    kEvDashCancel = 9,
+    kEvSlide = 10,
+    kEvStaminaKept = 11,
+    kEvDashRequest = 12,
+};
+
+inline constexpr std::uint32_t kBlockMagic = 0x564f4d4au; // "JMOV"
+inline constexpr int kMaxFighters = 9;
+
+struct Block {
+    std::uint32_t magic;
+    std::uint32_t version;
+    std::uint64_t tuning_digest;
+    std::uint32_t ticks; // Pre calls that ran (all fighters)
+    std::uint32_t reserved[11];
+    FighterState f[kMaxFighters];
+};
+static_assert(sizeof(Block) == 64 + 128 * kMaxFighters);
+
+// ---- per-tick rules -----------------------------------------------------------------------------------------------
+
+struct Buttons {
+    bool held = false, pressed = false;
+};
+
+// What the game shows for one player fighter this tick (read before the arbiter's pick).
+struct PreIn {
+    std::uint32_t tick = 0;
+    int action = 0;
+    int phase_kind = 0;
+    bool grounded = true;
+    Buttons cross, r1, r2;
+    float lx = 0, ly = 0; // left stick (game floats, -1..1)
+    float ry = 0;         // right stick y, down = +1 (camera invert undone)
+    float yaw = 0;        // facing (rad)
+    bool stick_yaw_ok = false;
+    float stick_yaw = 0;  // world yaw of the left stick (the game's own camera math), valid if stick_yaw_ok
+    bool target_ok = false;
+    float target_yaw = 0; // yaw toward the lock-on target, valid if target_ok
+    float vel_x = 0, vel_z = 0; // horizontal velocity of the last tick (u/s)
+    float a70_x = 0, a70_z = 0; // the game's drive velocity (u/s) as of the last tick
+    int stamina = 0;
+    bool queue_full = false;    // the arbiter's request queue has no room
+};
+
+struct PreOut {
+    int request = -1;              // action id to request natively (-1 = none)
+    bool set_yaw = false;
+    float yaw = 0;
+    bool set_gravity_scale = false;
+    float gravity_scale = 0;
+    bool kick_gravity_t = false;
+    float gravity_t = 0;
+};
+
+// Read after the pick (the action may have changed inside it).
+struct PostIn {
+    std::uint32_t tick = 0;
+    int action = 0;
+    int phase_kind = 0;
+    float yaw = 0;
+    bool stick_yaw_ok = false;
+    float stick_yaw = 0;
+    bool target_ok = false;
+    float target_yaw = 0;
+    float a70_x = 0, a70_z = 0;
+    int stamina = 0;
+};
+
+struct PostOut {
+    bool set_yaw = false;
+    float yaw = 0;
+    bool set_impulse = false;      // P+0xa80 (x, z) and the decay P+0xad0 / hold P+0xad4
+    float imp_x = 0, imp_z = 0;
+    float decay = 0, hold = 0;
+    bool set_turn_rate = false;    // P+0xc04
+    float turn_rate = 0;
+    bool zero_costs = false;       // status +0x118 / +0x11c (stamina cost of this action)
+    bool set_stamina = false;
+    int stamina = 0;
+    bool set_gravity_scale = false;
+    float gravity_scale = 0;
+};
+
+/// Before the arbiter picks (once per tick per player fighter).
+PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in);
+/// After the pick. `pre_action` = the action the fighter had in Pre.
+PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action);
+/// An attack of this fighter connected (the game copied a hit record to P+0xc10).
+void OnConnect(FighterState& s, std::uint32_t tick, int action);
+
+/// Smallest signed difference a - b of two angles (rad), in (-pi, pi].
+float AngleDiff(float a, float b);
+
+} // namespace JStars::Move
