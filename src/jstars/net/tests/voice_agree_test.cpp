@@ -179,5 +179,81 @@ int main(int argc, char** argv) {
         CHECK(at >= 103 && at <= 106, "the next line's end agreed on time (frame %lld)", (long long)at);
     }
 
+    { // resim: the game plays the next line when it sees the previous one end. Copy 1 rewinds often
+      // (depth 1..9, like a join PC predicting the other player's input); its re-runs must see what
+      // copy 0 (no rewinds) sees, frame by frame, also when a rewind goes back over a frame where the
+      // game started a new line (the 17248 desync, session 4de16971d1973b98).
+        struct Game {
+            std::map<uint64_t, int64_t> start; // frame the current line started (CRI status in guest memory)
+            int plays = 0;
+        };
+        const std::vector<uint64_t> ids = {101, 202, 303};
+        auto len = [](uint64_t id, int c, int n) { return int64_t(20 + id % 7 + (c + n + int(id)) % 3); };
+        auto real = [&](const Game& g, uint64_t id, int64_t f, int c) -> uint32_t {
+            const auto it = g.start.find(id);
+            if (it == g.start.end()) return 0;
+            return f - it->second < len(id, c, g.plays) ? 2u : 3u;
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool rewinds = pass == 1;
+            Voice::Agree a[2];
+            Game g[2];
+            std::vector<uint8_t> pub[2];
+            std::vector<std::map<uint64_t, uint32_t>> seen[2];
+            std::map<int64_t, Game> kept; // copy 1's saved game state per frame
+            const int lag = 16, frames = 3000;
+            uint64_t rng = 12345;
+            int rewound = 0;
+            // One frame of one copy: agreement, then the game reads each player and plays on an end.
+            auto step = [&](int c, int64_t f) {
+                if (int64_t(pub[c].size()) == f) pub[c].push_back(a[c].LocalAux());
+                const uint8_t aux0 = f >= lag ? pub[0][size_t(f - lag)] : 0;
+                const uint8_t aux1 = f >= lag ? pub[1][size_t(f - lag)] : 0;
+                a[c].OnFrame(f, aux0, aux1, c);
+                std::map<uint64_t, uint32_t> m;
+                for (const uint64_t id : ids) {
+                    const uint32_t s = a[c].OnStatus(id, real(g[c], id, f, c));
+                    m[id] = s;
+                    if (f == 5 || s == 3) { // first line at frame 5, the next one when the game sees an end
+                        g[c].start[id] = f;
+                        ++g[c].plays;
+                        a[c].OnStatus(id, 2); // the game's own status read right after Play
+                    }
+                }
+                if (int64_t(seen[c].size()) == f) seen[c].push_back(m); else seen[c][size_t(f)] = m;
+            };
+            for (int64_t f = 0; f < frames; ++f) {
+                step(0, f);
+                kept[f] = g[1];
+                step(1, f);
+                rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+                if (rewinds && f > 20 && (rng >> 33) % 3 == 0) {
+                    const int64_t depth = 1 + int64_t((rng >> 40) % 9);
+                    const int64_t to = f - depth + 1;
+                    g[1] = kept[to];
+                    for (int64_t r = to; r <= f; ++r) {
+                        kept[r] = g[1];
+                        step(1, r);
+                    }
+                    ++rewound;
+                }
+            }
+            int first_diff = -1;
+            for (int64_t f = 0; f < frames && first_diff < 0; ++f) {
+                if (seen[0][size_t(f)] != seen[1][size_t(f)]) first_diff = int(f);
+            }
+            CHECK(first_diff < 0, "%s: copy 1's game sees what copy 0's sees every frame (first difference at %d)",
+                  rewinds ? "with rewinds" : "no rewinds", first_diff);
+            CHECK(g[0].plays == g[1].plays && g[0].plays > 100, "%s: same lines played (%d, %d)",
+                  rewinds ? "with rewinds" : "no rewinds", g[0].plays, g[1].plays);
+            CHECK(a[1].GetStats().timeouts == 0, "%s: no timeouts (%llu)", rewinds ? "with rewinds" : "no rewinds",
+                  (unsigned long long)a[1].GetStats().timeouts);
+            if (rewinds) {
+                std::printf("  resim: %d rewinds, %d lines, %llu unrestored\n", rewound, g[1].plays,
+                            (unsigned long long)a[1].GetStats().rewinds_unrestored);
+            }
+        }
+    }
+
     return Check::Finish("voice_agree_test");
 }

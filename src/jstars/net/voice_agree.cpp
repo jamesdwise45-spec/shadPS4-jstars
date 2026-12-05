@@ -32,6 +32,7 @@ uint32_t Agree::OnStatus(uint64_t id, uint32_t real) {
                     ends_[k].sum_after = uint8_t(ends_[k].sum_after - h);
                 }
                 e.cancelled = true;
+                e.cancelled_frame = frame_;
                 ++stats_.cancelled;
             }
         }
@@ -65,9 +66,41 @@ uint32_t Agree::OnStatus(uint64_t id, uint32_t real) {
     return shown;
 }
 
-void Agree::OnFrameUnknown(int64_t frame) {
+void Agree::BeginFrame(int64_t frame) {
     if (frame <= frame_) {
         ++stats_.rewinds;
+        Kept& k = kept_[size_t(uint64_t(frame) % uint64_t(kKeepFrames))];
+        if (frame >= 0 && k.frame == frame) {
+            // Back to the state the first run of `frame` began with: ends taken back since then are
+            // counted again, ends seen since then are forgotten (the re-run sees them anew), each
+            // player's track is what the game's reads found then.
+            const size_t n = std::min(k.ends, ends_.size());
+            for (size_t i = 0; i < n; ++i) {
+                End& e = ends_[i];
+                if (e.cancelled && e.cancelled_frame >= frame) {
+                    const uint8_t h = Hash(e.id, e.status);
+                    for (size_t j = i + 1; j < n; ++j) {
+                        ends_[j].sum_after = uint8_t(ends_[j].sum_after + h);
+                    }
+                    e.cancelled = false;
+                    e.cancelled_frame = -1;
+                    first_open_ = std::min(first_open_, i);
+                }
+            }
+            ends_.resize(n);
+            track_ = k.track;
+            sum_ = k.sum;
+            mismatch_since_ = k.mismatch_since;
+            base_local_ = k.base_local;
+            base0_ = k.base0;
+            base1_ = k.base1;
+            first_open_ = std::min(first_open_, ends_.size());
+        } else {
+            ++stats_.rewinds_unrestored;
+            if (mismatch_since_ >= frame) {
+                mismatch_since_ = -1;
+            }
+        }
         for (size_t i = 0; i < ends_.size(); ++i) {
             if (ends_[i].released >= frame) {
                 ends_[i].released = -1;
@@ -76,22 +109,25 @@ void Agree::OnFrameUnknown(int64_t frame) {
         }
     }
     frame_ = frame;
+    if (frame >= 0) {
+        Kept& k = kept_[size_t(uint64_t(frame) % uint64_t(kKeepFrames))];
+        k.frame = frame;
+        k.track = track_;
+        k.ends = ends_.size();
+        k.sum = sum_;
+        k.mismatch_since = mismatch_since_;
+        k.base_local = base_local_;
+        k.base0 = base0_;
+        k.base1 = base1_;
+    }
+}
+
+void Agree::OnFrameUnknown(int64_t frame) {
+    BeginFrame(frame);
 }
 
 void Agree::OnFrame(int64_t frame, uint8_t aux0, uint8_t aux1, int me) {
-    if (frame <= frame_) {
-        ++stats_.rewinds;
-        for (size_t i = 0; i < ends_.size(); ++i) {
-            if (ends_[i].released >= frame) {
-                ends_[i].released = -1;
-                first_open_ = std::min(first_open_, i);
-            }
-        }
-        if (mismatch_since_ >= frame) {
-            mismatch_since_ = -1;
-        }
-    }
-    frame_ = frame;
+    BeginFrame(frame);
     const uint8_t x0 = uint8_t(aux0 - base0_);
     const uint8_t x1 = uint8_t(aux1 - base1_);
     if (x0 == x1) {

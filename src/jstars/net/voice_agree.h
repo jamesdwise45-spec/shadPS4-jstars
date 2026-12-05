@@ -49,6 +49,7 @@ public:
 
     struct Stats {
         uint64_t ends_seen = 0, ends_released = 0, timeouts = 0, rewinds = 0, masked_reads = 0, cancelled = 0;
+        uint64_t rewinds_unrestored = 0; // rewinds to a frame with no kept state (deeper than kKeepFrames)
         int64_t max_wait = 0; // frames between seeing an end and its release (max)
     };
     const Stats& GetStats() const {
@@ -67,6 +68,7 @@ private:
         int64_t seen_frame;
         int64_t released = -1;
         bool cancelled = false; // taken back (active again before release)
+        int64_t cancelled_frame = -1;
     };
     struct Track {
         bool seen_active = false;
@@ -74,7 +76,21 @@ private:
         std::vector<size_t> ends; // this player's ends since it was last active (indices into ends_)
     };
     static constexpr int64_t kKeepFrames = 64; // deeper than any rewind
+    // The state as it was when a frame began (before its decisions and the game's status reads).
+    // A rewind (resim) puts it back: the re-run must see each player's status as the first run of
+    // that frame did, not as later frames left it (a line the game started after the saved frame
+    // would otherwise hide the end the game saw there, and the re-run takes another path).
+    struct Kept {
+        int64_t frame = -1;
+        std::unordered_map<uint64_t, Track> track;
+        size_t ends = 0;
+        uint8_t sum = 0;
+        int64_t mismatch_since = -1;
+        uint8_t base_local = 0, base0 = 0, base1 = 0;
+    };
+    void BeginFrame(int64_t frame);
     void AdvanceOpen();
+    std::vector<Kept> kept_ = std::vector<Kept>(size_t(kKeepFrames));
     size_t first_open_ = 0; // ends before this are released for good
     std::vector<End> ends_;
     std::unordered_map<uint64_t, Track> track_;
