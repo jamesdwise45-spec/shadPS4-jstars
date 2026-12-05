@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include "jstars/snapshot/page_tracker.h"
 
@@ -108,9 +110,18 @@ public:
         return other_pending.load(std::memory_order_relaxed);
     }
 
+    /// GPU-side write of [addr, addr+len): the GPU command thread (labels, fences, semaphores,
+    /// DMA), or a fence / download through the backing alias (no fault). `data` is what was
+    /// written. Per-frame epochs only: a rewind puts the game's bytes back and then these writes
+    /// again, in order (the GPU does not run the frames again). Any thread; never takes the
+    /// arbiter lock.
+    void NoteGpuWrite(uintptr_t addr, const void* data, size_t len);
+
     struct RestoreResult {
         u64 restored = 0;
         u64 skipped_other = 0; // pages with GPU-thread writes: those bytes kept, the rest put back
+        u64 gpu_writes = 0;    // noted GPU writes laid over the restored pages
+        u64 unnoted_other = 0; // GPU-thread fault with no noted write: old byte-diff merge used
     };
     /// Disarm(), then writes every journaled pre-image back (outside the arbiter lock).
     RestoreResult Restore(bool include_other);
@@ -158,6 +169,7 @@ public:
     u64 other_faults = 0; // faults from the other writer (GPU thread)
     u64 other_pages = 0;  // pages whose first write came from the other writer
     u64 dropped = 0;      // pages not journaled because the store was full
+    std::atomic<u64> gpu_noted{0}; // GPU writes noted (NoteGpuWrite)
     bool Overflow() const {
         return dropped != 0;
     }
@@ -166,11 +178,19 @@ private:
     struct Entry {
         uintptr_t page;
         bool other;
+        uintptr_t fault_addr; // the faulting write's address
     };
     struct Epoch {
         u64 tag;
-        size_t start;   // first entry index of this epoch
-        u64 dropped;    // `dropped` when the epoch began
+        size_t start;     // first entry index of this epoch
+        u64 dropped;      // `dropped` when the epoch began
+        size_t gpu_start; // first gpu_log index of this epoch
+    };
+    static constexpr size_t kGpuSmall = 64; // larger writes (downloads): their bytes at the rewind
+    struct GpuWrite {
+        uintptr_t addr;
+        size_t len;
+        std::array<u8, kGpuSmall> data; // the written bytes when len <= kGpuSmall
     };
     bool InRanges(uintptr_t addr) const;
     void Compact();     // arbiter lock held
@@ -190,6 +210,10 @@ private:
     // Pages the other writer's faults made writable since its last OnOtherWritesDone().
     std::vector<uintptr_t> other_lifted;
     std::atomic<bool> other_pending{false};
+    // GPU write log (own lock: written from the GPU and scheduler threads; order arbiter -> gpu_mtx)
+    std::mutex gpu_mtx;
+    std::vector<GpuWrite> gpu_log;
+    bool gpu_logging = false; // per-frame epochs armed (guarded by gpu_mtx, like `ranges` for Note)
     bool restoring = false; // RestoreToEpoch is copying outside the lock: no Compact()
     u8* slab = nullptr;
     size_t slab_committed = 0;
@@ -228,6 +252,13 @@ inline CowJournal::Fault GuestWriteFault(uintptr_t addr, bool other_writer) {
 }
 /// The GPU command processor finished a packet (liverpool.cpp): see CowJournal::OnOtherWritesDone.
 /// One atomic load when nothing is pending.
+/// GPU-side write to guest memory (see CowJournal::NoteGpuWrite); data null = read [addr, len).
+inline void GuestGpuWrote(const void* addr, size_t len, const void* data = nullptr) {
+    CowJournal* j = Detail::g_guest_journal.load(std::memory_order_acquire);
+    if (j != nullptr && j->Armed()) [[unlikely]] {
+        j->NoteGpuWrite(reinterpret_cast<uintptr_t>(addr), data != nullptr ? data : addr, len);
+    }
+}
 inline void GuestGpuWritesDone() {
     CowJournal* j = Detail::g_guest_journal.load(std::memory_order_acquire);
     if (j != nullptr && j->OtherPending()) [[unlikely]] {

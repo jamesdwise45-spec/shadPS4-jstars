@@ -205,6 +205,7 @@ struct State {
     std::unique_ptr<Snapshot::CowJournal> gpu;
     std::vector<Snapshot::CowJournal::Range> gpu_ranges;
     u64 gpu_range_bytes = 0, gpu_restored = 0, gpu_skipped_other = 0, gpu_idle_timeouts = 0;
+    u64 gpu_writes_back = 0, gpu_unnoted = 0;
     u64 gpu_peak = 0;
 
     // ownership: which fighter each player's stick moves (finalized frames only)
@@ -512,6 +513,8 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
         }
         s.gpu_restored += rr.restored;
         s.gpu_skipped_other += rr.skipped_other;
+        s.gpu_writes_back += rr.gpu_writes;
+        s.gpu_unnoted += rr.unnoted_other;
     }
     for (const SavedStack* p : todo) {
         std::memcpy(reinterpret_cast<void*>(p->lo), p->bytes.data(), p->bytes.size());
@@ -931,10 +934,10 @@ void LogStats(State& s, bool force) {
         LOG_INFO(Lib_Pad,
                  "jstars resim: rewind parts: {} saves with settled threads, {} not settled; {} stack copies ({} "
                  "KiB), {} stacks restored; GPU-mapped pages "
-                 "restored {} (GPU-thread pages kept {}), peak {} pages since a saved frame, {} GPU idle timeouts; "
+                 "restored {} (GPU-thread pages kept {}; {} GPU writes put back, {} GPU-thread pages without a noted write), peak {} pages since a saved frame, {} GPU idle timeouts; "
                  "{} configurations, {} drains; {} resumed reads fed the saved frame's player",
                  s.settled_saves, s.unsettled_saves, s.stack_copies, s.stack_bytes >> 10, s.stacks_restored,
-                 s.gpu_restored, s.gpu_skipped_other,
+                 s.gpu_restored, s.gpu_skipped_other, s.gpu_writes_back, s.gpu_unnoted,
                  s.gpu_peak, s.gpu_idle_timeouts, s.configs, s.drains, s.reader_fixups);
         const auto* dt = s.dirty ? &s.dirty->Stats() : nullptr;
         LOG_INFO(Lib_Pad,

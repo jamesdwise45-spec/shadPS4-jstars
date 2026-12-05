@@ -413,6 +413,113 @@ void GpuFirstThenGame() {
     RemoveVectoredExceptionHandler(veh);
     VirtualFree(mem, 0, MEM_RELEASE);
 }
+
+// GPU writes noted at their call sites (NoteGpuWrite) are laid over the restored pages; every game
+// byte goes back, also one written while a GPU-thread fault had the page open, and a label the
+// game reset after the GPU wrote it comes back as the GPU left it.
+void GpuNotedWrites() {
+    constexpr size_t P = 4096;
+    const size_t size = 4 * P;
+    u8* mem = static_cast<u8*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    for (size_t i = 0; i < size; ++i) {
+        mem[i] = u8(i * 13 + 5);
+    }
+    GuestArbiter arb(&RealOs, 48);
+    g_arb = &arb;
+    g_lo = g_hi = 0;
+    CowJournal journal(arb, 1 << 20);
+    void* veh = AddVectoredExceptionHandler(1, Veh);
+    g_journal = &journal;
+    const std::vector<u8> at1(mem, mem + size);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mem);
+    journal.ArmEpochs({{base, base + size}}, 1);
+    // the GPU command thread writes and notes; the packet end (OnOtherWritesDone) comes later
+    auto gpu_write = [&](size_t off, const void* v, size_t n) {
+        tl_gpu_thread = true;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        std::memcpy(mem + off, v, n);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        tl_gpu_thread = false;
+        journal.NoteGpuWrite(base + off, v, n);
+    };
+    auto game_write = [&](size_t off, u64 v) { std::memcpy(mem + off, &v, 8); };
+    const u64 label1 = 0x1111111111111111ull, label2 = 1, label3 = 0x3333333333333333ull;
+    // frame 1: GPU label on page 0; the game writes the same page before the packet ends
+    gpu_write(0x10, &label1, 8);
+    game_write(0x200, 0xaaaaaaaaaaaaaaaaull);
+    journal.OnOtherWritesDone();
+    game_write(0x208, 0xababababababababull);
+    // page 1: the game first, then a GPU label (no fault: the page is open), then a fence label
+    // the game resets afterwards (it consumed it)
+    game_write(P + 0x40, 0xbbbbbbbbbbbbbbbbull);
+    gpu_write(P + 0x80, &label3, 8);
+    gpu_write(P + 0x88, &label2, 8);
+    game_write(P + 0x88, 0);
+    journal.NewEpoch(2);
+    // frame 2: a download (large write) on page 2 after the game wrote that page
+    game_write(2 * P + 0x10, 0xccccccccccccccccull);
+    std::vector<u8> dl(256);
+    for (size_t i = 0; i < dl.size(); ++i) {
+        dl[i] = u8(0xf0 ^ i);
+    }
+    gpu_write(2 * P + 0x100, dl.data(), dl.size());
+    game_write(2 * P + 0x400, 0xddddddddddddddddull);
+    journal.OnOtherWritesDone();
+    CHECK(journal.gpu_noted.load() == 4);
+    CowJournal::RestoreResult rr;
+    CHECK(journal.RestoreToEpoch(1, false, &rr));
+    auto u64_at = [&](size_t off) {
+        u64 v = 0;
+        std::memcpy(&v, mem + off, 8);
+        return v;
+    };
+    CHECK(u64_at(0x10) == label1);
+    CHECK(u64_at(P + 0x80) == label3);
+    CHECK(u64_at(P + 0x88) == label2); // the game's reset went back with its frame
+    CHECK(std::memcmp(mem + 2 * P + 0x100, dl.data(), dl.size()) == 0);
+    // every other byte is frame 1's
+    auto game_bytes_back = [&] {
+        size_t bad = 0;
+        for (size_t x = 0; x < size; ++x) {
+            const bool gpu = (x >= 0x10 && x < 0x18) || (x >= P + 0x80 && x < P + 0x90) ||
+                             (x >= 2 * P + 0x100 && x < 2 * P + 0x200);
+            if (!gpu && mem[x] != at1[x]) {
+                ++bad;
+            }
+        }
+        return bad;
+    };
+    CHECK(game_bytes_back() == 0);
+    CHECK(rr.unnoted_other == 0);
+    CHECK(rr.skipped_other == 1); // page 0 had a GPU-thread fault (pages 1, 2: the game first)
+    CHECK(rr.gpu_writes == 4);
+    // the re-run writes the game's bytes again; a second rewind to the same frame
+    game_write(0x200, 0x5555555555555555ull);
+    game_write(P + 0x88, 0);
+    CHECK(journal.RestoreToEpoch(1, false, &rr));
+    CHECK(u64_at(0x10) == label1 && u64_at(P + 0x88) == label2);
+    CHECK(game_bytes_back() == 0);
+    // a GPU-thread write no call site noted: its bytes are kept the old way, and counted
+    journal.NewEpoch(3);
+    tl_gpu_thread = true;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    mem[3 * P + 0x20] = 0x77;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    tl_gpu_thread = false;
+    journal.OnOtherWritesDone();
+    game_write(3 * P + 0x40, 0x4444444444444444ull);
+    CHECK(journal.RestoreToEpoch(3, false, &rr));
+    CHECK(mem[3 * P + 0x20] == 0x77);
+    CHECK(std::memcmp(mem + 3 * P + 0x40, at1.data() + 3 * P + 0x40, 8) == 0);
+    CHECK(rr.unnoted_other == 1);
+    std::printf("  noted GPU writes: %llu put back, %llu pages restored\n",
+                (unsigned long long)rr.gpu_writes, (unsigned long long)rr.restored);
+    journal.Disarm();
+    g_journal = nullptr;
+    RemoveVectoredExceptionHandler(veh);
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
 #endif
 
 } // namespace
@@ -424,6 +531,7 @@ int main() {
     JournalOnMemory(true);
     EpochsOnMemory();
     GpuFirstThenGame();
+    GpuNotedWrites();
 #endif
     return JStars::Snapshot::Test::Finish("gpu_cow_test");
 }
