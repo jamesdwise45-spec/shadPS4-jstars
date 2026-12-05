@@ -82,6 +82,8 @@ void SetStatus(const StatusLine& status);
 bool StatusVisible();
 /// A copy of the status line as set (for a plain fallback when the art is missing).
 StatusLine CurrentStatus();
+/// "57 FPS" while the FPS counter is on (the status line shows it in place of the counter's own box), else "".
+std::string FpsText();
 /// True when a netplay screen is set.
 bool NetplayActive();
 /// Paints the current netplay screen over the whole screen.

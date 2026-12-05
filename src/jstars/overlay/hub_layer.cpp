@@ -64,6 +64,9 @@ void PaintPlainStatus() {
     if (st.delay_frames >= 0) {
         text += "  -  delay " + std::to_string(st.delay_frames);
     }
+    if (const std::string fps = HubPainter::FpsText(); !fps.empty()) {
+        text += "  -  " + fps; // the FPS counter's own box is hidden under the status line
+    }
     auto& io = ImGui::GetIO();
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     const ImVec2 sz = ImGui::CalcTextSize(text.c_str());
