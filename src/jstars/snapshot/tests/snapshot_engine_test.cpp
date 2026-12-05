@@ -63,6 +63,98 @@ void TestHash() {
     }
 }
 
+// Moving 8-byte words around inside a 1 KiB block must change the hash: a doubly linked list
+// whose nodes sit 64 bytes apart only swaps pointer values between nodes when it is relinked, and
+// a hash that sums each lane's words in any order sees no change (the engine then keeps a stale
+// chunk and a resim rewind tears the list: the attachment-list hang).
+void TestHashPermutation() {
+    Rng rng(9);
+    int unchanged = 0, trials = 0;
+    for (int i = 0; i < 4000; ++i) {
+        const size_t len = 64 + rng.Below(4096 - 64);
+        std::vector<u8> a(len);
+        for (auto& b : a) {
+            b = static_cast<u8>(rng.Next());
+        }
+        const size_t words = len / 8;
+        size_t w1 = rng.Below(words), w2;
+        if (i % 2 == 0) {
+            // Same lane (offset mod 64), other stripe.
+            const size_t lane = w1 % 8;
+            w2 = (rng.Below(words / 8) * 8) + lane;
+            if (w2 >= words) {
+                continue;
+            }
+        } else {
+            w2 = rng.Below(words);
+        }
+        u64 x, y;
+        std::memcpy(&x, a.data() + w1 * 8, 8);
+        std::memcpy(&y, a.data() + w2 * 8, 8);
+        if (w1 == w2 || x == y) {
+            continue;
+        }
+        const u64 h0 = Hash64(a.data(), len);
+        const u64 s0 = Hash64Scalar(a.data(), len);
+        std::memcpy(a.data() + w1 * 8, &y, 8);
+        std::memcpy(a.data() + w2 * 8, &x, 8);
+        ++trials;
+        unchanged += Hash64(a.data(), len) == h0;
+        unchanged += Hash64Scalar(a.data(), len) == s0;
+    }
+    CHECK(trials > 1000);
+    CHECK(unchanged == 0);
+    // Three-way rotation of list pointers (insert at the head of a list) within one block.
+    std::vector<u8> blk(1024, 0);
+    u64 vals[3] = {0x211495d40ull, 0x211495d80ull, 0x211495dc0ull};
+    for (int k = 0; k < 3; ++k) {
+        std::memcpy(blk.data() + 0x100 + k * 0x80 + 8, &vals[k], 8);
+    }
+    const u64 r0 = Hash64(blk.data(), blk.size());
+    for (int k = 0; k < 3; ++k) {
+        std::memcpy(blk.data() + 0x100 + k * 0x80 + 8, &vals[(k + 1) % 3], 8);
+    }
+    CHECK(Hash64(blk.data(), blk.size()) != r0);
+}
+
+// Engine in hash-detect mode: a frame whose only change is two pointers swapped between list
+// nodes 64 bytes apart is saved and restored exactly.
+void TestHashDetectSwap() {
+    std::vector<u8> mem(16 * 1024);
+    Rng rng(31);
+    for (auto& b : mem) {
+        b = static_cast<u8>(rng.Next());
+    }
+    RegionSet set;
+    set.Add("heap", mem.data(), mem.size());
+    set.Finalize();
+    Engine eng;
+    EngineConfig cfg;
+    cfg.mode = EngineConfig::Mode::Diff;
+    cfg.chunk_size = 1024;
+    cfg.max_frames = 8;
+    cfg.detect = EngineConfig::Detect::Hash;
+    CHECK(eng.Configure(set, cfg) == Status::Ok);
+    CHECK(eng.Save(1) == Status::Ok);
+    const std::vector<u8> f1 = mem;
+    auto swap_words = [&](size_t a, size_t b) {
+        u64 x, y;
+        std::memcpy(&x, mem.data() + a, 8);
+        std::memcpy(&y, mem.data() + b, 8);
+        std::memcpy(mem.data() + a, &y, 8);
+        std::memcpy(mem.data() + b, &x, 8);
+    };
+    swap_words(0x1d48, 0x1d88); // node->next of two nodes 64 bytes apart, same 1 KiB chunk
+    CHECK(eng.Save(2) == Status::Ok);
+    const std::vector<u8> f2 = mem;
+    mem[0x1d48] ^= 0x5a; // the frame after: any change
+    CHECK(eng.Save(3) == Status::Ok);
+    CHECK(eng.Load(2) == Status::Ok);
+    CHECK(mem == f2);
+    CHECK(eng.Load(1) == Status::Ok);
+    CHECK(mem == f1);
+}
+
 void TestParse() {
     RegionSet set;
     std::string err;
@@ -431,6 +523,8 @@ void TestSession() {
 
 int main() {
     TestHash();
+    TestHashPermutation();
+    TestHashDetectSwap();
     TestParse();
     TestJson();
     TestRing();
