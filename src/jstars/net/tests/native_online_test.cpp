@@ -116,7 +116,7 @@ void TestTranslation() {
     CHECK(QuantiseAxis(0.0f) == 127, "zero -> 127 (trunc(127.5))");
     // float: (1 + 1) / (2 / 255) truncates to 254 (as 0x34350 computes it in single precision)
     CHECK(QuantiseAxis(1.0f) >= 254 && QuantiseAxis(-1.0f) == 0, "ends");
-    CHECK(QuantiseAxis(2.0f) == 255 && QuantiseAxis(-2.0f) == 0, "clamped");
+    CHECK(QuantiseAxis(2.0f) == QuantiseAxis(1.0f) && QuantiseAxis(-2.0f) == 0, "clamped to [-1, 1]");
 }
 
 void TestCommand() {
@@ -125,7 +125,7 @@ void TestCommand() {
     CHECK(Command(t, 0x40) == 0x40, "cross");
     CHECK(Command(t, 0x80) == 0x80, "square alone: no combo");
     CHECK(Command(t, 0x80 | 0x200) == (0x80 | 0x200 | (1u << 14)), "square + R1 combo");
-    CHECK(Command(t, 0x4000) == ((1u << 20) | 0x100000), "LS left: any-direction action and 0x100000");
+    CHECK(Command(t, 0x4000) == 0x100000, "LS left: only the stick-held bit (mask 0xf000 needs all four)");
     CommandTable none;
     CHECK(Command(none, 0x4000) == 0x100000, "empty table: only the stick-held bit");
 
@@ -146,12 +146,27 @@ void TestCommand() {
     CHECK(Get32(rec) == 0x20 && Get32(rec + 0x10) == 0, "held circle: nothing new");
     EncodeRecord(l, t, Pad(0), rec);
     CHECK(Get32(rec) == 0 && Get32(rec + 0xC) == 0 && Get32(rec + 0x10) == 0, "released");
-    CommandTable inv = t;
-    inv.invert_ly = true;
+    // sticks: ly is negated (up = 254), rx / ry negated by the owner's camera invert options
     EncodeRecord(l, t, Pad(0, 128, 0), rec);
-    const uint8_t up = rec[5];
-    EncodeRecord(l, inv, Pad(0, 128, 0), rec);
-    CHECK(up == 0 && rec[5] >= 254, "ly inverted by the table (%u, %u)", up, rec[5]);
+    CHECK(rec[5] >= 254, "ly negated: up -> %u", rec[5]);
+    EncodeRecord(l, t, Pad(0, 128, 128, 255, 0), rec);
+    const uint8_t rx = rec[6], ry = rec[7];
+    CommandTable inv = t;
+    inv.invert_rx = true;
+    inv.invert_ry = true;
+    EncodeRecord(l, inv, Pad(0, 128, 128, 255, 0), rec);
+    CHECK(rx > 200 && ry > 200 && rec[6] < 60 && rec[7] < 60 && rx + rec[6] == 254 && ry + rec[7] == 254, "rx / ry inverted (%u %u -> %u %u)", rx, ry, rec[6],
+          rec[7]);
+
+    // the game's default masks (static read of 0x84a40..0x84b58)
+    const CommandTable d = DefaultCommandTable();
+    CHECK(d.known && d.mask[20] == 0xF000 && d.mask[14] == 0x280, "defaults");
+    CHECK(Command(d, 0x40) == (1u << 7), "cross -> action 7 (%#x)", Command(d, 0x40));
+    CHECK(Command(d, 0x80) == ((1u << 4) | (1u << 13)), "square -> actions 4, 13");
+    CHECK(Command(d, 0x80 | 0x200) == ((1u << 4) | (1u << 8) | (1u << 13) | (1u << 14)), "square + R1 (%#x)",
+          Command(d, 0x80 | 0x200));
+    CHECK(Command(d, 0x1000) == ((1u << 0) | 0x100000), "LS up -> action 0 and the stick-held bit");
+    CHECK(Command(d, GameButtons(Pad(0x8))) == (1u << 21), "OPTIONS -> action 21");
 }
 
 PlayerTable Table2(int32_t net0, int32_t net1) {

@@ -87,6 +87,7 @@ void StickAxes(uint8_t bx, uint8_t by, float* x, float* y) {
 }
 
 uint8_t QuantiseAxis(float f) {
+    f = std::clamp(f, -1.0f, 1.0f);
     const float q = (f + 1.0f) / (2.0f / 255.0f);
     if (!(q > 0.0f))
         return 0;
@@ -108,6 +109,14 @@ uint32_t GameButtons(const Netcore::Input8& in) {
     return g;
 }
 
+CommandTable DefaultCommandTable() {
+    CommandTable t;
+    t.known = true;
+    for (int i = 0; i < kActions; ++i)
+        t.mask[size_t(i)] = NativeAddr::kDefaultCommandMasks[i];
+    return t;
+}
+
 RecordLayout DefaultLayout() {
     RecordLayout l;
     l.stride = NativeAddr::kSlotStride;
@@ -126,8 +135,7 @@ uint32_t Command(const CommandTable& t, uint32_t game_bits) {
         const uint32_t m = t.mask[size_t(i)];
         if (m == 0)
             continue;
-        const bool hit = (m & ~0xf000u) == 0 ? (game_bits & m) != 0 : (game_bits & m) == m;
-        if (hit)
+        if ((game_bits & m) == m)
             c |= 1u << i;
     }
     if (game_bits & 0xf000u)
@@ -146,10 +154,14 @@ bool EncodeRecord(const RecordLayout& l, const CommandTable& t, const Netcore::I
         float x = 0, y = 0;
         StickAxes(in.lx, in.ly, &x, &y);
         rec[l.sticks + 0] = QuantiseAxis(x);
-        rec[l.sticks + 1] = QuantiseAxis(t.invert_ly ? -y : y);
+        rec[l.sticks + 1] = QuantiseAxis(-y);
         StickAxes(in.rx, in.ry, &x, &y);
+        if (t.invert_rx)
+            x = -x;
+        if (t.invert_ry)
+            y = -y;
         rec[l.sticks + 2] = QuantiseAxis(x);
-        rec[l.sticks + 3] = QuantiseAxis(t.invert_ry ? -y : y);
+        rec[l.sticks + 3] = QuantiseAxis(-y);
     }
     if (l.flags >= 0)
         Put32(rec + l.flags, l.flags_value);

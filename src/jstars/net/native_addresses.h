@@ -17,7 +17,7 @@ namespace JStars::Net::NativeAddr {
 
 /// Bumped whenever anything below changes; part of the handshake config text ("native=<version>"), so two PCs with
 /// different tables never link.
-inline constexpr uint32_t kTableVersion = 1;
+inline constexpr uint32_t kTableVersion = 2;
 
 // ---- battle globals ------------------------------------------------------------------------------------------------
 // G = *(eboot+0x7e4fe8). G+4: battle kind (1 Free Battle, 2 Online Battle).
@@ -44,15 +44,23 @@ inline constexpr uint32_t kRecStride = 0x24, kRecMember = 0x08, kRecTeam = 0x16,
 // ctrl+0x14 == 2 reads mode+0x168+netslot*20, netslot = G+0xd0+playerIdx*0x94 = the player table's +0x70).
 inline constexpr const char* kSlotBuffer = "eboot+0x7e6f40->0x0->0x90->0x40->0x168";
 inline constexpr uint32_t kSlotStride = 20, kSlotCount = 4;
-// Record layout (ONLINE_BATTLE_MODE_PLAN.md 1.5): +0x00 u32 COMMAND bits (action bits 0..28 after the fighter's own
-// 29-entry button config ctrl+0x2f8, plus 0x100000 while a left-stick direction is held; not ScePad bits), +0x04 four
-// stick bytes lx ly rx ry (quantised like 0x34350; ly / ry inverted per the sender's invert options), +0x08 u32 flags
-// (the sample's third word), +0x0C previous command, +0x10 newly pressed = cur & ~prev.
-// The fighter's button config table (ctrl+0x2f8) and invert options: layout TBD (the glue writes no record until
-// they are known: NativeOnline::CommandTable::known).
+// Record layout (ONLINE_BATTLE_MODE_PLAN.md 1.5): +0x00 u32 COMMAND bits (not ScePad bits), +0x04 four stick bytes,
+// +0x08 u32 flags, +0x0C previous command, +0x10 newly pressed = cur & ~prev.
+// Command (0x85300 offline, 0x85ac0 online sender): 29 u32 masks, bit i set when mask_i != 0 and (game & mask_i) ==
+// mask_i; bit 20 (0x100000) also while game & 0xF000. The online sender reads the global table at eboot+0x80935c
+// (bss, filled at boot; the fighter's ctrl+0x2f8..0x368 copy holds the same defaults): read live, logged.
+// Sticks: q(lx), q(-ly), q(rx'), q(-ry') of the deadzoned floats, rx' / ry' negated per the OWNING player's camera
+// invert option (ctrl+0x37c bit 0 rx, bit 1 ry; player options 0x274380; the address per player is TBD: not inverted
+// until then, the same on both PCs). q = 0x34350: clamp [-1, 1], (u8)trunc((f + 1) / (2 / 255)); neutral 127.
+// The fighter controller 0x84ff3 forces bytes 4..5 neutral itself while bit 0x100000 is clear.
+inline constexpr const char* kCommandTable = "eboot+0x80935c";
+inline constexpr uint32_t kCommandMasks = 29;
+inline constexpr uint32_t kDefaultCommandMasks[29] = {
+    0x1000, 0x2000, 0x4000, 0x8000, 0x80,  0x10,     0x20,     0x40,  0x200, 0x800, 0x400, 0x200000, 0x100, 0x80, 0x280,
+    0x10,   0x210,  0x20,   0x1020, 0x220, 0xF000,   0x400000, 0x240, 0x100000, 0x200000, 0x1, 0x2, 0x4, 0x8};
 inline constexpr int kRecButtons = 0x00, kRecSticks = 0x04, kRecFlags = 0x08, kRecPrev = 0x0C, kRecPressed = 0x10;
-// What the pad take writes to +0x08 is not known yet: not written until it is (kRecFlagsKnown).
-inline constexpr bool kRecFlagsKnown = false;
+// +0x08: 0 = ok (the sender ORs flags from 0xaac30 for other states).
+inline constexpr bool kRecFlagsKnown = true;
 inline constexpr uint32_t kRecFlagsValue = 0;
 
 // ---- per-PC state (restored on rewind as this PC's own value, never hashed or compared across PCs) -----------------

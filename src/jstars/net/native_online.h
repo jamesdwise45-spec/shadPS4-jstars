@@ -69,16 +69,18 @@ struct RecordLayout {
 /// The layout native_addresses.h describes.
 RecordLayout DefaultLayout();
 
-/// One fighter's command conversion (its own button config, ctrl+0x2f8, and invert options; both PCs hold the same
-/// save, so both convert alike). Action bit i is set when the game bits hold every bit of mask[i]; a mask made only of
-/// left-stick direction bits (0xf000) needs any one of them. 0x100000 is added while a left-stick direction is held.
-/// (Assumed from the 0x85300 path, research/PAD_FIELDS_USED.md; the entry layout of the guest table is TBD.)
+/// One fighter's command conversion (0x85300 / 0x85ac0): action bit i is set when mask[i] != 0 and the game bits hold
+/// every bit of it; 0x100000 is also set while a left-stick direction (0xF000) is held. Sticks: q(lx), q(-ly),
+/// q(rx'), q(-ry') with rx' / ry' negated by the owning player's camera invert options. Both PCs read the same table
+/// and options from guest memory (the same save), so both write identical records.
 inline constexpr int kActions = 29;
 struct CommandTable {
     bool known = false; // false: no record is written for this slot (refused, counted)
     std::array<uint32_t, kActions> mask{};
-    bool invert_ly = false, invert_ry = false;
+    bool invert_rx = false, invert_ry = false;
 };
+/// The defaults the game writes (native_addresses.h kDefaultCommandMasks), known.
+CommandTable DefaultCommandTable();
 uint32_t Command(const CommandTable& t, uint32_t game_bits);
 
 /// Fills `rec` (layout.stride bytes, already holding the guest's current record) for input `in`: the previous-command
