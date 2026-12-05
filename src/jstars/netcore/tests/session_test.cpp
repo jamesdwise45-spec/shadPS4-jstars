@@ -8,6 +8,7 @@
 // --long runs the 10,000-frame x many-seed matrix.
 
 #include <cstdio>
+#include <functional>
 #include <string>
 
 #include "check.h"
@@ -210,6 +211,75 @@ static void TimeSyncTests() {
     RESULT("timesync_4pc_max_diff_frames", "%.3f", rq.max_sync_diff);
 }
 
+// Two PCs held in lockstep (prediction 0, as before resim arms), session frames every `frame_us`; at session frame
+// `arm` (if >= 0) both PCs turn prediction on at that same frame, as the agreed resim arm does (`arm1` >= 0: PC 1 at that frame).
+struct LockstepRun {
+    std::vector<std::pair<Frame, int>> ev0, ev1; // DelayChanged (frame, value) per PC
+    Frame frames0 = 0, frames1 = 0;
+    SessionStats st0{}, st1{};
+    int desyncs = 0;
+};
+static LockstepRun RunLockstep(double rtt_ms, int64_t frame_us, int64_t run_us, Frame arm,
+                               const std::function<void(SessionConfig&)>& tweak, Frame arm1 = -1, int taps = -1) {
+    SimNetwork net(12);
+    const int a = net.AddEndpoint(), b = net.AddEndpoint();
+    net.SetAllLinks(Harness::Link(rtt_ms, 4, 0.0));
+    SessionConfig c;
+    c.num_players = 2;
+    c.num_peers = 2;
+    c.session_id = 6;
+    c.peers[0] = {a, 1};
+    c.peers[1] = {b, 2};
+    c.initial_delay = 1;
+    c.min_delay = 1;
+    c.max_delay = 4;
+    c.max_prediction = 8;
+    tweak(c);
+    SessionConfig c0 = c, c1 = c;
+    c1.local_peer = 1;
+    Session s0(c0, net.Endpoint(a)), s1(c1, net.Endpoint(b));
+    s0.SetPredictionLimit(0);
+    s1.SetPredictionLimit(0);
+    ToyGame::Game g0, g1;
+    std::vector<Request> rq;
+    LockstepRun r;
+    ToyGame::InputGen i0(3), i1(4);
+    for (int64_t t = 0; t < run_us; t += 1000) {
+        net.SetNow(t);
+        auto step = [&](Session& s, ToyGame::Game& g, ToyGame::InputGen& ig, int player,
+                        std::vector<std::pair<Frame, int>>& ev) {
+            rq.clear();
+            if (t % frame_us < 1000) {
+                const Frame at = (&s == &s1 && arm1 >= 0) ? arm1 : arm;
+                if (at >= 0 && s.CurrentFrame() == at && s.PredictionLimit() == 0)
+                    s.SetPredictionLimit(8);
+                Input8 in = ig.Next();
+                if (taps >= 0) // button 1 tapped every other frame (phase `taps`); run both phases: one taps at the drop
+                    in.buttons = uint16_t((in.buttons & ~2u) | (((s.CurrentFrame() + taps) & 1) ? 2u : 0u));
+                s.AddLocalInput(player, in);
+                s.AdvanceFrame(t, rq);
+            } else {
+                s.Poll(t);
+            }
+            ToyGame::Execute(g, rq, [&](Frame f, uint64_t v, const uint64_t*, int) { s.SetChecksum(f, v); });
+            Event e;
+            while (s.PopEvent(e)) {
+                if (e.kind == EventKind::DelayChanged)
+                    ev.emplace_back(e.frame, e.value);
+                if (e.kind == EventKind::Desync)
+                    ++r.desyncs;
+            }
+        };
+        step(s0, g0, i0, 0, r.ev0);
+        step(s1, g1, i1, 1, r.ev1);
+    }
+    r.frames0 = s0.CurrentFrame();
+    r.frames1 = s1.CurrentFrame();
+    r.st0 = s0.Stats();
+    r.st1 = s1.Stats();
+    return r;
+}
+
 static void DelayTests() {
     std::printf("-- adaptive delay: 2 PCs at 250 ms RTT starting at delay 1, and the policy itself\n");
     RunConfig rc;
@@ -280,6 +350,97 @@ static void DelayTests() {
             RESULT("delay_switch_frame_and_value", "%d %d", ev0[0].first, ev0[0].second);
     }
 
+    // Lockstep (prediction held at 0, as before resim arms): the delay rises to cover the trip, agreed on both PCs.
+    // Session frames are the game's pad reads (~16.7 ms): the policy sizes the cover with frame_ms.
+    constexpr int64_t kPadUs = 16667;
+    const auto game_cfg = [](SessionConfig& c) {
+        c.frame_ms = 1000.0 / 60.0;
+        c.lockstep_max_delay = 6;
+    };
+    {
+        // 60 ms RTT: one way 30 + margin 8 = 38 ms -> 3 frames of 16.7 ms (the 33.3 ms tick gave 2: a stall each frame)
+        const LockstepRun r = RunLockstep(60, kPadUs, 30'000'000, -1, game_cfg);
+        CHECK(!r.ev0.empty() && r.ev0 == r.ev1 && r.ev0.back().second == 3,
+              "lockstep at 60 ms, 16.7 ms frames: delay 3 on both PCs at the same frame (%zu changes, last %d)",
+              r.ev0.size(), r.ev0.empty() ? -1 : r.ev0.back().second);
+        CHECK(r.frames0 > 1500 && r.frames1 > 1500 && r.desyncs == 0,
+              "lockstep at 60 ms keeps near full speed (frames %d / %d of 1800 in 30 s, desyncs %d)", int(r.frames0),
+              int(r.frames1), r.desyncs);
+        RESULT("lockstep_60ms_delay_and_frames", "%d %d", r.ev0.empty() ? -1 : r.ev0.back().second, int(r.frames0));
+        // the old 33.3 ms sizing on the same link, for the record
+        const LockstepRun o = RunLockstep(60, kPadUs, 30'000'000, -1, [](SessionConfig&) {});
+        CHECK(o.frames0 < r.frames0, "33.3 ms sizing is slower in lockstep (%d vs %d frames)", int(o.frames0),
+              int(r.frames0));
+        RESULT("lockstep_60ms_frames_tick_vs_pad_sizing", "%d %d", int(o.frames0), int(r.frames0));
+    }
+    {
+        // 140 ms RTT: needs 5 frames; the armed cap 4 would stall, the lockstep cap 6 allows it
+        const LockstepRun r = RunLockstep(140, kPadUs, 30'000'000, -1, game_cfg);
+        CHECK(!r.ev0.empty() && r.ev0 == r.ev1 && r.ev0.back().second == 5,
+              "lockstep at 140 ms: delay 5 (above the armed cap 4) on both PCs (last %d)",
+              r.ev0.empty() ? -1 : r.ev0.back().second);
+        // 300 ms RTT: the lockstep cap holds at 6
+        const LockstepRun h = RunLockstep(300, kPadUs, 30'000'000, -1, game_cfg);
+        CHECK(!h.ev0.empty() && h.ev0 == h.ev1 && h.ev0.back().second == 6,
+              "lockstep at 300 ms: delay capped at the lockstep cap 6 (last %d)", h.ev0.empty() ? -1 : h.ev0.back().second);
+        // without a lockstep cap the armed cap applies
+        const LockstepRun n = RunLockstep(140, kPadUs, 30'000'000, -1, [](SessionConfig& c) { c.frame_ms = 1000.0 / 60.0; });
+        CHECK(!n.ev0.empty() && n.ev0.back().second == 4, "no lockstep cap: max_delay 4 holds (last %d)",
+              n.ev0.empty() ? -1 : n.ev0.back().second);
+        RESULT("lockstep_cap_140ms_300ms_nocap", "%d %d %d", r.ev0.empty() ? -1 : r.ev0.back().second,
+               h.ev0.empty() ? -1 : h.ev0.back().second, n.ev0.empty() ? -1 : n.ev0.back().second);
+    }
+    {
+        // The arm: both PCs turn prediction on at frame 900. The coordinator schedules the drop to the armed need at
+        // once (one change, not one step per 5 calm readings), both PCs apply it at the same frame, and the presses of
+        // the skipped frames are carried (keep_dropped_presses itself stays off).
+        constexpr Frame kArm = 900;
+        const LockstepRun r = RunLockstep(140, kPadUs, 30'000'000, kArm, game_cfg, -1, 0);
+        const LockstepRun r2 = RunLockstep(140, kPadUs, 30'000'000, kArm, game_cfg, -1, 1);
+        std::vector<std::pair<Frame, int>> after;
+        for (const auto& e : r.ev0)
+            if (e.first >= kArm)
+                after.push_back(e);
+        const int before = [&] {
+            int v = 1;
+            for (const auto& e : r.ev0)
+                if (e.first < kArm)
+                    v = e.second;
+            return v;
+        }();
+        CHECK(r.ev0 == r.ev1 && before == 5 && !after.empty() && after[0].second == 3 && after[0].first <= kArm + 30,
+              "arm drop: 5 -> 3 in one agreed change within 30 frames of the arm (before %d, first after %d at +%d)", before,
+              after.empty() ? -1 : after[0].second, after.empty() ? -1 : int(after[0].first - kArm));
+        CHECK(r.st0.carried_presses + r2.st0.carried_presses > 0 && r.st1.carried_presses + r2.st1.carried_presses > 0 &&
+                  r.desyncs + r2.desyncs == 0,
+              "arm drop keeps the presses of the skipped frames (carried %llu / %llu, dropped %llu / %llu, desyncs %d)",
+              (unsigned long long)(r.st0.carried_presses + r2.st0.carried_presses),
+              (unsigned long long)(r.st1.carried_presses + r2.st1.carried_presses),
+              (unsigned long long)r.st0.dropped_local_inputs, (unsigned long long)r.st1.dropped_local_inputs, r.desyncs + r2.desyncs);
+        RESULT("arm_drop_from_to_after_frames", "%d %d %d", before, after.empty() ? -1 : after[0].second,
+               after.empty() ? -1 : int(after[0].first - kArm));
+        // the non-coordinator arms late (after the drop applied): it still keeps the presses of the drop
+        const LockstepRun l = RunLockstep(140, kPadUs, 30'000'000, kArm, game_cfg, kArm + 200, 0);
+        const LockstepRun l2 = RunLockstep(140, kPadUs, 30'000'000, kArm, game_cfg, kArm + 200, 1);
+        CHECK(l.ev0 == l.ev1 && l2.ev0 == l2.ev1 && l.st1.carried_presses + l2.st1.carried_presses > 0 &&
+                  l.desyncs + l2.desyncs == 0,
+              "late arm on the other PC: presses of the drop kept there too (carried %llu, desyncs %d)",
+              (unsigned long long)(l.st1.carried_presses + l2.st1.carried_presses), l.desyncs + l2.desyncs);
+        // fast_arm_drop off: the old slow path (one step per 5 calm readings), no carried presses
+        const LockstepRun o = RunLockstep(140, kPadUs, 30'000'000, kArm, [&](SessionConfig& c) {
+            game_cfg(c);
+            c.fast_arm_drop = false;
+        }, -1, 0);
+        int first_after = -1;
+        for (const auto& e : o.ev0)
+            if (e.first >= kArm) {
+                first_after = e.second;
+                break;
+            }
+        CHECK(first_after == 4 && o.st0.carried_presses == 0 && o.st1.carried_presses == 0,
+              "fast_arm_drop off: one step at a time (first after the arm %d), nothing carried", first_after);
+    }
+
     // Policy unit checks
     DefaultDelayPolicy pol;
     DelayInputs in;
@@ -295,6 +456,36 @@ static void DelayTests() {
           DefaultDelayPolicy::Need(in, {}));
     in.rtt_p90_ms = 300;
     CHECK(DefaultDelayPolicy::Need(in, {}) == 3, "300 ms p90 -> delay 3 (got %d)", DefaultDelayPolicy::Need(in, {}));
+    {
+        DelayInputs ls = in;
+        ls.max_prediction = 0; // lockstep: nothing covered by prediction
+        ls.rtt_p90_ms = 60;
+        CHECK(DefaultDelayPolicy::Need(ls, {}) == 2, "lockstep 60 ms p90 -> delay 2 (got %d)",
+              DefaultDelayPolicy::Need(ls, {}));
+        ls.rtt_p90_ms = 20;
+        CHECK(DefaultDelayPolicy::Need(ls, {}) == 1, "lockstep LAN -> delay 1 (got %d)", DefaultDelayPolicy::Need(ls, {}));
+        ls.max_prediction = 8;
+        ls.rtt_p90_ms = 60;
+        CHECK(DefaultDelayPolicy::Need(ls, {}) == 0, "armed 60 ms -> covered by prediction (got %d)",
+              DefaultDelayPolicy::Need(ls, {}));
+        // 16.7 ms session frames: the same trip needs twice the frames
+        ls.frame_ms = 1000.0 / 60.0;
+        ls.max_prediction = 0;
+        CHECK(DefaultDelayPolicy::Need(ls, {}) == 3, "lockstep 60 ms p90, 16.7 ms frames -> 3 (got %d)",
+              DefaultDelayPolicy::Need(ls, {}));
+        ls.max_prediction = 8;
+        CHECK(DefaultDelayPolicy::Need(ls, {}) == 1, "armed 60 ms p90, 16.7 ms frames -> 1 (got %d)",
+              DefaultDelayPolicy::Need(ls, {}));
+        // lower_now (the arm): straight to the need, no calm readings, through a deep-resim hold
+        DefaultDelayPolicy lp;
+        ls.have_rtt = true;
+        ls.current = 3;
+        ls.resims = 0;
+        CHECK(lp.Decide(ls) == 3, "without lower_now the first calm reading keeps 3");
+        ls.lower_now = true;
+        ls.now_us = 0;
+        CHECK(lp.Decide(ls) == 1, "lower_now drops 3 -> 1 at once (got %d)", lp.Decide(ls));
+    }
     in.current = 1;
     CHECK(pol.Decide(in) == 3, "raises at once");
     in.current = 3;

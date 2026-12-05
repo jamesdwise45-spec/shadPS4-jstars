@@ -28,7 +28,9 @@ struct DelayInputs {
     double budget_ms = 16.0;    // resim time the host can afford inside one 33.3 ms tick
     int current = 1;            // delay now (or the one already scheduled)
     int lo = 0, hi = 8;
-    int max_prediction = 8;
+    int max_prediction = 8;     // frames prediction may cover now (the session's current cap: 0 in lockstep)
+    double frame_ms = kTickMs;  // wall time of one session frame (the game's pad reads: ~16.7 ms)
+    bool lower_now = false;     // prediction just turned on (resim arm): lower to the need at once, no calm wait
     int64_t now_us = 0;
     Frame frame = 0;
 };

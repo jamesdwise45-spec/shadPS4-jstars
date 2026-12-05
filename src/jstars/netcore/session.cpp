@@ -45,6 +45,11 @@ Session::Session(const SessionConfig& cfg, Transport& transport, DelayPolicy* po
     cfg_.min_delay = std::clamp(cfg_.min_delay, 0, kMaxDelayLimit);
     cfg_.max_delay = std::clamp(cfg_.max_delay, cfg_.min_delay, kMaxDelayLimit);
     cfg_.initial_delay = std::clamp(cfg_.initial_delay, cfg_.min_delay, cfg_.max_delay);
+    cfg_.lockstep_max_delay = cfg_.lockstep_max_delay > 0
+                                  ? std::clamp(cfg_.lockstep_max_delay, cfg_.max_delay, kMaxDelayLimit)
+                                  : cfg_.max_delay;
+    if (!(cfg_.frame_ms > 0))
+        cfg_.frame_ms = kTickMs;
     cfg_.checksum_interval = std::clamp(cfg_.checksum_interval, 1, 1024);
     cfg_.delay_eval_frames = std::max(1, cfg_.delay_eval_frames);
     cfg_.sparse_max_gap = std::max(1, cfg_.sparse_max_gap);
@@ -64,6 +69,8 @@ Session::Session(const SessionConfig& cfg, Transport& transport, DelayPolicy* po
         ch = HashCombine(ch, cfg_.peers[size_t(i)].players_mask);
     ch = HashCombine(ch, uint64_t(cfg_.initial_delay));
     ch = HashCombine(ch, uint64_t(cfg_.min_delay) | (uint64_t(cfg_.max_delay) << 8));
+    if (cfg_.lockstep_max_delay != cfg_.max_delay) // both PCs must accept the same delay range (hash unchanged when unused)
+        ch = HashCombine(ch, uint64_t(cfg_.lockstep_max_delay) << 16);
     ch = HashCombine(ch, uint64_t(cfg_.max_prediction));
     ch = HashCombine(ch, uint64_t(cfg_.checksum_interval));
     config_hash_ = ch;
@@ -150,12 +157,18 @@ Session::Status Session::AdvanceFrame(int64_t now_us, std::vector<Request>& out)
     StampLocalInputs();
     EmitFrame(out, false);
     last_adv_us_ = now_us;
-    if (cur_ % cfg_.delay_eval_frames == 0) {
+    const bool eval_tick = cur_ % cfg_.delay_eval_frames == 0;
+    if (eval_tick)
         my_depth_avg_ = eval_resims_ ? double(eval_resim_) / double(eval_resims_) : 0.0;
-        if (Coordinator() == cfg_.local_peer)
+    if (Coordinator() == cfg_.local_peer) {
+        // fast_arm_drop: prediction just turned on here; decide the drop now (every frame until it can be scheduled)
+        if (eval_tick || arm_drop_due_)
             EvaluateDelay();
-        eval_resims_ = eval_resim_ = 0;
+    } else {
+        arm_drop_due_ = false; // only the coordinator decides; the others just keep the presses of the drop
     }
+    if (eval_tick)
+        eval_resims_ = eval_resim_ = 0;
     for (auto& r : peers_)
         r.resends_this_frame = 0; // a new frame's packet goes out now: the resend budget starts again
     SendAll(true);
@@ -205,7 +218,19 @@ void Session::SynchronizeState(std::vector<Request>& out) {
 }
 
 void Session::SetPredictionLimit(int frames) {
+    const int before = limit_;
     limit_ = std::clamp(frames, 0, cfg_.max_prediction);
+    if (limit_ == 0) {
+        arm_drop_due_ = false;
+        keep_arm_until_ = -1;
+    } else if (before == 0 && cfg_.fast_arm_drop) {
+        // the resim arm (each PC calls this when its own anchor save lands, so the PCs may arm a few frames apart):
+        // the coordinator schedules the drop to the armed need now; a lowering that applies within the next 600
+        // frames keeps its dropped presses (that drop). A PC that has not armed yet when the drop applies keeps them
+        // too (ApplyDelayChange: still in lockstep).
+        arm_drop_due_ = true;
+        keep_arm_until_ = cur_ + 600;
+    }
 }
 
 void Session::SetChecksum(Frame frame, uint64_t value, std::span<const uint64_t> regions) {
@@ -441,7 +466,7 @@ void Session::StampLocalInputs() {
         Frame& last = last_stamped_[size_t(p)];
         if (target <= last) {
             ++stats_.dropped_local_inputs;
-            if (cfg_.keep_dropped_presses) {
+            if (cfg_.keep_dropped_presses || cur_ <= keep_drop_until_) {
                 // Presses not held in the newest stamped frame would be lost: carry them.
                 Input8 prev{};
                 inputs_[size_t(p)].Get(last, prev);
@@ -469,6 +494,12 @@ void Session::ApplyDelayChange() {
     if (delay_pending_ && cur_ >= delay_pending_frame_) {
         delay_pending_ = false;
         if (delay_pending_value_ != delay_) {
+            if (delay_pending_value_ < delay_ && (cur_ <= keep_arm_until_ || (cfg_.fast_arm_drop && limit_ == 0))) {
+                // the arm drop (on this PC armed shortly before, or not armed yet): the next (old - new) frames are
+                // already stamped; carry presses made in them
+                keep_drop_until_ = cur_ + (delay_ - delay_pending_value_) - 1;
+                keep_arm_until_ = -1;
+            }
             delay_ = delay_pending_value_;
             ++stats_.delay_changes;
             Event e;
@@ -483,6 +514,8 @@ void Session::ApplyDelayChange() {
 void Session::EvaluateDelay() {
     if (!cfg_.adaptive_delay || cur_ < 60 || delay_pending_)
         return;
+    const bool lower_now = arm_drop_due_;
+    arm_drop_due_ = false;
     DelayInputs in;
     double p50 = 0, depth = my_depth_avg_;
     bool any_remote_resim = false;
@@ -504,17 +537,24 @@ void Session::EvaluateDelay() {
     in.budget_ms = cfg_.resim_budget_ms;
     in.current = delay_target_;
     in.lo = cfg_.min_delay;
-    in.hi = cfg_.max_delay;
-    in.max_prediction = cfg_.max_prediction;
+    // In lockstep the delay is the only cover for the trip: allow the lockstep cap. Armed, max_delay again.
+    in.hi = limit_ == 0 ? cfg_.lockstep_max_delay : cfg_.max_delay;
+    in.frame_ms = cfg_.frame_ms;
+    in.lower_now = lower_now;
+    // The prediction this PC actually allows now: 0 while held in lockstep (resim not armed yet, a drain). The policy
+    // counts that many frames as covered by prediction, so in lockstep the delay must cover the whole trip, or every
+    // frame waits a round trip (about 7 fps at 60 ms). Only the coordinator decides; the change is carried to every
+    // PC and applied at the agreed frame, so this local value never splits the PCs.
+    in.max_prediction = std::min(cfg_.max_prediction, limit_);
     in.now_us = now_;
     in.frame = cur_;
-    const int want = std::clamp(policy_->Decide(in), cfg_.min_delay, cfg_.max_delay);
+    const int want = std::clamp(policy_->Decide(in), cfg_.min_delay, in.hi);
     if (want == delay_target_)
         return;
     delay_seq_ = uint8_t(delay_seq_ + 1);
     if (delay_seq_ == 0)
         delay_seq_ = 1;
-    const int lead = std::max(10, int(std::ceil(in.rtt_p90_ms / kTickMs)) + 6);
+    const int lead = std::max(10, int(std::ceil(in.rtt_p90_ms / cfg_.frame_ms)) + 6);
     delay_pending_ = true;
     delay_pending_frame_ = cur_ + lead;
     delay_pending_value_ = want;
@@ -966,7 +1006,7 @@ void Session::HandleGame(int peer, const Proto::Game& g) {
         delay_seq_ = g.delay.seq;
         delay_pending_ = true;
         delay_pending_frame_ = g.delay.frame;
-        delay_pending_value_ = std::clamp(int(g.delay.delay), cfg_.min_delay, cfg_.max_delay);
+        delay_pending_value_ = std::clamp(int(g.delay.delay), cfg_.min_delay, cfg_.lockstep_max_delay);
         delay_target_ = delay_pending_value_;
         if (cur_ > g.delay.frame)
             ++stats_.late_delay_changes;

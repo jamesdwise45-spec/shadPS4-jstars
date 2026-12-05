@@ -1548,6 +1548,11 @@ bool SetupLink(State& s) {
         LOG_INFO(Lib_Pad, "jstars netplay: prediction check (JSTARS_NETPLAY_PAD_MASK={}): {}",
                  static_cast<int>(s.opt.pad_mask), kMaskName[static_cast<int>(s.opt.pad_mask)]);
         lc.min_delay = 1;
+        // Session frames are pad reads, ~16.7 ms apart (not the 33.3 ms fight tick): the delay policy sizes the trip
+        // cover and the change lead with this. Before resim arms (lockstep) the delay alone covers the trip, so it may
+        // rise to 6 frames (100 ms); armed, the normal cap applies and the coordinator drops it at the arm.
+        lc.frame_ms = 1000.0 / 60.0;
+        lc.lockstep_max_delay = 6;
     }
     if (s.opt.max_delay > 0) {
         lc.max_delay = std::max(lc.min_delay, s.opt.max_delay);

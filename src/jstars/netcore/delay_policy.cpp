@@ -10,7 +10,7 @@ namespace JStars::Netcore {
 
 int DefaultDelayPolicy::Need(const DelayInputs& in, const Params& p) {
     const double one_way = in.rtt_p90_ms * 0.5 + p.margin_ms;
-    const int cover = int(std::ceil(one_way / kTickMs));
+    const int cover = int(std::ceil(one_way / (in.frame_ms > 0 ? in.frame_ms : kTickMs)));
     const int fit = in.sim_ms > 0 ? int(in.budget_ms / in.sim_ms) : in.max_prediction;
     const int accept = std::min({p.comfort_frames, fit, in.max_prediction});
     return std::clamp(cover - accept, in.lo, in.hi);
@@ -32,6 +32,12 @@ int DefaultDelayPolicy::Decide(const DelayInputs& in) {
         return need;
     }
     if (need < in.current) {
+        if (in.lower_now) {
+            // the trip the lockstep delay covered is now covered by prediction: drop in one agreed change
+            calm_ = 0;
+            hold_until_ = 0;
+            return need;
+        }
         if (in.now_us < hold_until_) {
             calm_ = 0;
             return in.current;

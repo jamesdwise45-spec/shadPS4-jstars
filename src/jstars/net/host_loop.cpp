@@ -225,6 +225,9 @@ void HostLoop::StartSession(int64_t now) {
     sc.initial_delay = std::clamp(int(cfg_.info.input_delay), cfg_.min_delay, cfg_.max_delay);
     sc.min_delay = cfg_.min_delay;
     sc.max_delay = cfg_.max_delay;
+    sc.lockstep_max_delay = cfg_.lockstep_max_delay;
+    if (cfg_.frame_ms > 0)
+        sc.frame_ms = cfg_.frame_ms;
     sc.max_prediction = cfg_.max_prediction; // 0 = delay-based: never run a frame without both inputs
     sc.pad_mask = cfg_.pad_mask;
     sc.checksum_interval = 1;
