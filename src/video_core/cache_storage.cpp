@@ -162,9 +162,25 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
                     LOG_ERROR(Render, "Failed to add {} to the archive", path.string().c_str());
                 }
             } else {
+                // Write under a temporary name and rename it into place, so a game closed in the
+                // middle of a write never leaves a truncated blob behind (WarmUp asserts on short
+                // records, which would make every later boot fail until the cache is deleted).
                 using namespace Common::FS;
-                const auto file = IOFile{path, FileAccessMode::Create};
-                file.Write(v);
+                auto tmp_path = path;
+                tmp_path += ".tmp";
+                bool written = false;
+                {
+                    const auto file = IOFile{tmp_path, FileAccessMode::Create};
+                    written = file.IsOpen() && file.Write(v) == v.size() && file.Flush();
+                }
+                std::error_code ec;
+                if (written) {
+                    std::filesystem::rename(tmp_path, path, ec);
+                }
+                if (!written || ec) {
+                    LOG_ERROR(Render, "Failed to write pipeline cache blob {}", path.string());
+                    std::filesystem::remove(tmp_path, ec);
+                }
             }
         }};
         std::scoped_lock lock{m_request};
