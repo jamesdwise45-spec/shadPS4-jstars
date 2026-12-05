@@ -2020,6 +2020,13 @@ void App::SendBye(const JStars::Online::Lobby::Handoff& link, const std::string&
     }
     // a short background call: the relaunch does not wait for it
     std::thread([base, req] {
+#ifdef _WIN32
+        // the system's WinHTTP, as the lobby uses (the bundled TLS library missed roots Windows fetches on demand)
+        if (auto http = JStars::Net::Traversal::MakeSystemHttpClient(); http && !req.body.empty()) {
+            (void)http->Request(base + req.path, req.body, 5000, {}); // no log: the logger may be gone at exit
+            return;
+        }
+#endif
         httplib::Client cli(base);
         cli.set_connection_timeout(5, 0);
         cli.set_read_timeout(5, 0);
