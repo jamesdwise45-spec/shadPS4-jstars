@@ -25,6 +25,7 @@
 #include "jstars/net/game_link.h"
 #include "jstars/net/glue/autostart_glue.h"
 #include "jstars/net/host_effects.h"
+#include "jstars/net/online_mode_flip.h"
 #include "jstars/resim/present_gate.h"
 #include "jstars/resim/resim_link.h"
 #include "jstars/resim/synctest_glue.h"
@@ -564,6 +565,18 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     }
     if (boundary) {
         JStars::M0::OnBoundary();
+    }
+    if (JStars::Net::OnlineModeFlip::On()) {
+        // Native Online Battle mode (JSTARS_NETPLAY_NATIVE_ONLINE=1): hooks, B1 pad stub, scene/fighter logs.
+        int flip_pad = -1;
+        auto& flip_all = *Common::Singleton<GameControllers>::Instance();
+        for (int i = 0; i < 4; ++i) {
+            if (flip_all[i] == &controller) {
+                flip_pad = i;
+                break;
+            }
+        }
+        JStars::Net::OnlineModeFlip::OnPadRead(flip_pad, boundary, pData, result);
     }
     JStars::Telemetry::OnPadRead();
     return result;
