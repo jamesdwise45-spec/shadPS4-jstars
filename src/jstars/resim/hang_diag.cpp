@@ -50,7 +50,7 @@ struct State {
     std::unordered_map<uintptr_t, u64> unjournaled;      // page -> save frame it was seen at
     // counters
     u64 saves = 0, loads = 0, unj_changes = 0, unj_saves = 0;
-    u64 nr_other = 0, nr_backing = 0, nr_restored_differs = 0, nr_unknown = 0, loads_with_unknown = 0;
+    u64 nr_cpu = 0, nr_other = 0, nr_backing = 0, nr_restored_differs = 0, nr_unknown = 0, loads_with_unknown = 0;
     u32 lines = 0;
     double hash_ms_max = 0;
 };
@@ -126,6 +126,16 @@ bool InWindow(const State& s, uintptr_t a) {
     return false;
 }
 
+bool InCpu(const State& s, uintptr_t a) {
+    auto it = std::upper_bound(s.cpu.begin(), s.cpu.end(), static_cast<u64>(a),
+                               [](u64 x, const CpuRegion& r) { return x < r.start; });
+    if (it == s.cpu.begin()) {
+        return false;
+    }
+    --it;
+    return a < it->start + it->size;
+}
+
 std::vector<uintptr_t> TakeBacking() {
     std::scoped_lock lk{g_backing_mutex};
     std::vector<uintptr_t> v;
@@ -171,12 +181,26 @@ void Configure(std::vector<CpuRegion> cpu, const std::vector<Snapshot::CowJourna
     ParseWindow(&lo, &hi);
     s.win.clear();
     s.pages = 0;
+    // The window covers journaled and CPU-region memory alike (CPU regions are restored by the
+    // engine; the check after the rewind runs once both went back).
+    std::vector<Snapshot::CowJournal::Range> all = gpu;
+    for (const auto& c : s.cpu) {
+        all.push_back({static_cast<uintptr_t>(c.start), static_cast<uintptr_t>(c.start + c.size)});
+    }
+    std::sort(all.begin(), all.end(), [](const auto& x, const auto& y) { return x.start < y.start; });
+    std::string gtxt;
     for (const auto& r : gpu) {
+        gtxt += fmt::format(" {:#x}-{:#x}", r.start, r.end);
+    }
+    u64 prev_end = 0;
+    for (const auto& r : all) {
         const u64 a = std::max<u64>(r.start, lo) & ~(kPage - 1);
         const u64 b = (std::min<u64>(r.end, hi) + kPage - 1) & ~(kPage - 1);
-        if (b > a) {
-            s.win.push_back({a, b});
-            s.pages += (b - a) / kPage;
+        const u64 a2 = std::max<u64>(a, prev_end);
+        if (b > a2) {
+            s.win.push_back({a2, b});
+            s.pages += (b - a2) / kPage;
+            prev_end = b;
         }
     }
     s.ring.clear();
@@ -188,9 +212,9 @@ void Configure(std::vector<CpuRegion> cpu, const std::vector<Snapshot::CowJourna
     }
     g_active.store(s.pages != 0, std::memory_order_release);
     LOG_INFO(Lib_Pad,
-             "jstars hang diag: watch window {:#x}-{:#x}: {} pages of journaled memory in {} piece(s); {} CPU regions "
-             "(JSTARS_HANG_DIAG=0 turns this off)",
-             lo, hi, s.pages, s.win.size(), s.cpu.size());
+             "jstars hang diag: watch window {:#x}-{:#x}: {} pages of saved memory in {} piece(s); {} CPU regions; "
+             "journaled ranges{} (JSTARS_HANG_DIAG=0 turns this off)",
+             lo, hi, s.pages, s.win.size(), s.cpu.size(), gtxt);
 }
 
 void NoteBacking(const void* addr, size_t size) {
@@ -230,7 +254,7 @@ void OnSave(u64 frame, u64 oldest) {
                 continue;
             }
             const uintptr_t pg = PageAt(s, i);
-            if (journaled.count(pg) != 0 || std::binary_search(backing.begin(), backing.end(), pg)) {
+            if (journaled.count(pg) != 0 || std::binary_search(backing.begin(), backing.end(), pg) || InCpu(s, pg)) {
                 continue;
             }
             bad.push_back(pg);
@@ -320,14 +344,17 @@ void AfterRestore(u64 frame) {
                 noted.insert(x.backing.begin(), x.backing.end());
             }
         }
-        std::vector<uintptr_t> other, back, differs, unknown;
+        std::vector<uintptr_t> other, back, differs, unknown, cpu;
         for (u64 i = 0; i < s.pages; ++i) {
             if (cur[i] == slot->hash[i]) {
                 continue;
             }
             const uintptr_t pg = PageAt(s, i);
             const auto it = put.find(pg);
-            if (it != put.end() && it->second) {
+            if (InCpu(s, pg)) {
+                cpu.push_back(pg);
+                s.last_load[pg] = "CPU-REGION PAGE DIFFERS AFTER THE RESTORE";
+            } else if (it != put.end() && it->second) {
                 other.push_back(pg);
                 s.last_load[pg] = "GPU-thread page the restore skipped";
             } else if (noted.count(pg) != 0) {
@@ -345,17 +372,19 @@ void AfterRestore(u64 frame) {
         s.nr_backing += back.size();
         s.nr_restored_differs += differs.size();
         s.nr_unknown += unknown.size();
-        if (!differs.empty() || !unknown.empty()) {
+        s.nr_cpu += cpu.size();
+        if (!differs.empty() || !unknown.empty() || !cpu.empty()) {
             ++s.loads_with_unknown;
         }
-        if ((!other.empty() || !back.empty() || !differs.empty() || !unknown.empty()) && s.lines < kMaxLines) {
+        if ((!other.empty() || !back.empty() || !differs.empty() || !unknown.empty() || !cpu.empty()) &&
+            s.lines < kMaxLines) {
             ++s.lines;
             LOG_WARNING(Lib_Pad,
                         "jstars hang diag: rewind to frame {}: watch-window pages not back at the saved frame: "
-                        "{} unexplained{}; {} restored from a pre-image but different{}; {} GPU-thread pages "
-                        "skipped{}; {} with a noted backing write{}",
-                        frame, unknown.size(), List(unknown), differs.size(), List(differs), other.size(),
-                        List(other), back.size(), List(back));
+                        "{} unexplained{}; {} restored from a pre-image but different{}; {} CPU-region pages{}; "
+                        "{} GPU-thread pages skipped{}; {} with a noted backing write{}",
+                        frame, unknown.size(), List(unknown), differs.size(), List(differs), cpu.size(), List(cpu),
+                        other.size(), List(other), back.size(), List(back));
         }
     }
     while (!s.ring.empty() && s.ring.back().frame > frame) {
@@ -428,8 +457,9 @@ std::string Stats() {
     const State& s = S();
     return fmt::format(
         "hang diag: {} saves, {} rewinds; unjournaled changes {} (in {} saves); after rewinds: unexplained {}, "
-        "restored-but-different {} ({} rewinds with either), GPU-thread skipped {}, backing-noted {}; hash max {:.2f} ms",
-        s.saves, s.loads, s.unj_changes, s.unj_saves, s.nr_unknown, s.nr_restored_differs, s.loads_with_unknown,
+        "restored-but-different {}, CPU-region pages differing {} ({} rewinds with any), GPU-thread skipped {}, "
+        "backing-noted {}; hash max {:.2f} ms",
+        s.saves, s.loads, s.unj_changes, s.unj_saves, s.nr_unknown, s.nr_restored_differs, s.nr_cpu, s.loads_with_unknown,
         s.nr_other, s.nr_backing, s.hash_ms_max);
 }
 

@@ -540,7 +540,6 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
                       frame);
             return Status::FrameNotSaved;
         }
-        HangDiag::AfterRestore(static_cast<u64>(frame));
         s.gpu_restored += rr.restored;
         s.gpu_skipped_other += rr.skipped_other;
     }
@@ -565,6 +564,8 @@ void OnLoaded(void* user, Snapshot::Frame frame) {
     if (!s.opt.park) {
         return;
     }
+    // Hang diag: GPU-mapped memory, stacks and CPU regions are all back now.
+    HangDiag::AfterRestore(static_cast<u64>(frame));
     // Wait objects back to the frame; wake-ups handed out since its save become void (a thread
     // woken in the frames taken back waits again instead of running into the restored memory).
     u32 objects = 0;
