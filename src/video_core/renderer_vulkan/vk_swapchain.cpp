@@ -88,10 +88,34 @@ void Swapchain::Create(u32 width_, u32 height_) {
     RefreshSemaphores();
 }
 
-void Swapchain::Recreate(u32 width_, u32 height_) {
+bool Swapchain::Recreate(u32 width_, u32 height_) {
+    // JStars: never create a 0x0 swapchain (invalid Vulkan usage). While the window is
+    // minimized keep the old one; the presenter skips presenting until the surface has area.
+    if (SurfaceIsZeroSized()) {
+        if (!zero_sized) {
+            LOG_INFO(Render_Vulkan,
+                     "Window minimized (surface 0x0): presents skipped, swapchain kept");
+        }
+        zero_sized = true;
+        return false;
+    }
+    if (zero_sized) {
+        LOG_INFO(Render_Vulkan, "Window restored: recreating the swapchain");
+        zero_sized = false;
+    }
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
               needs_hdr);
     Create(width_, height_);
+    return true;
+}
+
+bool Swapchain::SurfaceIsZeroSized() const {
+    const auto [result, capabilities] =
+        instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
+    if (result != vk::Result::eSuccess) {
+        return false; // let Create report it as before
+    }
+    return capabilities.currentExtent.width == 0 || capabilities.currentExtent.height == 0;
 }
 
 void Swapchain::SetHDR(bool hdr) {

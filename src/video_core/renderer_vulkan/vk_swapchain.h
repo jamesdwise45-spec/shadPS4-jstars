@@ -26,7 +26,14 @@ public:
     void Create(u32 width, u32 height);
 
     /// Recreates the swapchain with a given size and current surface.
-    void Recreate(u32 width, u32 height);
+    /// JStars: returns false and keeps the current swapchain when the surface has no area
+    /// (window minimized: Windows reports 0x0); the caller skips presenting that frame.
+    bool Recreate(u32 width, u32 height);
+
+    /// JStars: true while the last Recreate saw a 0x0 surface (window minimized).
+    bool IsZeroSized() const {
+        return zero_sized;
+    }
 
     /// Acquires the next image in the swapchain.
     bool AcquireNextImage();
@@ -109,6 +116,9 @@ private:
     /// Destroys current swapchain resources
     void Destroy();
 
+    /// JStars: queries the surface; true when currentExtent is 0x0 (window minimized).
+    bool SurfaceIsZeroSized() const;
+
     /// Performs creation of image views and framebuffers from the swapchain images
     void SetupImages();
 
@@ -138,6 +148,7 @@ private:
     u32 image_index = 0;
     u32 frame_index = 0;
     bool needs_recreation = true;
+    bool zero_sized = false; // JStars: surface was 0x0 at the last Recreate (window minimized)
     bool needs_hdr = false;    // The game requested HDR swapchain
     bool supports_hdr = false; // SC supports HDR output
 };
