@@ -120,6 +120,7 @@ void ForEachField(Tuning& t, F&& f) {
     f("ls_suppress_l2", t.ls_suppress_l2);
     f("ls_experiment", t.ls_experiment);
     f("step_request_kind", t.step_request_kind);
+    f("jump_request_kind", t.jump_request_kind);
     f("probe_queue", t.probe_queue);
     f("request_kind", t.request_kind);
     f("probe_phase_timer", t.probe_phase_timer);
@@ -623,7 +624,18 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
         if (rflick && !(ff_possible && down)) {
             s.rflick_tick = tick + 1;
         }
-        if (in.l2.pressed) {
+        // the switch's L2 stays hidden from the game until released (else the cleared bit re-reads as a new press:
+        // run d / ls1 gave a second switch and would call the support on the next tick)
+        bool l2_pressed = in.l2.pressed;
+        if (s.flags & kFlagL2Hold) {
+            if (!in.l2.held) {
+                s.flags &= ~kFlagL2Hold;
+            } else {
+                out.suppress_l2 = t.ls_suppress_l2;
+                l2_pressed = false;
+            }
+        }
+        if (l2_pressed) {
             s.l2_tick = tick + 1;
         }
         const std::uint32_t w = std::uint32_t(std::max(0, t.ls_window));
@@ -634,6 +646,10 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
             s.ls_tick = tick + 1;
             s.l2_tick = s.rflick_tick = 0;
             out.leader_switch = true;
+            out.suppress_l2 = t.ls_suppress_l2;
+            if (in.l2.held) {
+                s.flags |= kFlagL2Hold;
+            }
             Note(s, kEvLeaderSwitch, tick);
         }
         // the switch buffer: what was pressed in the last ls_buffer_ticks (kept by the outgoing fighter)

@@ -493,6 +493,23 @@ int main(int argc, char** argv) {
         e.l2 = {true, false};
         e.rx = -1.0f; // side
         CHECK(Pre(t, g, e).leader_switch, "airborne side flick with L2 = switch");
+        {
+            // the switch's L2, still held, is hidden until released and never re-reads as a new press
+            FighterState m = Fresh(kActStand);
+            PreIn p1 = Idle(1600);
+            p1.l2 = {true, true};
+            p1.rx = 1.0f;
+            Pre(t, m, Idle(1599));
+            PreOut q = Pre(t, m, p1);
+            CHECK(q.leader_switch && q.suppress_l2, "L2 + flick on one tick: switch, L2 hidden");
+            PreIn p2 = Idle(1601);
+            p2.l2 = {true, true}; // the cleared bit re-reads as a press
+            p2.rx = 1.0f;
+            q = Pre(t, m, p2);
+            CHECK(!q.leader_switch && q.suppress_l2, "held L2 after the switch: no second switch, still hidden");
+            q = Pre(t, m, Idle(1602));
+            CHECK(!q.suppress_l2 && !(m.flags & kFlagL2Hold), "released: L2 is the game's again");
+        }
         Tuning off;
         FighterState h = Fresh(kActStand);
         Pre(off, h, a);

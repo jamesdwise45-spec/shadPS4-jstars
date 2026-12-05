@@ -115,12 +115,14 @@ struct Tuning {
     // probes (log only, no game writes)
     float dash_start_drive = 14.0f; // loop drive the dash adds after the pick when H9 skips the start phase (14 u/s)
     bool dash_in_skip = true;       // H9: push the dash's script phase timer past the dash-in on the start tick
-    float dash_in_seconds = 2.0f;   // past any dash-in (stock 16 ticks; run c showed 9 more ticks after 0.54); the timer is *(P+0x150) +0x10 (state +0x18, s +0x1c)
+    float dash_in_seconds = 0.54f;  // dash-in length (16 ticks) [R: run c 0.54 cut phase 1 to 9 ticks, run d 2.0 did nothing]; the timer is *(P+0x150) +0x10 (state +0x18, s +0x1c)
     bool ls_suppress_l2 = true;     // H11: clear L2 on the switch tick (the stock support call)
     int ls_experiment = 0;          // H11 probe runs only: 1 = swap the controller sources of leader and partner
     bool probe_queue = false;       // log the arbiter queue (kind, id, flags, prio, phase) on each tick it is not empty
     int request_kind = 0;           // kind (desc+0) of our native requests; the game's own use 0 (run c queue probe;
                                     // kind = id gave jumps without the squat / rise). -1 = the action id (run b / c)
+    int jump_request_kind = 0;      // kind of our jump requests (run d: kind 0 out of guard / charge / dash / attack is
+                                    // ended by the game after 1 tick; the game's own stand jumps use 0 and 1) [R]
     int step_request_kind = -1;     // kind of our step requests; -1 = 16 (as run b / c, where steps worked)
     bool probe_phase_timer = false; // H9: on a dash start, list objects that look like the script phase timer
 
@@ -205,6 +207,7 @@ inline constexpr std::uint32_t kFlagPreset = 1u << 5;      // the next guard sta
 inline constexpr std::uint32_t kFlagAir = 1u << 6;         // we own the horizontal air velocity (slide_x/z)
 inline constexpr std::uint32_t kFlagBlockJumped = 1u << 7; // this jump came from a block jump
 inline constexpr std::uint32_t kFlagWavedash = 1u << 8;    // airborne wavedash: down now, guard-slide on landing
+inline constexpr std::uint32_t kFlagL2Hold = 1u << 10;     // H11: L2 of a switch still held: hidden from the game
 inline constexpr std::uint32_t kFlagBlockCancel = 1u << 9; // this guard came from a block cancel (R1 out of an attack)
 inline constexpr std::uint32_t kFlagKeepYaw = 1u << 4;  // guard-slide start: facing pointed at the target for the
                                                         // pick (no auto-turn), put back to keep_yaw after it
@@ -287,6 +290,7 @@ struct PreOut {
     bool kick_gravity_t = false;
     float gravity_t = 0;
     bool leader_switch = false; // H11 event this tick (s.ls_mask = the buffered command bits)
+    bool suppress_l2 = false;   // H11: clear L2 in the controller this tick (switch tick, then until L2 is released)
 };
 
 // Read after the pick (the action may have changed inside it).

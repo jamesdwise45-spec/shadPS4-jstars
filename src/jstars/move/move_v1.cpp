@@ -386,43 +386,115 @@ void LogSwitchProbe(int fighter, u32 tick, u32 mask) {
     }
 }
 
-// H11 partner: the other battle fighter of this fighter's team, run by the COM (controller source 3, an AI component,
-// an action running). Team = the fighter's player slot (fighter object +0xc, [R] confirm with the raw dump).
-int FindPartner(int self) {
+// H11 partner (ls1 raw dumps, 2 vs 2): battle fighters have fighter object +0xc = 0 (supports / spare slots 1); the
+// controller head is +0x8 pad index, +0xc fighter index, +0x10 player slot (P1 0, P2 1, P1 partner 2, P2 partner 3),
+// +0x14 source (1 pad, 3 COM: reads the COM's virtual pad of slot +0x10 via 0xf390), +0x18 replay slot. Partners
+// have no slot-0x10 component (the COM brain lives in the AI list at *(eboot+0x7e4cf8), keyed by player slot).
+// Team = player slot & 1 [R].
+u64 FighterObj(int i) {
     const u64 battle = Rd<u64>(g_base + kBattleSlot);
     const u64 table = battle ? Rd<u64>(battle + 0x90) : 0;
-    const u64 me = table ? Rd<u64>(table + 8ull * self) : 0;
-    if (me == 0) {
+    return table && i >= 0 && i < kMaxFighters ? Rd<u64>(table + 8ull * i) : 0;
+}
+u64 CtrlOf(int i) {
+    const u64 fobj = FighterObj(i);
+    const u64 comps = fobj ? Rd<u64>(fobj + 0x18) : 0;
+    const u64 input = comps ? Comp(comps, 1) : 0;
+    return input ? input + kCtrl : 0;
+}
+int FindPartner(int self) {
+    const u64 mine = CtrlOf(self);
+    if (mine == 0) {
         return -1;
     }
+    const s32 team = Rd<s32>(mine + 0x10) & 1;
     for (int i = 0; i < kMaxFighters; ++i) {
-        const u64 fobj = i == self ? 0 : Rd<u64>(table + 8ull * i);
-        const u64 comps = fobj ? Rd<u64>(fobj + 0x18) : 0;
-        if (comps == 0 || Rd<s32>(fobj + 0xc) != Rd<s32>(me + 0xc)) {
+        const u64 fobj = i == self ? 0 : FighterObj(i);
+        const u64 c = fobj ? CtrlOf(i) : 0;
+        if (c == 0 || Rd<s32>(fobj + 0xc) != 0 || Rd<s32>(c + 0x14) != 3 || (Rd<s32>(c + 0x10) & 1) != team) {
             continue;
         }
-        const u64 input = Comp(comps, 1), wrap = Comp(comps, 4);
+        const u64 comps = Rd<u64>(fobj + 0x18);
+        const u64 wrap = Comp(comps, 4);
         const u64 P = wrap ? Rd<u64>(wrap + 0x28) : 0;
-        if (input && P && Comp(comps, 0x10) && Rd<s32>(input + kCtrl + kCtrlSource) == 3 && Rd<s32>(P + kPAction) >= 0) {
+        if (P && Rd<s32>(P + kPAction) >= 0) {
             return i;
         }
     }
     return -1;
 }
 
-// H11 experiment 1 (probe run only, ls_experiment = 1): swap the controller sources of the leader and the partner.
-void SwapSources(int a, int b) {
-    const u64 battle = Rd<u64>(g_base + kBattleSlot);
-    const u64 table = battle ? Rd<u64>(battle + 0x90) : 0;
-    const u64 fa = Rd<u64>(table + 8ull * a), fb = Rd<u64>(table + 8ull * b);
-    const u64 ia = Comp(Rd<u64>(fa + 0x18), 1), ib = Comp(Rd<u64>(fb + 0x18), 1);
-    if (ia == 0 || ib == 0) {
+// The fighter battle camera (type 2) of a fighter's camera component (slot 5, id at +0x34), looked up in the camera
+// manager *( *(eboot+0x7e6fe8) + 0x20 ) like 0x2682b0: sorted u32 keys, u64 values, count at +0x20.
+u64 Cam2Of(int i) {
+    const u64 fobj = FighterObj(i);
+    const u64 comps = fobj ? Rd<u64>(fobj + 0x18) : 0;
+    const u64 cc = comps ? Comp(comps, 5) : 0;
+    const u64 root = Rd<u64>(g_base + 0x7e6fe8);
+    const u64 mgr = root ? Rd<u64>(root + 0x20) : 0;
+    const u64 r9 = mgr ? Rd<u64>(mgr + 0x8) : 0;
+    if (cc == 0 || r9 == 0) {
+        return 0;
+    }
+    const u32 id = Rd<u32>(cc + 0x34);
+    const u64 keys = Rd<u64>(r9), vals = Rd<u64>(r9 + 0x10);
+    s32 lo = 0, hi = Rd<s32>(r9 + 0x20) - 1;
+    while (lo <= hi && hi < 4096) {
+        const s32 mid = (lo + hi) >> 1;
+        const u32 k = Rd<u32>(keys + 4ull * u64(mid));
+        if (k == id) {
+            return Rd<u64>(vals + 8ull * u64(mid));
+        }
+        if (k > id) {
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return 0;
+}
+
+// H11 experiment (probe runs only): exp 1 swaps the controller source; exp 2 swaps pad index, player slot, source and
+// replay slot (the outgoing fighter then reads the COM's virtual pad of the partner's slot) and points the outgoing
+// fighter's battle camera at the partner (+0xf4). The AI list nodes are logged for the next step.
+void SwapControl(int a, int b, int exp) {
+    const u64 ca = CtrlOf(a), cb = CtrlOf(b);
+    if (ca == 0 || cb == 0) {
         return;
     }
-    const s32 sa = Rd<s32>(ia + kCtrl + kCtrlSource), sb = Rd<s32>(ib + kCtrl + kCtrlSource);
-    Wr<s32>(ia + kCtrl + kCtrlSource, sb);
-    Wr<s32>(ib + kCtrl + kCtrlSource, sa);
-    LOG_INFO(Lib_Pad, "jstars move: ls experiment 1: sources swapped f{} {} -> {}, f{} {} -> {}", a, sa, sb, b, sb, sa);
+    const u32 offs2[] = {0x8, 0x10, 0x14, 0x18};
+    const u32 offs1[] = {0x14};
+    const u32* offs = exp >= 2 ? offs2 : offs1;
+    const int n = exp >= 2 ? 4 : 1;
+    for (int k = 0; k < n; ++k) {
+        const s32 va = Rd<s32>(ca + offs[k]), vb = Rd<s32>(cb + offs[k]);
+        Wr<s32>(ca + offs[k], vb);
+        Wr<s32>(cb + offs[k], va);
+    }
+    u64 cam = 0;
+    s32 old_target = -1;
+    if (exp >= 2) {
+        cam = Cam2Of(a);
+        if (cam) {
+            old_target = Rd<s32>(cam + 0xf4);
+            Wr<s32>(cam + 0xf4, b);
+        }
+    }
+    std::string ai;
+    const u64 sys = Rd<u64>(g_base + 0x7e4cf8);
+    const u64 hold = sys ? Rd<u64>(sys + 0x8) : 0;
+    const u64 head = hold ? Rd<u64>(hold) : 0;
+    u64 node = head ? Rd<u64>(head + 0x10) : 0;
+    for (int k = 0; k < 8 && node >= 0x10000; ++k) {
+        ai += fmt::format(" [slot {} ", Rd<s32>(node + 0x28));
+        for (u32 o = 0x20; o < 0x80; o += 4) {
+            ai += fmt::format("{:x}.", Rd<u32>(node + o));
+        }
+        ai += "]";
+        node = Rd<u64>(node + 0x10);
+    }
+    LOG_INFO(Lib_Pad, "jstars move: ls experiment {}: f{} <-> f{} swapped; cam2 of f{} {:#x} target {} -> {}; AI list:{}",
+             exp, a, b, a, cam, old_target, cam ? b : -1, ai);
 }
 
 // H9 probe: the script phase time (0x26450) is the timer at <script context>+0x10: +0x8 state (1 / 2 running), +0xc
@@ -519,7 +591,7 @@ bool SkipDashIn(const Fighter& f, const Tuning& t, float below) {
 
 // Probe: the arbiter queue (descs of 0xa0 at +0x90, count +0x80; 0x34be0 fills +0x0 kind, +0x4 action id, +0x8 rec
 // flags, +0xc prio, +0x10 has-phase, +0x20 phase id, +0x70 flag bits). Which kind the game's own requests use.
-void LogQueue(u64 arb, u32 idx, u32 tick, int action) {
+void LogQueue(u64 arb, u64 input, u32 idx, u32 tick, int action) {
     const s32 n = Rd<s32>(arb + kArbQueueCount);
     if (n <= 0 || n > s32(kArbQueueMax)) {
         return;
@@ -530,6 +602,13 @@ void LogQueue(u64 arb, u32 idx, u32 tick, int action) {
         line += fmt::format(" [kind {} id {} fl {:#x} prio {} ph {} {} b70 {:#x}]", Rd<s32>(d), Rd<s32>(d + 4),
                             Rd<u32>(d + 8), Rd<float>(d + 0xc), Rd<s32>(d + 0x10), Rd<s32>(d + 0x20),
                             Rd<u32>(d + 0x70));
+    }
+    if (line.find(" id 8 ") != std::string::npos && input >= 0x10000) {
+        // a jump request: the input component's buffered press counts (+0x30.., script op 4) for the jump probe
+        line += " | in+0x20:";
+        for (u32 o = 0x20; o < 0x80; o += 4) {
+            line += fmt::format(" {:x}", Rd<u32>(input + o));
+        }
     }
     LOG_INFO(Lib_Pad, "jstars move: queue f{} t{} act {}:{}", idx, tick, action, line);
 }
@@ -617,8 +696,9 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
             Wr<float>(f.grav + kGravT, out.gravity_t);
         }
         if (out.request >= 0 && Rd<s32>(arb + kArbQueueCount) < s32(kArbQueueMax)) {
-            const int kind = out.request == kActStep ? (t.step_request_kind >= 0 ? t.step_request_kind : out.request)
-                                                     : (t.request_kind >= 0 ? t.request_kind : out.request);
+            const int kind = out.request == kActStep   ? (t.step_request_kind >= 0 ? t.step_request_kind : out.request)
+                             : out.request == kActJump ? (t.jump_request_kind >= 0 ? t.jump_request_kind : out.request)
+                                                       : (t.request_kind >= 0 ? t.request_kind : out.request);
             g_request(f.P, u32(out.request), u32(kind), t.request_prio);
         }
         LogEvent(*s, f.idx, tick, in.action, ev0);
@@ -627,23 +707,30 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         }
         if (t.probe_phase_timer) {
             ProbePhaseTimer(f, tick, false);
+            if (in.action == kActDash && s->dash_age < 24) {
+                const u64 ctx = Rd<u64>(f.P + 0x150);
+                LOG_INFO(Lib_Pad, "jstars move: H9 dash t{} age {} phase {} row {} timer st {} el {:.3f}", tick,
+                         s->dash_age, Rd<s32>(f.P + kPPhaseKind), Rd<s32>(f.P + 0x16c), Rd<u32>(ctx + 0x18),
+                         Rd<float>(ctx + 0x1c, -1.0f));
+            }
+        }
+        if (out.suppress_l2) {
+            // the stock support call reads L2 (command 10) in the arbiter's msg 8; hide it on the switch tick and
+            // while that L2 stays held
+            Wr<u32>(f.ctrl + kCtrlPressed, Rd<u32>(f.ctrl + kCtrlPressed) & ~(1u << kCmdL2));
+            Wr<u32>(f.ctrl + kCtrlHeld, Rd<u32>(f.ctrl + kCtrlHeld) & ~(1u << kCmdL2));
         }
         if (out.leader_switch) {
             LogSwitchProbe(f.idx, tick, s->ls_mask);
-            if (t.ls_suppress_l2) {
-                // the stock support call reads L2 (command 10) in the arbiter's msg 8; drop it on the switch tick
-                Wr<u32>(f.ctrl + kCtrlPressed, Rd<u32>(f.ctrl + kCtrlPressed) & ~(1u << kCmdL2));
-                Wr<u32>(f.ctrl + kCtrlHeld, Rd<u32>(f.ctrl + kCtrlHeld) & ~(1u << kCmdL2));
-            }
             const int partner = FindPartner(f.idx);
             LOG_INFO(Lib_Pad, "jstars move: ls partner of f{}: {}", f.idx, partner);
-            if (t.ls_experiment == 1 && partner >= 0) {
-                SwapSources(f.idx, partner);
+            if (t.ls_experiment >= 1 && partner >= 0) {
+                SwapControl(f.idx, partner, t.ls_experiment);
             }
         }
     }
     if (run && t.probe_queue) {
-        LogQueue(arb, f.idx, tick, pre_action);
+        LogQueue(arb, f.input, f.idx, tick, pre_action);
     }
     ++t_depth;
     const u64 r = g_pick(arb, a1, a2, a3, a4, a5);
