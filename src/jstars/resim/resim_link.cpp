@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include "common/logging/log.h"
 #include "core/libraries/kernel/threads/pthread.h"
@@ -130,6 +131,10 @@ struct Options {
     bool settle_fast = true;
     // JSTARS_NETPLAY_RESIM_REFUSE_UNSETTLED=0: keep the checkpoint of a save whose threads did not settle.
     bool refuse_unsettled = true;
+    // JSTARS_NETPLAY_RESIM_DRIFT=<n>: every n-th save/load compares the copied regions with live memory again
+    // while the other threads are still parked (a full hash pass, tens of ms): any change was written by a thread
+    // that is not parked. 0 = never (default).
+    u32 drift = 0;
     // JSTARS_NETPLAY_RESIM_WORKERS=auto|<n>: compare helper threads beside the saving thread for the
     // hinted saves/loads (auto: 0-2 by the bytes to compare). Full and verified ones use all 8.
     u32 workers = Snapshot::EngineConfig::kAutoHelpers;
@@ -211,6 +216,10 @@ struct State {
     std::vector<Snapshot::CowJournal::Range> gpu_ranges;
     u64 gpu_range_bytes = 0, gpu_restored = 0, gpu_skipped_other = 0, gpu_idle_timeouts = 0;
     u64 gpu_writes_back = 0, gpu_unnoted = 0;
+    // parking coverage (Configure): game threads that could not be parked; log rate limit
+    u64 unparked_mark = 0, unparked_logs = 0;
+    bool hle_logged = false;
+    u64 drift_logged = 0; // drift hits already warned about (JSTARS_NETPLAY_RESIM_DRIFT)
     u64 gpu_peak = 0;
 
     // ownership: which fighter each player's stick moves (finalized frames only)
@@ -331,6 +340,9 @@ Options ParseOptions() {
     o.refuse_unsettled = !EnvOff("JSTARS_NETPLAY_RESIM_REFUSE_UNSETTLED");
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_VERIFY"); v != nullptr && *v != '\0') {
         o.verify = static_cast<u32>(std::strtoul(v, nullptr, 10));
+    }
+    if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_DRIFT"); v != nullptr && *v != ' ') {
+        o.drift = static_cast<u32>(std::strtoul(v, nullptr, 10));
     }
     if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_WORKERS");
         v != nullptr && *v != '\0' && std::strcmp(v, "auto") != 0) {
@@ -600,6 +612,25 @@ bool Configure(State& s, u64 boundary_rsp) {
         }
         return false;
     }
+    if (s.opt.park) {
+        // Every thread that runs game code must be parked during the save and load copies: one that is not writes
+        // into the copy (a torn checkpoint) and keeps running on the dropped frames after a rewind.
+        std::vector<std::string> hle;
+        const std::vector<std::string> unparked = Park::UnparkedGuest(&hle);
+        if (!unparked.empty()) {
+            if (s.unparked_logs++ % 20 == 0) {
+                LOG_ERROR(Lib_Pad, "jstars resim: boundary {}: game thread(s) not registered for parking: {}; lockstep",
+                          s.boundaries, fmt::format("{}", fmt::join(unparked, ", ")));
+            }
+            return false;
+        }
+        if (!s.hle_logged) {
+            s.hle_logged = true;
+            LOG_INFO(Lib_Pad, "jstars resim: every game thread is parked ({}); HLE service threads not parked: {}",
+                     Park::Registered().size(), hle.empty() ? std::string("none") : fmt::format("{}", fmt::join(hle, ", ")));
+        }
+        s.unparked_mark = Park::UnparkedStarts();
+    }
     Rewind::RegionLoad rl;
     rl.boundary_rsp = boundary_rsp;
     rl.tag = "resim";
@@ -633,6 +664,7 @@ bool Configure(State& s, u64 boundary_rsp) {
         s.snap.SetBoundaryWorker(Park::SelfId());
     }
     cfg.settle_fast = s.opt.settle_fast;
+    cfg.drift_every = s.opt.drift;
     // Dirty-page hint: needs the guest arbiter (shared with the GPU page manager and the GPU-mapped
     // journal) and parking (guest mapping changes are counted only then).
     const char* dirty_off = nullptr;
@@ -969,10 +1001,12 @@ void LogStats(State& s, bool force) {
                  "jstars resim: rewind parts: {} saves with settled threads, {} not settled; {} stack copies ({} "
                  "KiB), {} stacks restored; GPU-mapped pages "
                  "restored {} (GPU-thread pages kept {}; {} GPU writes put back, {} GPU-thread pages without a noted write), peak {} pages since a saved frame, {} GPU idle timeouts; "
-                 "{} configurations, {} drains; {} resumed reads fed the saved frame's player",
+                 "{} configurations, {} drains; {} resumed reads fed the saved frame's player; drift checks {} "
+                 "({} found memory changed by a thread that is not parked)",
                  s.settled_saves, s.unsettled_saves, s.stack_copies, s.stack_bytes >> 10, s.stacks_restored,
                  s.gpu_restored, s.gpu_skipped_other, s.gpu_writes_back, s.gpu_unnoted,
-                 s.gpu_peak, s.gpu_idle_timeouts, s.configs, s.drains, s.reader_fixups);
+                 s.gpu_peak, s.gpu_idle_timeouts, s.configs, s.drains, s.reader_fixups, s.snap.Stats().drift_checks,
+                 s.snap.Stats().drift_hits);
         const auto* dt = s.dirty ? &s.dirty->Stats() : nullptr;
         LOG_INFO(Lib_Pad,
                  "jstars resim: costs (ms, avg/max): save {:.2f}/{:.2f} ({} saves, {} full; park+settle "
@@ -1127,6 +1161,8 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
         } else if (s.await_anchor && s.boundaries - s.armed_at >= kAnchorWait) {
             why = fmt::format("no first save in {} frames ({} refused: a game thread busy at the frame boundary)",
                               kAnchorWait, s.driver->Stats().anchor_refused);
+        } else if (s.opt.park && Park::UnparkedStarts() != s.unparked_mark) {
+            why = "a game thread started that could not be registered for parking";
         } else if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
             why = "guest mappings changed (" + Park::EventDiff(s.ev_config, Park::Events(), false) + ")";
         } else if (Net::NativeGlue::LocalGeneration() != s.local_mark) {
@@ -1197,6 +1233,18 @@ void RecordCosts(State& s) {
                   s.boundaries, s.dirty->Stats().missed_chunks);
     }
     const auto& c = s.snap.Stats();
+    if (c.drift_hits != s.drift_logged) {
+        if (s.drift_logged < 8) {
+            const auto un = Park::Unregistered();
+            LOG_ERROR(Lib_Pad,
+                      "jstars resim: boundary {}: memory changed during a {} copy while the game threads were parked "
+                      "({} of {} checks, {} chunks; first at {:#x} +{}): a thread that is not parked writes the fight "
+                      "state. Not parked: {}",
+                      s.boundaries, c.drift_first_load ? "load" : "save", c.drift_hits, c.drift_checks, c.drift_chunks,
+                      c.drift_first_addr, c.drift_first_len, un.empty() ? std::string("none") : fmt::format("{}", fmt::join(un, ", ")));
+        }
+        s.drift_logged = c.drift_hits;
+    }
     if (c.saves != s.seen_saves) {
         s.seen_saves = c.saves;
         const auto& t = s.snap.LastSaveTiming();

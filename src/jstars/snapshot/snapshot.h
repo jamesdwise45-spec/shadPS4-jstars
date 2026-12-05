@@ -47,6 +47,10 @@ struct SessionConfig {
     /// Settled saves accept at once when every thread is parked at a call site where an earlier
     /// settled save proved it idle (quiescence.h, learned idle sites).
     bool settle_fast = true;
+    /// Every n-th Save / Load (0: never) compares live memory with the image just copied, while the
+    /// other threads are still parked (Engine::Drift). Any changed chunk was written by a thread that
+    /// is not parked during the copy (a torn save, or a rewind that thread does not follow).
+    u32 drift_every = 0;
 };
 
 class Session {
@@ -174,6 +178,12 @@ public:
     struct Counters {
         u64 saves = 0, loads = 0;
         u64 refused[32] = {}; // indexed by Status
+        // SessionConfig::drift_every: checks run, checks that found changed chunks, chunks found, and
+        // the first changed chunk's address / length and whether it came after a load.
+        u64 drift_checks = 0, drift_hits = 0, drift_chunks = 0;
+        u64 drift_first_addr = 0;
+        u32 drift_first_len = 0;
+        bool drift_first_load = false;
     };
     const Counters& Stats() const {
         return counters;
@@ -186,6 +196,7 @@ private:
     }
 
     Status Parked(bool load, Frame frame, const Quiescence::Token& token);
+    void CheckDrift(bool load);
     static bool Overlaps(void* ctx, u64 addr, u64 size);
 
     SessionConfig cfg;
@@ -201,6 +212,8 @@ private:
     void* parked_user = nullptr;
     WakesFn wakes_in_flight = nullptr;
     u64 wake_settles = 0;
+    u64 drift_ops = 0;
+    std::vector<u32> drift_scratch;
     LoadedHook loaded_hook = nullptr;
     void* loaded_user = nullptr;
     int self = -1;

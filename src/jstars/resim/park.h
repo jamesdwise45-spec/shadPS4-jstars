@@ -207,5 +207,13 @@ std::vector<std::pair<int, std::string>> Registered();
 /// Guest threads the kernel knows minus the registered ones (HLE service threads, threads
 /// started before parking was on), for logs.
 std::vector<std::string> Unregistered();
+/// Threads the kernel knows that run guest code (start routine not in emulator code) and are not
+/// registered for parking, as "name (start routine)". The calling thread (the boundary) is left
+/// out. `hle`, if given, receives the unregistered HLE service threads (start in emulator code).
+/// Resim must not arm while this is non-empty: such a thread writes during the copies.
+std::vector<std::string> UnparkedGuest(std::vector<std::string>* hle = nullptr);
+/// Game threads that started but found no free parking slot, ever (a session armed before the
+/// count moved must drain).
+u64 UnparkedStarts();
 
 } // namespace JStars::Park

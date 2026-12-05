@@ -670,7 +670,89 @@ void TestSettleAndRetry() {
 
 } // namespace
 
+// G: a thread that is never registered for parking writes during the copies (the review's H1: a
+// game thread the park list missed). The drift check right after each copy names it; with the
+// same writer registered and parking at its wait, every check is clean and the saves replay.
+void TestDriftOutsideWriter() {
+    for (int registered = 0; registered < 2; ++registered) {
+        Session s;
+        World w(2); // slice 0: a registered job worker; slice 1: the extra writer
+        w.q = &s.Workers();
+        s.Workers().EnableGate(true);
+        RegionSet set;
+        set.Add("guest", w.mem.data(), w.mem.size());
+        CHECK(set.Finalize() == Status::Ok);
+        SessionConfig cfg;
+        cfg.park_timeout_us = 500000;
+        cfg.engine.chunk_size = 256;
+        cfg.engine.threads = 2;
+        cfg.engine.max_frames = 12;
+        cfg.drift_every = 1;
+        CHECK(s.Configure(set, cfg) == Status::Ok);
+        const int job = s.Workers().Register("job");
+        std::vector<std::thread> threads;
+        threads.emplace_back(WorkerMain, std::ref(w), 0u, job);
+        std::atomic<bool> stop{false};
+        std::atomic<u64> writes{0};
+        const int extra = registered ? s.Workers().Register("video") : -1;
+        std::thread writer([&] {
+            u8* p = w.mem.data() + World::kSlice;
+            u64 v = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (extra >= 0) {
+                    // parks at its wait (held while the gate is closed), then writes
+                    w.q->Park(extra, 0x5000, 0x7f800);
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    w.q->Unpark(extra);
+                }
+                for (u32 i = 0; i < World::kSlice; i += 8) {
+                    ++v;
+                    std::memcpy(p + i, &v, 8);
+                }
+                writes.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        while (writes.load() < 10) {
+            std::this_thread::yield();
+        }
+        u64 saves = 0, loads = 0;
+        for (u64 f = 1; f <= 40; ++f) {
+            Post(w, f);
+            const auto t0 = Clock::now();
+            while (w.ack[0].load(std::memory_order_acquire) != f && Ms(t0) < 5000) {
+                std::this_thread::yield();
+            }
+            CHECK(w.ack[0].load() == f);
+            if (s.Save(static_cast<Frame>(f)) == Status::Ok) {
+                ++saves;
+            }
+            if (f % 10 == 0 && s.Load(static_cast<Frame>(f - 3)) == Status::Ok) {
+                ++loads;
+            }
+        }
+        stop = true;
+        writer.join();
+        StopWorld(w, threads);
+        const auto& c = s.Stats();
+        std::printf("  drift, extra writer %s: %llu saves, %llu loads, %llu checks, %llu with changed chunks "
+                    "(%llu chunks)\n",
+                    registered ? "parked" : "NOT parked", (unsigned long long)saves,
+                    (unsigned long long)loads, (unsigned long long)c.drift_checks,
+                    (unsigned long long)c.drift_hits, (unsigned long long)c.drift_chunks);
+        CHECK(saves >= 30);
+        CHECK(c.drift_checks == saves + loads);
+        if (registered) {
+            CHECK(c.drift_hits == 0);
+        } else {
+            CHECK(c.drift_hits > 0);
+            // only the extra writer's slice
+            CHECK(c.drift_first_addr >= reinterpret_cast<u64>(w.mem.data()) + World::kSlice);
+        }
+    }
+}
+
 int main() {
+    TestDriftOutsideWriter();
     TestSettleAndRetry();
     TestStartAndNesting();
     TestRefusalNoDeadlock();

@@ -46,6 +46,29 @@ Status Session::Parked(bool load, Frame frame, const Quiescence::Token& token) {
     return parked_hook(parked_user, load, frame, token);
 }
 
+void Session::CheckDrift(bool load) {
+    if (cfg.drift_every == 0 || ++drift_ops % cfg.drift_every != 0) {
+        return;
+    }
+    if (engine.Drift(&drift_scratch) != Status::Ok) {
+        return;
+    }
+    ++counters.drift_checks;
+    if (drift_scratch.empty()) {
+        return;
+    }
+    ++counters.drift_hits;
+    counters.drift_chunks += drift_scratch.size();
+    if (counters.drift_first_addr == 0) {
+        const u8* addr = nullptr;
+        u32 len = 0, region = 0;
+        engine.ChunkSpan(drift_scratch.front(), &addr, &len, &region);
+        counters.drift_first_addr = reinterpret_cast<u64>(addr);
+        counters.drift_first_len = len;
+        counters.drift_first_load = load;
+    }
+}
+
 namespace {
 using TimeClock = std::chrono::steady_clock;
 double Ms(TimeClock::time_point a, TimeClock::time_point b) {
@@ -123,6 +146,7 @@ Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
         return Refuse(st);
     }
     const auto t4 = TimeClock::now();
+    CheckDrift(false); // other threads still parked
     if (dirty != nullptr) {
         dirty->After(true, res->missed_chunks);
     }
@@ -207,6 +231,7 @@ Status Session::Load(Frame frame, const BoundaryContext** resume) {
         return Refuse(st);
     }
     const auto t4 = TimeClock::now();
+    CheckDrift(true); // other threads still parked
     if (dirty != nullptr) {
         dirty->After(true, lr.missed_chunks);
     }

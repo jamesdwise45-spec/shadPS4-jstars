@@ -18,6 +18,7 @@
 #include <windows.h>
 #endif
 
+#include "common/logging/log.h"
 #include "common/singleton.h"
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/threads/thread_state.h"
@@ -69,6 +70,25 @@ bool GuestCode(u64 addr) {
     }
     return Common::Singleton<Core::Linker>::Instance()->FindByAddress(addr) != nullptr;
 }
+
+// Code of the emulator itself or of a DLL it loaded (HLE service threads start there). Guest code
+// (game modules, and anything else in guest memory) is not.
+bool HostCode(u64 addr) {
+#ifdef _WIN32
+    HMODULE mod = nullptr;
+    return addr != 0 &&
+           GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<LPCWSTR>(addr), &mod) != 0 &&
+           mod != nullptr;
+#else
+    return addr != 0 && !GuestCode(addr);
+#endif
+}
+
+// Threads that start guest code but could not be registered (no free slot): resim must not run
+// while one lives (Link::Configure refuses, a running session drains).
+std::atomic<u64> g_unparked_starts{0};
 
 // "eboot.bin+0x4f6f80", "emulator+0x1234" or the plain address.
 std::string Where(u64 addr) {
@@ -154,12 +174,26 @@ void ThreadStartSlow(const char* name, u64 start_routine, u64 stack_addr, u64 st
         return;
     }
     // HLE service threads (start routine in the emulator) run host code; they are not parked.
-    if (!GuestCode(start_routine)) {
+    // Every other thread runs guest code and is parked, also when its start routine lies outside
+    // every loaded module (review of 35282a3, H1: a game thread missed here would write during the
+    // save and load copies and never follow a rewind).
+    const bool in_module = GuestCode(start_routine);
+    if (!in_module && HostCode(start_routine)) {
+        LOG_INFO(Lib_Pad, "jstars park: thread \"{}\" starts in emulator code ({}): an HLE service thread, not parked",
+                 name != nullptr ? name : "", Where(start_routine));
         return;
+    }
+    if (!in_module) {
+        LOG_WARNING(Lib_Pad,
+                    "jstars park: thread \"{}\" starts outside every loaded module ({:#x}); parked as a game thread",
+                    name != nullptr ? name : "", start_routine);
     }
     const int id = q->Register(name != nullptr ? name : "");
     if (id < 0) {
-        return; // full: Unregistered() names it, every save then refuses on the unknown thread
+        g_unparked_starts.fetch_add(1, std::memory_order_relaxed);
+        LOG_ERROR(Lib_Pad, "jstars park: no free parking slot for game thread \"{}\" ({}); resim stays off while it runs",
+                  name != nullptr ? name : "", Where(start_routine));
+        return;
     }
     Info& info = g_info[static_cast<u32>(id)];
     info.name = name != nullptr ? name : "";
@@ -335,6 +369,39 @@ std::vector<std::pair<int, std::string>> Registered() {
         }
     }
     return out;
+}
+
+std::vector<std::string> UnparkedGuest(std::vector<std::string>* hle) {
+    std::vector<const void*> known;
+    for (u32 i = 0; i < kSlots; ++i) {
+        if (g_info[i].used.load(std::memory_order_acquire)) {
+            known.push_back(g_info[i].pthread);
+        }
+    }
+    std::vector<std::string> out;
+    auto* ts = Libraries::Kernel::ThrState::Instance();
+    std::scoped_lock lk{ts->thread_list_lock};
+    for (const Libraries::Kernel::Pthread* t : ts->threads) {
+        if (t == nullptr || t == Libraries::Kernel::g_curthread ||
+            t->state == Libraries::Kernel::PthreadState::Dead ||
+            std::find(known.begin(), known.end(), static_cast<const void*>(t)) != known.end()) {
+            continue;
+        }
+        const u64 start = reinterpret_cast<u64>(t->start_routine);
+        if (start == 0) {
+            continue; // no start routine: never runs code of its own
+        }
+        const bool host = !GuestCode(start) && HostCode(start);
+        auto* list = host ? hle : &out;
+        if (list != nullptr) {
+            list->push_back(fmt::format("{} ({})", t->GetName(), Where(start)));
+        }
+    }
+    return out;
+}
+
+u64 UnparkedStarts() {
+    return g_unparked_starts.load(std::memory_order_relaxed);
 }
 
 std::vector<std::string> Unregistered() {
