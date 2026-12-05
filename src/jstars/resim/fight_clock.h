@@ -30,8 +30,11 @@
 //   armed    -> on a confirmed frame whose clock stopped (stop frames), whose scene changed or whose owner is gone:
 //               agreed off (a PC drains then at the latest; it may drain earlier on its own, which is harmless)
 // Each PC executes "arm" at the boundary before it runs frame f + lead, in lockstep (lead > window + delay, so both
-// have confirmed f long before and have finished any drain). A PC that is not in lockstep then skips that arm and
-// logs it (does not happen while lead covers the drain).
+// have confirmed f long before and have finished any drain). A PC that is not in lockstep then (still draining), whose
+// configuration failed, or that drained for a reason of its own while the agreement stays armed (refused saves, a
+// mapping change), re-joins at the next try frame (netcore frame % every == 0) while the agreement is armed.
+// Owner gone is an agreed off only after kOffFrames confirmed frames in a row (a one-frame miss of a racy read is
+// held at the last live values instead).
 //
 // Pure, host-tested (resim/tests/fight2_sequence_test.cpp).
 
@@ -123,6 +126,7 @@ struct ArmAgreement {
     uint64_t every = 30; // try frames
     uint64_t lead = 60;  // arm this many frames after the try frame that decided it (also: no try this soon after off)
     uint64_t stop = 60;  // agreed off after the clock is still this long (0: never by the clock)
+    static constexpr uint64_t kOffFrames = 2; // owner gone this many confirmed frames in a row: agreed off
 
     FightClock clock;           // fed with confirmed frames only
     uint64_t next = kNone;      // next frame to feed (kNone: the first fed frame starts it)
@@ -132,17 +136,30 @@ struct ArmAgreement {
     uint64_t arms = 0, offs = 0;
     uint64_t off_frame = 0;          // frame of the last agreed off
     uint64_t no_clock_scene = kNone; // scene_changes of the last "fighters move, no clock" note
+    uint64_t dead = 0;               // confirmed frames in a row without the owner or the timer (while armed)
+    uint64_t held_owner = 0, held_timer = 0; // the last live values (held over a short miss while armed)
     bool note_no_clock = false;      // set by Feed when that note is due (at note_frame); the caller clears it
     uint64_t note_frame = 0;
 
     /// Feeds confirmed frame `r.frame` (must be `next`, or the first). False: out of order (ignored).
-    bool Feed(const FrameRecord& r) {
-        if (next != kNone && r.frame != next) {
+    bool Feed(const FrameRecord& in) {
+        if (next != kNone && in.frame != next) {
             return false;
         }
-        next = r.frame + 1;
+        next = in.frame + 1;
+        FrameRecord r = in;
+        bool live = r.owner != 0 && r.timer != 0;
+        if (live) {
+            dead = 0;
+            held_owner = r.owner;
+            held_timer = r.timer;
+        } else if (armed && ++dead < kOffFrames) {
+            // one confirmed frame without the owner: held (the timer reads still for it)
+            r.owner = held_owner;
+            r.timer = held_timer;
+            live = true;
+        }
         clock.Update(r.owner != 0 ? r.timer : 0, r.motion, r.scene, r.owner);
-        const bool live = r.owner != 0 && r.timer != 0;
         if (armed) {
             if (!live || clock.SceneChangedSince(scene_mark) || (stop != 0 && clock.Stopped(stop))) {
                 armed = false;
@@ -176,6 +193,11 @@ struct ArmAgreement {
     /// The PC is about to run `frame`: true when that is the agreed arm frame.
     bool ArmNow(uint64_t frame) const {
         return arm_at != kNone && frame == arm_at;
+    }
+    /// A PC in lockstep while the agreement is armed (it drained on its own, missed or failed the arm frame) re-joins
+    /// at the next try frame.
+    bool RejoinNow(uint64_t frame) const {
+        return armed && FightClock::TryAt(frame, every);
     }
 };
 

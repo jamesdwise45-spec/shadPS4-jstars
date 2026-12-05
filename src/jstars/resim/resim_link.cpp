@@ -187,7 +187,6 @@ struct State {
     Snapshot::Session snap;
     std::unique_ptr<Driver> driver;
     u64 boundaries = 0; // boundaries handed to the driver (any phase)
-    u64 next_try = 0;
     u64 configs = 0, drains = 0, pending_logs = 0;
     Park::EventCounts ev_config{};
     std::chrono::steady_clock::time_point last_wait_log{};
@@ -724,7 +723,11 @@ void FeedAgreement(State& s) {
     for (; f <= u64(upto); ++f) {
         FrameRecord r = s.rec[size_t(f % State::kRecRing)];
         if (r.frame != f) {
-            ++s.rec_missing;
+            if (s.rec_missing++ == 0) {
+                // this PC feeds an empty record: its agreement may differ from the other PC's (should never happen)
+                LOG_ERROR(Lib_Pad, "jstars resim: frame {}: no record of the confirmed frame (ring slot holds {}; last "
+                          "run {}, confirmed {}); fed as empty", f, r.frame, s.last_run, n.confirmed);
+            }
             r = FrameRecord{};
             r.frame = f;
         }
@@ -738,7 +741,7 @@ void FeedAgreement(State& s) {
                         r.owner != 0 ? fmt::format("owner {:#x}, timer not counting", r.owner)
                                      : std::string("fight clock owner not found"));
             if (r.owner == 0) {
-                M0::LogFightOwnerSearch(f);
+                M0::LogFightOwnerSearch(f); // searched now, not at frame f
             }
         }
         if (s.agree.arm_at == f + s.agree.lead && !s.agree.armed) {
@@ -954,8 +957,8 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
     FeedAgreement(s);
     if (s.phase != Phase::Lockstep && s.last_run != Netcore::kNoFrame && s.agree.ArmNow(u64(s.last_run) + 1)) {
         // the drain outlasted the lead (fight_clock.h): this PC skips the agreed arm and stays out of resim
-        LOG_WARNING(Lib_Pad, "jstars resim: frame {}: agreed arm frame missed ({}); no resim on this PC until the "
-                    "next agreement", s.last_run + 1, PhaseName(s.phase));
+        LOG_WARNING(Lib_Pad, "jstars resim: frame {}: agreed arm frame missed ({}); this PC re-joins at the next try "
+                    "frame", s.last_run + 1, PhaseName(s.phase));
     }
     switch (s.phase) {
     case Phase::Lockstep: {
@@ -965,7 +968,11 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             return;
         }
         const u64 next = u64(s.last_run) + 1; // lockstep: the frame this boundary runs
-        if (!s.agree.ArmNow(next)) {
+        const bool agreed = s.agree.ArmNow(next);
+        // Re-join an agreement that is still on (this PC drained on its own, missed or failed the arm frame) at the
+        // next try frame (netcore frame): no more asymmetric than the local drain that caused it.
+        const bool rejoin = !agreed && s.agree.RejoinNow(next);
+        if (!agreed && !rejoin) {
             return;
         }
         Rewind::SetFightClockHint(true); // the agreement proved the clock on confirmed frames
@@ -973,13 +980,15 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             s.agree_offs_mark = s.agree.offs;
             Net::GameLink::SetPredictionLimit(window);
             s.phase = Phase::Resim;
-            LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from frame {} (agreed; boundary {})", window,
-                     next, s.boundaries);
+            LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from frame {} ({}; boundary {})", window,
+                     next, agreed ? "agreed" : "re-joined the agreement", s.boundaries);
             Net::GameLink::TraceNote("phase", fmt::format("prediction on (window {})", window));
         } else {
             Rewind::SetFightClockHint(s.clock.timer_proven);
-            LOG_WARNING(Lib_Pad, "jstars resim: frame {}: agreed arm frame, but the configuration did not take; "
-                        "lockstep on this PC", next);
+            if (agreed) {
+                LOG_WARNING(Lib_Pad, "jstars resim: frame {}: agreed arm frame, but the configuration did not take; "
+                            "this PC re-tries at the next try frame", next);
+            }
         }
         return;
     }
@@ -1032,8 +1041,6 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             s.side.clear();
             s.driver->ResetSaveFailures();
             s.phase = Phase::Lockstep;
-            // no local hold-off: the next try is the next multiple of retry_frames (the same frames on both PCs)
-            s.next_try = 0;
             M0::ResetOutsideLog(); // the next load's stale reads get logged too
             LOG_INFO(Lib_Pad, "jstars resim: boundary {}: every frame confirmed; lockstep", s.boundaries);
             Net::GameLink::TraceNote("phase", "every frame confirmed; lockstep");

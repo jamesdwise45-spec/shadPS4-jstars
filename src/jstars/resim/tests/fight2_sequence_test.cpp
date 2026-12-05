@@ -20,6 +20,7 @@
 // - an owner switch (stale -> new) is not proof by itself; the new timer has to count
 // - Explore (diagnostic) finds an owner two hops from the battle object
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -179,6 +180,7 @@ struct Copy {
     uint64_t conf_lag, drain_lag;
     enum { Lockstep, Resim, Draining } phase = Lockstep;
     uint64_t drain_until = 0, offs_mark = 0, missed = 0;
+    std::vector<uint64_t> local_drains; // frames where this PC drains for a reason of its own (refused saves, mappings)
     std::vector<uint64_t> configures;
     std::vector<std::string> events;
 
@@ -196,23 +198,23 @@ struct Copy {
                 agree.note_no_clock = false;
             }
         }
-        if (phase == Resim && agree.offs != offs_mark) {
+        const bool local = std::find(local_drains.begin(), local_drains.end(), f) != local_drains.end();
+        if (phase == Resim && (agree.offs != offs_mark || local)) {
             phase = Draining;
             drain_until = f + drain_lag;
-            events.push_back("drain@" + std::to_string(f));
+            events.push_back((local ? "local-drain@" : "drain@") + std::to_string(f));
         }
         if (phase == Draining && f >= drain_until) {
             phase = Lockstep;
         }
-        if (agree.ArmNow(f)) {
-            if (phase == Lockstep) {
-                phase = Resim;
-                offs_mark = agree.offs;
-                configures.push_back(f);
-                events.push_back("configure@" + std::to_string(f));
-            } else {
-                ++missed;
-            }
+        if (phase != Lockstep && agree.ArmNow(f)) {
+            ++missed;
+        }
+        if (phase == Lockstep && (agree.ArmNow(f) || agree.RejoinNow(f))) {
+            phase = Resim;
+            offs_mark = agree.offs;
+            configures.push_back(f);
+            events.push_back("configure@" + std::to_string(f));
         }
     }
 };
@@ -329,6 +331,68 @@ static void TestPeersArmAlike() {
     CHECK(armed_runs > 50); // the random runs do arm
 }
 
+// B1 (review of 55727e8): one PC drains for a reason of its own while the agreement stays armed (a mid-fight asset
+// load maps memory on that PC only). It re-joins at the next try frame instead of playing the round in lockstep.
+static void TestLocalDrainRejoins() {
+    Pair p(2, 3, 9, 25);
+    const uint64_t kBattle = 0x5'007d0000ull, t = 0x20f4fd430ull;
+    p.b.local_drains = {2000, 2500};
+    for (int i = 0; i < 300; ++i) p.Frame(0, 0, 1, 0);
+    for (int i = 0; i < 300; ++i) p.Frame(H(1000), H(i), kBattle, t); // intro
+    for (int i = 0; i < 3000; ++i) p.Frame(H(2000 + i), H(5000 + i), kBattle, t);
+    CHECK(p.a.configures.size() == 1);
+    CHECK(p.b.configures.size() == 3 && p.b.configures[0] == p.a.configures[0]);
+    for (size_t i = 1; i < p.b.configures.size(); ++i) {
+        CHECK(p.b.configures[i] % 30 == 0);
+        CHECK(p.b.configures[i] > p.b.local_drains[i - 1] + p.b.drain_lag);
+        CHECK(p.b.configures[i] <= p.b.local_drains[i - 1] + p.b.drain_lag + 30);
+    }
+    CHECK(p.a.phase == Copy::Resim && p.b.phase == Copy::Resim);
+    // the agreed off still ends both
+    for (int i = 0; i < 300; ++i) p.Frame(H(4999), H(9000 + i), kBattle, t);
+    CHECK(p.a.phase == Copy::Lockstep && p.b.phase == Copy::Lockstep);
+    CHECK(p.a.missed == 0 && p.b.missed == 0);
+    for (const auto& e : p.b.events) {
+        std::printf("  local-drain join %s\n", e.c_str());
+    }
+}
+
+// A PC still draining at the agreed frame (drain longer than the lead) re-joins at the next try frame.
+static void TestMissedArmRejoins() {
+    Pair p(2, 3, 9, 200);
+    const uint64_t kBattle = 0x5'007d0000ull, t1 = 0x20f4fd340ull, t2 = 0x20f4fd430ull;
+    for (int i = 0; i < 300; ++i) p.Frame(H(1000), H(i), kBattle, t1);
+    for (int i = 0; i < 1000; ++i) p.Frame(H(2000 + i), H(5000 + i), kBattle, t1); // fight 1, armed
+    p.Frame(H(2999), H(1), 2, 0);                                                    // straight into fight 2's scene
+    for (int i = 0; i < 1000; ++i) p.Frame(H(9000 + i), H(7000 + i), kBattle, t2);
+    CHECK(p.a.configures.size() == 2 && p.b.configures.size() == 2);
+    CHECK(p.b.missed <= 1);
+    CHECK(p.b.configures[1] >= p.a.configures[1] && p.b.configures[1] % 30 == 0);
+}
+
+// Owner gone for one confirmed frame (a racy read during a load): held, no agreed off; two frames: off.
+static void TestOwnerGoneDebounce() {
+    ArmAgreement g;
+    uint64_t f = 0;
+    auto feed = [&](uint64_t timer, uint64_t owner) {
+        FrameRecord r;
+        r.frame = f++;
+        r.timer = timer;
+        r.motion = H(f);
+        r.scene = 9;
+        r.owner = owner;
+        g.Feed(r);
+    };
+    for (int i = 0; i < 200; ++i) feed(H(i + 1), 0x1000);
+    CHECK(g.armed && g.offs == 0);
+    feed(0, 0); // one frame without the owner
+    for (int i = 0; i < 10; ++i) feed(H(300 + i), 0x1000);
+    CHECK(g.armed && g.offs == 0);
+    feed(0, 0);
+    feed(0, 0); // two in a row
+    CHECK(!g.armed && g.offs == 1);
+}
+
 static void TestOwnerSwitch() {
     FightClock c;
     // stale owner t1 with a frozen timer, then t2 with another value: the switch is no proof
@@ -372,6 +436,9 @@ int main() {
     RunSequence(1);
     RunSequence(2);
     TestPeersArmAlike();
+    TestLocalDrainRejoins();
+    TestMissedArmRejoins();
+    TestOwnerGoneDebounce();
     TestOwnerSwitch();
     TestExplore();
     std::printf("fight2_sequence_test: %d checks, %d failed\n", checks, fails);
