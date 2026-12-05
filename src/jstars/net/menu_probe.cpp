@@ -141,10 +141,11 @@ bool ParseConfig(const std::string& text, Config* out, std::string* error) {
             if (!ParseConds(val, key == "ready" ? &out->ready : &out->joined)) return bad("bad cond");
             continue;
         }
-        if (key == "target.menu" || key == "target.fb") {
+        if (key == "target.menu" || key == "target.fb" || key == "target.online") {
             double n = 0;
             if (!ParseNumber(val, &n) || n < 0 || n > 32) return bad("bad target");
-            (key == "target.menu" ? out->target_menu : out->target_fb) = static_cast<int>(n);
+            (key == "target.menu" ? out->target_menu : key == "target.fb" ? out->target_fb : out->target_online) =
+                static_cast<int>(n);
             continue;
         }
         const size_t dot = key.find('.');
@@ -226,6 +227,10 @@ Reading Read(const Config& cfg, const ReadFn& read) {
         r.joined = Holds(cfg.joined, read);
     }
     return r;
+}
+
+bool OnMenuItem(const Reading& r, int item) {
+    return r.screen == Screen::Menu && r.ready && r.cursor.has_value() && *r.cursor == item;
 }
 
 } // namespace JStars::Net::MenuProbe

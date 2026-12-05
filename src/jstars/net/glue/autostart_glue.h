@@ -63,6 +63,10 @@ Cover GetCover();
 /// nullopt for an unknown name or a broken probe config.
 std::optional<double> ScreenValue(const std::string& name);
 
+/// The Online Battle entry (jstars/overlay/hub_bridge.cpp): the main menu's list takes input with its cursor on
+/// Online Battle (menu probe, target.online). False with no probe or a broken probe config. Any thread.
+bool OnOnlineBattleItem();
+
 /// GameLink: the linked session ended (Finish). Writes the return hand-off in a lobby session and makes sure the
 /// game closes (end_exit_s <= 0 would keep it open).
 void OnLinkEnded(int end_kind, bool by_local_leave, const std::string& end_line, int end_exit_s);

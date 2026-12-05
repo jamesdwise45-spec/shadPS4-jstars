@@ -17,6 +17,8 @@
 //                                "rev<k>": the value counts the other way, index = k - value
 //   joined=<conds>               character select: player 2 has joined
 //   target.menu=<n>, target.fb=<n>  the cursor index of "Free Battle" on the main menu and of "2 Players" (default 3, 1)
+//   target.online=<n>            the cursor index of "Online Battle" on the main menu (default 4; the Online Battle entry,
+//                                jstars/overlay/hub_bridge.h, opens the online lobby on a Cross there)
 // <conds> = <cond>[&<cond>...] (all must hold); <cond> = <spec>:<type>:<op>:<value>, e.g.
 // eboot+0x7e7060->0x218->0x64:u32:==:3 ; <spec> is an M0 spec (eboot+0x..->off..), type u8|u16|u32|s32|f32, or eoff
 // (a u64 pointer read as an offset into eboot.bin, for vtables: run-independent although the eboot base moves), op
@@ -81,6 +83,7 @@ struct Config {
     Conds joined; // character select: player 2 joined
     int target_menu = 3; // main menu: Free Battle is the 4th item (three DOWNs from the top)
     int target_fb = 1;   // Free Battle dialog: "2 Players" is the second row
+    int target_online = 4; // main menu: Online Battle is the 5th item (J-Adventure, Victory Road, Arcade, Free Battle, Online Battle)
     bool Configured() const; // at least one screen cond set
 };
 
@@ -115,5 +118,7 @@ struct Reading {
 bool Holds(const Cond& c, const ReadFn& read);
 bool Holds(const Conds& c, const ReadFn& read); // false when unset
 Reading Read(const Config& cfg, const ReadFn& read);
+/// The main menu's list takes input and its cursor is on item `item` (no dialog up: the "menu" screen's own conds).
+bool OnMenuItem(const Reading& r, int item);
 
 } // namespace JStars::Net::MenuProbe

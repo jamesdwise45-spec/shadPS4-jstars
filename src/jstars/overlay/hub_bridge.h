@@ -14,8 +14,16 @@
 // same way. While the hub is open the game receives a neutral, "intercepted" pad: no button and no
 // stick reaches the game, and nothing in the game's menus is ever pressed on the player's behalf.
 //
-// Opening: hold TOUCHPAD for half a second, or press F2 on the keyboard (RequestOpen). The hub closes itself through
-// RequestClose().
+// Opening: Cross on the game's own "Online Battle" item of the main menu (the Online Battle entry, below), hold TOUCHPAD
+// for half a second, or press F2 on the keyboard (RequestOpen). The hub closes itself through RequestClose().
+//
+// The Online Battle entry (JSTARS_ONLINE_MENU_ENTRY, on unless "0"): when Cross is newly pressed while the menu probe
+// (jstars/net/menu_probe.h: scene manager [eboot+0x7e7060]+0x218 = the main menu scene, list ready, no dialog, cursor
+// +0x64 = target.online, 4 on v1.02) says the cursor is on Online Battle, that read's press is taken by the hub and the
+// hub opens. The game never sees the Cross, so its own Online Battle flow (PSN / network checks and their dialogs) does
+// not start: it stays on the main menu with the cursor on Online Battle, and is there again when the hub closes.
+// Nothing in the game's code or memory is changed; with the entry off ("0") Online Battle is the game's own again.
+// Never in a linked game (JSTARS_NETPLAY, or the lobby's linked autostart that drives the menus itself).
 namespace JStars::Overlay::Bridge {
 
 enum class Input : u8 {
@@ -35,9 +43,13 @@ enum class Input : u8 {
 
 bool Enabled();
 
+/// The Online Battle entry is on (the hub is on and JSTARS_ONLINE_MENU_ENTRY is not "0").
+bool MenuEntryEnabled();
+
 /// Called from scePadRead with the pad's raw buttons (real pad and scripted test input, before any
-/// interception). Returns true when the game must get a neutral pad for this read.
-bool OnPadRead(u32 raw_buttons);
+/// interception). `any_buttons`: every button down in any sample of this read (a press and release inside one read
+/// still counts for the Online Battle entry). Returns true when the game must get a neutral pad for this read.
+bool OnPadRead(u32 raw_buttons, u32 any_buttons = 0);
 
 /// True while the hub is open (and owns the pad).
 bool IsOpen();
