@@ -553,8 +553,9 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
     if ((s.flags & kFlagAir) != 0) {
         if (hitstun) {
             s.flags &= ~(kFlagAir | kFlagWavedash | kFlagBlockJumped);
-        } else if (in.grounded && !(in.action == kActJump && in.phase_kind == 0)) {
-            // landed (the landing action, or the jump's last tick on the ground)
+        } else if (in.grounded && s.air_ticks > 0 && !(in.action == kActJump && in.phase_kind == 0)) {
+            // landed (the landing action, or the jump's last tick on the ground). air_ticks > 0: a jump out of the
+            // charge (block jump, run b 12-05) skips the squat and shows phase 4 while still grounded for a tick.
             const float vx = s.slide_x, vz = s.slide_z;
             const bool wd = (s.flags & kFlagWavedash) != 0;
             s.flags &= ~(kFlagAir | kFlagWavedash | kFlagBlockJumped);

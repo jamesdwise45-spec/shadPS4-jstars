@@ -394,6 +394,18 @@ int main(int argc, char** argv) {
               "landing with R1 held = guard-slide with the air speed");
     }
 
+    { // run b 12-05: a block jump out of the charge shows phase 4 while still grounded; that is not a landing
+        Tuning t;
+        FighterState s = Fresh(kActStand);
+        Post(t, s, After(1300, kActJump), 83);
+        CHECK((s.flags & kFlagAir) != 0, "jump start owns the air speed");
+        PreIn g = Idle(1301, kActJump);
+        g.phase_kind = 4;
+        g.r1 = {true, false};
+        PreOut o = Pre(t, s, g);
+        CHECK(o.request != kActGuard && (s.flags & kFlagAir), "grounded phase-4 tick before takeoff: no landing guard");
+    }
+
     { // H8: wavedash in the squat = straight into a guard-slide at wd speed; airborne = forced down first
         Tuning t;
         FighterState s = Fresh(kActStand);
