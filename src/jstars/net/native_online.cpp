@@ -157,6 +157,9 @@ std::vector<Controller> FindControllers(const GuestMem& mem, uint64_t eboot) {
             mem.read(c.ctrl + NativeAddr::kCtrlPlayer, &c.player, 4);
             mem.read(c.ctrl + NativeAddr::kCtrlSource, &c.source, 4);
             mem.read(c.ctrl + NativeAddr::kCtrlCamera, &c.camera, 4);
+            if (!mem.read(c.ctrl + NativeAddr::kCtrlPort, &c.port, 4)) {
+                c.port = -1;
+            }
             bool dup = false;
             for (const auto& o : out)
                 dup = dup || o.ctrl == c.ctrl;
@@ -511,6 +514,17 @@ OwnVerdict CheckSolo(const SoloFacts& f) {
     } else if (f.fighter_source >= 0 && f.fighter_source != NativeAddr::kSourcePad) {
         v.own = Own::Swapped;
         why = "fighter " + s(f.fighter) + " is on source type " + s(f.fighter_source) + ", not the pad";
+    } else if (f.reader >= 0 && f.fighter_port >= 0 && f.fighter_port != f.reader) {
+        v.own = Own::Swapped;
+        why = "team " + s(f.reader) + " fighter " + s(f.fighter) + " reads pad port " + s(f.fighter_port) +
+              ", this PC's input is on port " + s(f.reader);
+    } else if (f.port_fighter >= 0 && f.fighter >= 0 && f.port_fighter != f.fighter) {
+        v.own = Own::Swapped;
+        why = "pad port " + s(f.reader) + " drives fighter " + s(f.port_fighter) + ", not " + s(f.fighter);
+    } else if (f.two_views == 0 && f.view0 >= 0 && f.port_fighter >= 0 && f.view0 != f.port_fighter) {
+        v.own = Own::Swapped;
+        why = "the drawn view is fighter " + s(f.view0) + ", pad port " + s(f.reader) + " drives " +
+              s(f.port_fighter);
     } else if (f.two_views == 0 && f.view0 >= 0 && f.fighter >= 0 && f.view0 != f.fighter) {
         v.own = Own::Swapped;
         why = "the drawn view is fighter " + s(f.view0) + ", not " + s(f.fighter);
@@ -526,6 +540,12 @@ OwnVerdict CheckSolo(const SoloFacts& f) {
     } else if (f.fighter_source < 0) {
         v.own = Own::Unknown;
         why = "no fighter controller for player " + s(f.fighter);
+    } else if (f.fighter_port < 0) {
+        v.own = Own::Unknown;
+        why = "fighter " + s(f.fighter) + "'s pad port not read";
+    } else if (f.port_fighter < 0) {
+        v.own = Own::Unknown;
+        why = f.port_fighter == -1 ? "no pad controller on port " + s(f.reader) : "pad ports not read";
     } else if (f.two_views < 0) {
         v.own = Own::Unknown;
         why = "two-views flag not read";
@@ -541,7 +561,8 @@ OwnVerdict CheckSolo(const SoloFacts& f) {
     const auto n = [](int x) { return x < 0 ? std::string("?") : std::to_string(x); };
     v.line = "ownership: pad 1 -> session player " + n(f.local_player) + " (ME " + n(f.me_setting) + ") -> pad read " +
              n(f.reader) + " -> team " + n(f.reader) + " fighter " + n(f.fighter) + " (source " +
-             n(f.fighter_source) + ") -> drawn " + (f.two_views == 0 ? n(f.view0) : std::string("?")) +
+             n(f.fighter_source) + ", port " + n(f.fighter_port) + ") -> port " + n(f.reader) + " drives " +
+             n(f.port_fighter) + " -> drawn " + (f.two_views == 0 ? n(f.view0) : std::string("?")) +
              " (two views " + n(f.two_views) + ", me " + n(f.me) + "): ";
     v.line += v.own == Own::Ok        ? std::string("ok")
               : v.own == Own::Swapped ? "SWAPPED (" + why + ")"

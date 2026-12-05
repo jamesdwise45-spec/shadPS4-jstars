@@ -553,16 +553,29 @@ int TeamHuman(int team) {
     return -1;
 }
 
-void LogSolo(State& s, int local_player, const std::vector<NO::Controller>& ctrls, const char* when) {
+// `exit`: the fight-left line. The controllers may already be gone, so it is logged at INFO and never replaces the
+// last in-fight verdict (OwnershipOk, the match-end line).
+void LogSolo(State& s, int local_player, const std::vector<NO::Controller>& ctrls, const char* when,
+             bool exit = false) {
     NO::SoloFacts f;
     f.local_player = local_player;
     f.reader = local_player; // TwoPadSink: pad read k returns session player k's input
     f.me_setting = Profile::SoloScreenPlayer(); // ME when set, else the role (host 0, joiner 1)
     f.fighter = TeamHuman(f.reader);
+    bool ports_read = !ctrls.empty();
+    f.port_fighter = -1;
     for (const auto& c : ctrls) {
         if (f.fighter >= 0 && c.player == f.fighter) {
             f.fighter_source = c.source;
+            f.fighter_port = c.port;
         }
+        ports_read = ports_read && c.port >= 0;
+        if (c.source == NA::kSourcePad && c.port == f.reader) {
+            f.port_fighter = f.port_fighter == -1 ? c.player : f.port_fighter; // the first, in root order
+        }
+    }
+    if (!ports_read) {
+        f.port_fighter = -2;
     }
     if (const auto tv = ReadAt<s32>(NA::kTwoViews)) {
         f.two_views = *tv;
@@ -570,6 +583,11 @@ void LogSolo(State& s, int local_player, const std::vector<NO::Controller>& ctrl
     f.view0 = ReadAt<s32>(NA::kViewWord0).value_or(-1);
     f.me = ReadAt<s32>(NA::kMe).value_or(-1);
     const NO::OwnVerdict v = NO::CheckSolo(f);
+    if (exit) {
+        LOG_INFO(Lib_Pad, "jstars native: {} {} (exit line; the verdict stays {})", when, v.line,
+                 NO::ToString(s.solo_own));
+        return;
+    }
     s.solo_own = v.own;
     if (v.own == NO::Own::Ok) {
         LOG_INFO(Lib_Pad, "jstars native: {} {}", when, v.line);
@@ -622,7 +640,7 @@ void SoloBoundary(State& s, u64 frame, int local_player) {
                  ControllerText(ctrls));
         LogSolo(s, local_player, ctrls, "fight start:");
     } else if (!in && s.solo_in) {
-        LogSolo(s, local_player, ctrls, "fight left:");
+        LogSolo(s, local_player, ctrls, "fight left:", true);
         s.solo_in = false;
     } else if (in && s.solo_lines < int(std::size(kSoloChecks)) &&
                frame - s.solo_entered >= kSoloChecks[size_t(s.solo_lines)]) {

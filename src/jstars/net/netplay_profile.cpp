@@ -162,12 +162,9 @@ EnvList Defaults(const GetEnvFn& get) {
     return out;
 }
 
-namespace {
-// A linked role or the session replay player (which redraws a recorded online session).
 bool SoloSession(const char* netplay) {
     return NetplayRole(netplay) || (Set(netplay) && std::string_view(netplay) == "replay");
 }
-} // namespace
 
 bool SoloScreen(const GetEnvFn& get) {
     return get && SoloSession(get("JSTARS_NETPLAY")) && NativeOnline::SettingOn(get(NativeOnline::kEnvScreen));

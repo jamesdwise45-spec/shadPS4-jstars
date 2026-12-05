@@ -61,6 +61,7 @@ Fn6 g_invert_init = nullptr;
 std::atomic<bool> g_active{false}; // the current battle has the solo screen
 std::atomic<int> g_split0{-1}, g_split1{-1}, g_me{-1};
 std::atomic<u32> g_fight{0};
+std::atomic<u32> g_lists{0}; // log only: solo lists installed this session (fight 2 / a rematch come in as rebuilds)
 std::atomic<u32> g_scoped{0}; // split-mapped calls logged in the current fight
 std::atomic<u32> g_ctrl_logged{0}; // fight number whose controller line is out
 
@@ -186,8 +187,8 @@ PS4_SYSV_ABI u64 ViewAssignHook(u64 g, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     Wr<s32>(g + A::kGViewers + 4, -1);
     g_active.store(true);
     LogLayout(g, "solo list");
-    LOG_INFO(Lib_Pad, "jstars netplay: solo screen: me={} index={} split={} {} fight={}", me, MeIndex(), h0, h1,
-             fight + 1);
+    LOG_INFO(Lib_Pad, "jstars netplay: solo screen: me={} index={} split={} {} fight={} ({}, fresh-build count {})", me,
+             MeIndex(), h0, h1, g_lists.fetch_add(1) + 1, fresh ? "fresh" : "rebuild", fight + 1);
     return r;
 }
 
@@ -310,6 +311,13 @@ bool On() {
             return false;
         }
         if (std::strcmp(v, "offline-test") == 0) {
+            // Single-PC tests only: in a session the screen would run without the per-PC ranges and without the
+            // handshake word, so it stays off there (review M1).
+            if (Profile::SoloSession(std::getenv("JSTARS_NETPLAY"))) {
+                LOG_WARNING(Lib_Pad, "jstars solo screen: JSTARS_NETPLAY_NATIVE_SCREEN=offline-test ignored in a "
+                                     "netplay session (use 1)");
+                return false;
+            }
             return true;
         }
         return Profile::SoloScreen(); // "1" in a linked session or the replay player (netplay_profile.h)

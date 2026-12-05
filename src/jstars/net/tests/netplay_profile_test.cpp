@@ -132,6 +132,9 @@ int main(int argc, char** argv) {
             hoff.v["JSTARS_NETPLAY_NATIVE_SCREEN"] = "0";
             CHECK(!Profile::SoloScreen(hoff.Fn()), "screen off");
             CHECK(!Profile::SoloScreen(Profile::GetEnvFn{}), "no env fn");
+            CHECK(Profile::SoloSession("host") && Profile::SoloSession("join:X") && Profile::SoloSession("replay") &&
+                      !Profile::SoloSession(nullptr) && !Profile::SoloSession("") && !Profile::SoloSession("0"),
+                  "session roles (offline-test only outside them)");
         }
         {
             // the handshake text: screen in, ME out

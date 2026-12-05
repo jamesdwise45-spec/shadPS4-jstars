@@ -44,7 +44,7 @@ int main(int argc, char** argv)
     Check::Init(argc, argv);
     // folder names with every quote PowerShell ends a single-quoted string on: ' and U+2018..U+201B
     const std::string paths[] = {
-        "C:\\Games\\James\xE2\x80\x99s Games\\shadps4.exe",            // U+2019 (the usual typographic apostrophe)
+        "C:\\Games\\Sam\xE2\x80\x99s Games\\shadps4.exe",            // U+2019 (the usual typographic apostrophe)
         "C:\\Games\\\xE2\x80\x98quoted\xE2\x80\x99\\shadps4.exe",      // U+2018 U+2019
         "C:\\Games\\low\xE2\x80\x9A" "and\xE2\x80\x9Brev\\shadps4.exe",   // U+201A U+201B
         "C:\\Games\\O'Brien\\shadps4.exe",

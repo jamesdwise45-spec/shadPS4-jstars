@@ -538,13 +538,15 @@ void TestSolo() {
     f.me_setting = 1;
     f.fighter = 3;
     f.fighter_source = 1;
+    f.fighter_port = 1;
+    f.port_fighter = 3;
     f.two_views = 0;
     f.view0 = 3;
     f.me = 0;
     OwnVerdict v = CheckSolo(f);
     CHECK(v.own == Own::Ok && v.line.find(": ok") != std::string::npos, "ok: %s", v.line.c_str());
-    CHECK(v.line.find("session player 1 (ME 1) -> pad read 1 -> team 1 fighter 3 (source 1) -> drawn 3") !=
-              std::string::npos,
+    CHECK(v.line.find("session player 1 (ME 1) -> pad read 1 -> team 1 fighter 3 (source 1, port 1) -> port 1 drives "
+                      "3 -> drawn 3") != std::string::npos,
           "line: %s", v.line.c_str());
     // swaps
     SoloFacts s = f;
@@ -564,6 +566,32 @@ void TestSolo() {
     CHECK(v.own == Own::Swapped && v.line.find("SWAPPED") != std::string::npos, "drawn the other: %s", v.line.c_str());
     s.fighter_source = -2; // a swap still shows while another fact is missing
     CHECK(CheckSolo(s).own == Own::Swapped, "swap before unknown");
+    // review H1: the team pick and the drawn view agree, but the pads are swapped
+    s = f;
+    s.fighter_port = 0;
+    s.port_fighter = 0;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Swapped && v.line.find("reads pad port 0") != std::string::npos, "team fighter on the other "
+          "port: %s", v.line.c_str());
+    s = f;
+    s.port_fighter = 0; // port 1 drives fighter 0 (the team-0 human), the drawn team-1 fighter is on another pad
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Swapped && v.line.find("pad port 1 drives fighter 0") != std::string::npos, "%s",
+          v.line.c_str());
+    s = f;
+    s.fighter_port = -1;
+    s.port_fighter = -2;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Unknown && v.line.find("port not read") != std::string::npos, "port unread: %s",
+          v.line.c_str());
+    s = f;
+    s.port_fighter = -1;
+    v = CheckSolo(s);
+    CHECK(v.own == Own::Unknown && v.line.find("no pad controller on port 1") != std::string::npos, "%s",
+          v.line.c_str());
+    s = f;
+    s.port_fighter = -2;
+    CHECK(CheckSolo(s).own == Own::Unknown, "pad ports not read");
     // unknowns: every one a failure
     s = f;
     s.two_views = 1;

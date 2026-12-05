@@ -208,6 +208,7 @@ struct Controller {
     uint64_t ctrl = 0;    // component + 0x200
     int32_t player = -1;  // battle player index (ctrl+0x10)
     int32_t source = 0;   // 1 pad, 2 online records, 3 CPU, 4 replay (ctrl+0x14)
+    int32_t port = -1;    // the pad port it reads (ctrl+0x08); -1 = not read
     uint32_t camera = 0;  // ctrl+0x37c
 };
 /// The fighter controllers (native_addresses.h): reads through `mem.read`, eboot base `eboot`.
@@ -283,15 +284,19 @@ struct SoloFacts {
     int me_setting = -1;     // the solo screen's player (Profile::SoloScreenPlayer); -1 = unknown
     int fighter = -1;        // the first human (role != 3, control 1) of team `reader` (G+0x34 / G+0x4c); -1 = none
     int fighter_source = -2; // ctrl+0x14 of that fighter's controller; -2 = no such controller
+    int fighter_port = -2;   // ctrl+0x08 of that fighter's controller; -1 = not read, -2 = no such controller
+    int port_fighter = -2;   // the player of the pad controller (source 1) on port `reader`; -1 = none, -2 = not read
     int two_views = -1;      // G+0x18; -1 = not read
     int view0 = -1;          // view word 0 (G+0x48150): the fighter drawn while one view is drawn; -1 = not read
     int me = -1;             // G+0x48158 (logged only)
 };
-/// Ok only when every link is proven: the input goes to pad read L (= this PC's session player), the solo screen's
-/// player setting is L too, team L's human fighter exists, its controller is on the pad (source 1), one view is drawn
-/// (G+0x18 == 0) and it shows that fighter. A proven mismatch is Swapped; anything missing is Unknown (a failure,
-/// never "ok"). line = "ownership: pad 1 -> session player L (ME M) -> pad read R -> team R fighter P (source S) ->
-/// drawn V (two views F, me X): ok | SWAPPED (why) | FAILED unknown (why)".
+/// Ok only when every link is proven: the input goes to pad read L (= this PC's session player; the two-pad sink
+/// defines it), the solo screen's player setting is L too, team L's human fighter exists, its controller is on the
+/// pad (source 1) and reads pad port R, the pad controller on port R is that same fighter, one view is drawn
+/// (G+0x18 == 0) and it shows that fighter. The port facts are what proves "this PC's pad drives the fighter drawn"
+/// (the team pick alone assumes team == port). A proven mismatch is Swapped; anything missing is Unknown (a failure,
+/// never "ok"). line = "ownership: pad 1 -> session player L (ME M) -> pad read R -> team R fighter P (source S, port
+/// T) -> port R drives Q -> drawn V (two views F, me X): ok | SWAPPED (why) | FAILED unknown (why)".
 OwnVerdict CheckSolo(const SoloFacts& f);
 
 } // namespace JStars::Net::NativeOnline

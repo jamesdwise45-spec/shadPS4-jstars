@@ -119,6 +119,10 @@ bool TesterActive(const GetEnvFn& get);
 /// Offline (no netplay role) always false.
 bool SoloScreen(const GetEnvFn& get);
 bool SoloScreen(); // the process environment
+/// A JSTARS_NETPLAY value the solo screen counts as a session: a linked role or the replay player. The solo screen's
+/// single-PC "offline-test" value is honoured only when this is false (in a session it would skip the per-PC ranges
+/// and the handshake word).
+bool SoloSession(const char* netplay);
 /// This PC's player (team) for the solo screen: JSTARS_NETPLAY_NATIVE_ME "0" / "1" when set (tests), else the role
 /// (host 0, joiner 1, replay 0); -1 when not a linked session.
 int SoloScreenPlayer(const GetEnvFn& get);
