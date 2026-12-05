@@ -54,11 +54,14 @@ class RequestSource;
 //   JSTARS_NETPLAY_SYNC_EVERY=N    sync check every N frames (default 60, 0 = off)
 //   JSTARS_NETPLAY_DET_TIME=1      frame-derived process time / TSC on the main thread + pad timestamps
 //                                  (jstars/net/det_time.h); JSTARS_NETPLAY_DET_TIME_US = period (33333)
-//   Latency (netplay only, on by default; each =0 turns one off for A/B runs):
+//   Latency (netplay only). On by default, =0 turns one off for A/B runs:
 //   JSTARS_NETPLAY_PACE=0          time sync does not slew the vblank period (jstars/net/pace.h)
-//   JSTARS_NETPLAY_FAST_SLEW=1     up to 4.5 % slew while the PCs are >= 1 frame apart (default +1 % / -0.5 %)
-//   JSTARS_NETPLAY_HOLD=<frames>   hold one boundary when this far ahead for 60 frames (default 3, 0 = off)
+//   JSTARS_NETPLAY_FAST_SLEW=0     only the gentle slew (+1 % / -0.5 %); default: while >= 1 frame apart the leading
+//                                  PC brakes up to 4.5 % plus a trim up to 15 %, the PC behind speeds up at most 1 %
+//   JSTARS_NETPLAY_HOLD=<frames>   hold one boundary when this far ahead for 60 frames (default 2.5, 0 = off)
 //   JSTARS_NETPLAY_EVENT_WAIT=0    wait for the other PC's input with 1 ms sleeps instead of the socket event
+//   Test only: JSTARS_NETPLAY_TEST_JITTER_MS=<ms> (with the test lag), JSTARS_NETPLAY_TEST_SLOW_US=<us> (a slow PC)
+//   Off by default (the values below are the designed ones; =1 / a value turns one on):
 //   JSTARS_NETPLAY_RX_THREAD=0     no receive thread (packets read and timed at the frame boundary)
 //   JSTARS_NETPLAY_RESEND_US=<us>  mid-frame resend of unacknowledged inputs (default 8000, 0 = off)
 //   JSTARS_NETPLAY_SUGGEST=0       no provisional inputs (new presses sent between boundaries)

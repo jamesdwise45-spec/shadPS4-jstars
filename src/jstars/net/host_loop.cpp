@@ -235,6 +235,7 @@ void HostLoop::StartSession(int64_t now) {
     sc.time_sync = cfg_.time_sync;
     sc.resend_unacked_us = cfg_.resend_unacked_us;
     sc.time_sync_params.far_max = cfg_.time_sync_far_max;
+    sc.time_sync_params.far_max_fast = cfg_.time_sync_far_max_fast;
     if (cfg_.time_sync_max_fast > 0)
         sc.time_sync_params.max_fast = cfg_.time_sync_max_fast;
     if (cfg_.time_sync_max_slow > 0)
@@ -636,7 +637,8 @@ bool HostLoop::HoldNow(int64_t now) {
         return false;
     if (hold_next_) {
         hold_next_ = false;
-        hold_until_us_ = now + kTickUs; // this boundary waits one tick
+        // this boundary waits one session frame (a tick, or a pad read in resim mode)
+        hold_until_us_ = now + (cfg_.frame_ms > 0 ? int64_t(cfg_.frame_ms * 1000.0) : kTickUs);
     }
     if (now >= hold_until_us_)
         return false;
@@ -739,8 +741,11 @@ HostLoopStatus HostLoop::Status() const {
 }
 
 std::string HostLoop::StatusLine() const {
-    char mode[32];
-    if (cfg_.max_prediction > 0)
+    char mode[64];
+    if (cfg_.max_prediction > 0 && phase_ == Phase::Session && session_ && session_->PredictionLimit() == 0)
+        // resim mode before the fight clock runs (or while drained): every frame waits for both inputs
+        std::snprintf(mode, sizeof mode, "Resim window %d, lockstep now", cfg_.max_prediction);
+    else if (cfg_.max_prediction > 0)
         std::snprintf(mode, sizeof mode, "Resim window %d", cfg_.max_prediction);
     else
         std::snprintf(mode, sizeof mode, "Delay-based");

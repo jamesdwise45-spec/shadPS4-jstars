@@ -530,8 +530,13 @@ void UdpTransport::SetTestImpairment(int64_t lag_us, double loss_pct, uint64_t s
     rng_ = seed != 0 ? seed : 0x9E3779B97F4A7C15ull;
 }
 
+void UdpTransport::SetTestJitter(int64_t jitter_us, uint64_t seed) {
+    jitter_us_ = jitter_us > 0 ? jitter_us : 0;
+    jitter_rng_ = (seed != 0 ? seed : 0x9E3779B97F4A7C15ull) ^ 0x6A09E667F3BCC909ull;
+}
+
 int UdpTransport::Receive(int& from, uint8_t* buf, size_t cap) {
-    if (lag_us_ == 0 && held_.empty())
+    if (lag_us_ == 0 && jitter_us_ == 0 && held_.empty())
         return ReceiveRaw(from, buf, cap);
     const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
@@ -541,7 +546,16 @@ int UdpTransport::Receive(int& from, uint8_t* buf, size_t cap) {
         const int n = ReceiveRaw(f, rx_held_.data(), rx_held_.size());
         if (n < 0)
             break;
-        held_.push_back(Held{now + lag_us_, f, std::vector<uint8_t>(rx_held_.begin(), rx_held_.begin() + n)});
+        int64_t due = now + lag_us_;
+        if (jitter_us_ > 0) {
+            jitter_rng_ ^= jitter_rng_ >> 12;
+            jitter_rng_ ^= jitter_rng_ << 25;
+            jitter_rng_ ^= jitter_rng_ >> 27;
+            due += int64_t(((jitter_rng_ * 0x2545F4914F6CDD1Dull) >> 32) % uint64_t(jitter_us_ + 1));
+            due = std::max(due, last_due_); // keep the arrival order
+            last_due_ = due;
+        }
+        held_.push_back(Held{due, f, std::vector<uint8_t>(rx_held_.begin(), rx_held_.begin() + n)});
         ++impair_stats_.held;
     }
     while (!held_.empty() && held_.front().due <= now) {

@@ -100,6 +100,8 @@ struct Options {
     double test_loss_pct = 0;
     u64 test_seed = 0;
     bool test_lag_resim_only = false; // JSTARS_NETPLAY_TEST_LAG_WHEN=resim: impairment only while predicting
+    s64 test_jitter_us = 0;  // JSTARS_NETPLAY_TEST_JITTER_MS: received packets held 0..N ms more (with the lag switch)
+    s64 test_slow_us = 0;    // JSTARS_NETPLAY_TEST_SLOW_US: busy-wait this long at every frame run (a slow PC)
     int max_delay = 0; // JSTARS_NETPLAY_MAX_DELAY=<frames>: cap the adaptive input delay (0 = default)
     // JSTARS_NETPLAY_PAD_MASK (netcore/pad_mask.h): which prediction differences cost a re-run. 0 (default) = every
     // byte, 1 = ignore unread button bits and stick moves inside the game's deadzone, 2 = also left-stick moves that
@@ -118,13 +120,18 @@ struct Options {
     u64 session_nonce = 0;       // JSTARS_NETPLAY_SESSION=<16 hex>: the launcher's nonce (host), 0 = random
     int end_exit_s = 0;          // JSTARS_NETPLAY_END_EXIT_S: close the game this long after the match ended
     bool tester = false;         // JSTARS_NETPLAY_PROFILE=tester: in-match status line
-    // Latency switches (netplay only, all off by default; =1 / a value turns one on, the tester profile sets them):
-    bool pace = false;      // JSTARS_NETPLAY_PACE: time sync slews the vblank period (pace.h)
-    bool event_wait = false; // JSTARS_NETPLAY_EVENT_WAIT: waits for the other PC's input wake on the socket event
+    // Latency switches (netplay only). Pacing and its two-speed slew are on by default (=0 turns one off, A/B runs): both
+    // PCs reach each frame at the same moment, so neither builds up input waits (lockstep) or predictions (resim). The
+    // others are off by default (=1 / a value turns one on).
+    bool pace = true;       // JSTARS_NETPLAY_PACE: time sync slews the vblank period (pace.h)
+    bool event_wait = true;  // JSTARS_NETPLAY_EVENT_WAIT (=0 off): waits for the other PC's input wake on the socket
+                             // event (1 ms sleeps averaged 1.4 ms per wait)
     int resend_us = 0;      // JSTARS_NETPLAY_RESEND_US: mid-frame resend of unacknowledged inputs (0 = off; 8000)
-    bool fast_slew = false; // JSTARS_NETPLAY_FAST_SLEW=1: up to 4.5 % slew while >= 1 frame apart (default:
-                            // +1 % when behind, -0.5 % when ahead)
-    double hold_ahead = 0;  // JSTARS_NETPLAY_HOLD=<frames>: hold one boundary when this far ahead for 60 frames
+    bool fast_slew = true;  // JSTARS_NETPLAY_FAST_SLEW: up to 4.5 % slew while >= 1 frame apart (=0: only +1 % when
+                            // behind, -0.5 % when ahead; a 4-frame lead then takes several seconds to close)
+    double hold_ahead = 2.5; // JSTARS_NETPLAY_HOLD=<frames>: hold one boundary when this far ahead for 60 frames (at
+                            // most once per 60, preferably while this PC's input is idle); 0 = off. A fallback: the
+                            // pacing brake normally keeps the lead below it.
     bool keep_presses = false; // JSTARS_NETPLAY_KEEP_PRESSES: a delay drop moves a press one frame instead of eating it
     int save_gap = 0;       // JSTARS_NETPLAY_SAVE_GAP: sparse_max_gap (0 = netcore 4; 1 = save every predicted frame)
     bool rx_thread = false; // JSTARS_NETPLAY_RX_THREAD: receive thread stamps each packet on arrival
@@ -252,6 +259,10 @@ struct State {
     Replay::LocalRaw local_raw{};  // this PC's pad 1 as read (before the netplay override), unsent fields included
     bool have_local_raw = false;
     s64 held_us = 0;               // waited inside boundaries since the last boundary (hitch meter)
+    // Pacing brake trim (ApplyPace): extra slow-down that builds up while this PC stays ahead, so a PC that is ahead of
+    // a peer which cannot hold full speed follows that peer's pace instead of sitting a few frames ahead. <= 0.
+    double pace_trim = 0;
+    s64 pace_last_us = 0;
     u64 held_frames = 0, held_total_us = 0;
     bool connected_logged = false;
     // Replay player (JSTARS_REPLAY).
@@ -470,6 +481,12 @@ Options ParseOptions() {
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_TEST_LAG_WHEN"); v2 != nullptr && std::string_view(v2) == "resim") {
         o.test_lag_resim_only = true;
     }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_TEST_JITTER_MS"); v2 != nullptr && *v2 != '\0') {
+        o.test_jitter_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 0, 500) * 1000;
+    }
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_TEST_SLOW_US"); v2 != nullptr && *v2 != '\0') {
+        o.test_slow_us = std::clamp<s64>(std::strtoll(v2, nullptr, 10), 0, 30000);
+    }
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_MAX_DELAY"); v2 != nullptr && *v2 != '\0') {
         o.max_delay = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 1, 8);
     }
@@ -515,8 +532,8 @@ Options ParseOptions() {
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_RESEND_US"); v2 != nullptr && *v2 != '\0') {
         o.resend_us = std::clamp(static_cast<int>(std::strtol(v2, nullptr, 10)), 0, 50000);
     }
-    if (const char* v2 = std::getenv("JSTARS_NETPLAY_FAST_SLEW"); v2 != nullptr && v2[0] == '1') {
-        o.fast_slew = true;
+    if (const char* v2 = std::getenv("JSTARS_NETPLAY_FAST_SLEW"); v2 != nullptr && *v2 != '\0') {
+        o.fast_slew = v2[0] == '1';
     }
     if (const char* v2 = std::getenv("JSTARS_NETPLAY_HOLD"); v2 != nullptr && *v2 != '\0') {
         o.hold_ahead = std::clamp(std::strtod(v2, nullptr), 0.0, 30.0);
@@ -534,12 +551,14 @@ Options ParseOptions() {
         o.suggest = v2[0] == '1';
     }
     LOG_INFO(Lib_Pad,
-             "jstars netplay: latency switches: vblank pacing by time sync {} (JSTARS_NETPLAY_PACE; slew {}, "
-             "JSTARS_NETPLAY_FAST_SLEW), hold when {:.0f}+ frames ahead (JSTARS_NETPLAY_HOLD, 0 = off), event wait {} "
+             "jstars netplay: latency switches: vblank pacing by time sync {} (JSTARS_NETPLAY_PACE=0 off; slew {}, "
+             "JSTARS_NETPLAY_FAST_SLEW=0 gentle only), hold when {:.0f}+ frames ahead (JSTARS_NETPLAY_HOLD, 0 = off), event wait {} "
              "(JSTARS_NETPLAY_EVENT_WAIT), receive thread {} (JSTARS_NETPLAY_RX_THREAD), mid-frame resend {} "
              "(JSTARS_NETPLAY_RESEND_US={}), input suggestions {} (JSTARS_NETPLAY_SUGGEST), keep presses on a delay "
              "drop {} (JSTARS_NETPLAY_KEEP_PRESSES), save gap {} (JSTARS_NETPLAY_SAVE_GAP)",
-             o.pace ? "on" : "OFF", o.fast_slew ? "up to 4.5 %" : "+1 % / -0.5 %", o.hold_ahead,
+             o.pace ? "on" : "OFF", o.fast_slew ? "+1 % / -0.5 %; 1+ frame apart: brake up to 4.5 % plus a trim up to 15 %, speed-up 1 %"
+                         : "+1 % / -0.5 %",
+             o.hold_ahead,
              o.event_wait ? "on" : "OFF", o.rx_thread ? "on" : "OFF", o.resend_us > 0 ? "on" : "OFF", o.resend_us,
              o.suggest ? "on" : "OFF", o.keep_presses ? "on" : "OFF", o.save_gap);
     // Movie clock (media_gate.h): resim mode opens the movie window on first runs only (never on a re-run frame).
@@ -1477,6 +1496,19 @@ bool SetupLink(State& s) {
                     "packets dropped (JSTARS_NETPLAY_TEST_LAG_MS / _LOSS_PCT; seed {:#x})",
                     s.opt.test_lag_resim_only ? "while predicting" : "on", s.opt.test_lag_us / 1000,
                     s.opt.test_loss_pct, seed);
+        if (s.opt.test_jitter_us > 0) {
+            s.udp.SetTestJitter(s.opt.test_jitter_us, seed);
+            LOG_WARNING(Lib_Pad,
+                        "jstars netplay: TEST network jitter on: each received packet held 0-{} ms more, order kept "
+                        "(JSTARS_NETPLAY_TEST_JITTER_MS)",
+                        s.opt.test_jitter_us / 1000);
+        }
+    }
+    if (s.opt.test_slow_us > 0) {
+        LOG_WARNING(Lib_Pad,
+                    "jstars netplay: TEST slow PC: {} us of extra work at every frame this PC runs "
+                    "(JSTARS_NETPLAY_TEST_SLOW_US)",
+                    s.opt.test_slow_us);
     }
     HandshakeInfo info;
     info.role = s.opt.role;
@@ -1549,7 +1581,10 @@ bool SetupLink(State& s) {
     Pace::Global().SetEnabled(s.opt.pace);
     lc.time_sync_max_fast = 0.01;  // behind: up to 1 % faster
     lc.time_sync_max_slow = 0.005; // ahead: up to 0.5 % slower
+    // While 1+ frame apart: the leading PC brakes up to 4.5 % by the offset (the brake trim in ApplyPace adds more when
+    // the other PC cannot keep up); the PC behind speeds up at most 1 % (it is usually the slow one).
     lc.time_sync_far_max = s.opt.fast_slew ? 0.045 : 0.0;
+    lc.time_sync_far_max_fast = s.opt.fast_slew ? 0.01 : 0.0;
     lc.hold_ahead_frames = s.opt.hold_ahead;
     lc.keep_dropped_presses = s.opt.keep_presses;
     lc.sparse_max_gap = s.opt.save_gap;
@@ -1579,7 +1614,9 @@ bool SetupLink(State& s) {
     HostLoopHooks hooks;
     hooks.now_us = &NowUs;
     hooks.adopter = s.opt.role == Role::Host ? &s.udp : nullptr;
-    // Start-state sync + sync check (delay-based only; the resim driver has its own frame boundaries).
+    // Start-state sync + sync check: delay-based matches only. A resim match (JSTARS_NETPLAY_WINDOW > 0) is driven by the
+    // resim driver (lockstep until the fight clock runs, then prediction + resim) and compares the game state through the
+    // session's checkpoint hashes, so the seed / check exchange is not used there.
     if (s.opt.state_sync && s.opt.window == 0) {
         StateSyncConfig sc;
         if (LoadSyncItems(s.opt, sc.items)) {
@@ -1595,7 +1632,10 @@ bool SetupLink(State& s) {
             hooks.sync = s.sync.get();
         }
     } else if (s.opt.state_sync) {
-        LOG_WARNING(Lib_Pad, "jstars netplay: state sync is delay-based only; off with JSTARS_NETPLAY_WINDOW");
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: resim match (window {}): lockstep until the fight clock runs, then prediction + resim; "
+                 "game state compared by checkpoint hashes (the delay-based start-state sync is not used)",
+                 s.opt.window);
     }
     // Load sync: hold each frame until the loader threads are quiet, compare load progress with the other PC.
     const LoadSync::Config& lcfg = LoadSync::GlobalConfig();
@@ -1725,8 +1765,28 @@ void Apply(const Netcore::Input8& in, OrbisPadData* data, int count) {
 }
 
 // After every Tick / TickRequests (caller holds loop_mutex): hand the session's time-sync rate to the present thread.
+// The rate is time sync's slew (proportional to the offset) plus a brake trim (the offset integrated over time, only
+// ever slowing this PC). The slew alone settles a PC that runs ahead of a slower peer at an offset of gap / gain frames
+// (a 10 % slower peer: 4 frames, all predicted or waited); the trim removes that standing lead. Presentation timing
+// only: the vblank period changes, game state never does.
 void ApplyPace(State& s) {
-    Pace::Global().SetRate(s.loop->Ended() ? 1.0 : s.loop->RateMultiplier());
+    constexpr double kTrimPerFrameSecond = 0.015; // trim change per second per frame of offset
+    constexpr double kTrimDeadband = 0.2;         // frames: closer than this, the trim holds
+    constexpr double kTrimMax = 0.15;             // at most 15 % slower from the trim
+    const s64 now = NowUs();
+    const s64 dt_us = s.pace_last_us != 0 ? std::clamp<s64>(now - s.pace_last_us, 0, 100'000) : 0;
+    s.pace_last_us = now;
+    if (s.loop->Ended() || !s.opt.pace) {
+        s.pace_trim = 0;
+        Pace::Global().SetRate(1.0);
+        return;
+    }
+    const double rate = s.loop->RateMultiplier();
+    const double offset = s.loop->FrameOffset();
+    if (s.opt.fast_slew && std::fabs(offset) > kTrimDeadband) {
+        s.pace_trim = std::clamp(s.pace_trim - kTrimPerFrameSecond * offset * double(dt_us) * 1e-6, -kTrimMax, 0.0);
+    }
+    Pace::Global().SetRate(rate + s.pace_trim);
 }
 
 // The stats line of the latency switches: every 900 first runs, and at the end of the match.
@@ -1740,8 +1800,11 @@ void LogLatency(State& s, bool force) {
             offset = s.loop->FrameOffset();
             rate = s.loop->RateMultiplier();
         }
-        LOG_INFO(Lib_Pad, "jstars netplay: sync: ahead {:+.2f} frames, rate {:+.3f} % (vblank pacing {})", offset,
-                 (rate - 1.0) * 100.0, s.opt.pace ? "on" : "OFF");
+        LOG_INFO(Lib_Pad,
+                 "jstars netplay: sync: ahead {:+.2f} frames, rate {:+.3f} % + brake trim {:+.3f} %, applied {:+.3f} % "
+                 "(vblank pacing {})",
+                 offset, (rate - 1.0) * 100.0, s.pace_trim * 100.0, (Pace::Global().Rate() - 1.0) * 100.0,
+                 s.opt.pace ? "on" : "OFF");
         return;
     }
     if (!force && s.latency_runs < 900) {
@@ -1770,10 +1833,11 @@ void LogLatency(State& s, bool force) {
     }
     const auto ps = Pace::Global().GetStats();
     LOG_INFO(Lib_Pad,
-             "jstars netplay: latency: time sync offset {:+.2f} frames, rate {:+.3f} %, vblank pacing {} ({} vblanks "
-             "adjusted, {:.1f} ms added, {:.1f} ms removed); {} input waits ({} woken by a packet, {:.1f} ms total, "
-             "longest {:.1f} ms, {}); {} mid-frame resends",
-             offset, (rate - 1.0) * 100.0, s.opt.pace ? "on" : "OFF", ps.vblanks_adjusted, ps.slowed_ns / 1e6,
+             "jstars netplay: latency: time sync offset {:+.2f} frames, rate {:+.3f} % + brake trim {:+.3f} %, vblank "
+             "pacing {} ({} vblanks adjusted, {:.1f} ms added, {:.1f} ms removed); {} input waits ({} woken by a "
+             "packet, {:.1f} ms total, longest {:.1f} ms, {}); {} mid-frame resends",
+             offset, (rate - 1.0) * 100.0, s.pace_trim * 100.0, s.opt.pace ? "on" : "OFF", ps.vblanks_adjusted,
+             ps.slowed_ns / 1e6,
              ps.hurried_ns / 1e6, s.waits, s.waits_woken, s.wait_us / 1000.0, s.wait_max_us / 1000.0,
              s.opt.event_wait ? "event wait" : "1 ms sleeps", resends);
     LOG_INFO(Lib_Pad,
@@ -2937,6 +3001,12 @@ public:
         s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
         switch (k) {
         case TickKind::Run: {
+            if (s.opt.test_slow_us > 0) {
+                // TEST slow PC: extra main-thread work per frame (timing only; nothing the game sees changes)
+                const s64 until = NowUs() + s.opt.test_slow_us;
+                while (NowUs() < until) {
+                }
+            }
             const PerfSteps::Scope ps(PerfSteps::kStatus);
             LinkStatus(s);
             RecordFrames(s);

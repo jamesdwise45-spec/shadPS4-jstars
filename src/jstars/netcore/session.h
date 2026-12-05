@@ -68,7 +68,8 @@ struct SessionConfig {
     bool adaptive_delay = true;
     int delay_eval_frames = 30;
     // Wall time of one session frame (ms), for the delay policy's trip cover and the change lead. The game reads the pad
-    // (one session frame) every ~16.7 ms, not every 33.3 ms fight tick; time sync keeps using kTickMs.
+    // (one session frame) every ~16.7 ms, not every 33.3 ms fight tick. Time sync measures in this unit too (the frame
+    // fraction, the one-way trip in frames), so its offset, gains and deadband are in session frames.
     double frame_ms = kTickMs;
     // Delay cap while this PC is held in lockstep (prediction limit 0: resim not armed yet, a drain). There the delay must
     // cover the whole trip, so it may go above max_delay up to this. 0 = max_delay. Armed, max_delay caps it again.
@@ -291,6 +292,9 @@ private:
     int Coordinator() const;
     Frame RemoteConfirmed() const;
     double LocalPos(int64_t now) const;
+    // Wall time of one session frame in microseconds (time sync's frame unit): the fight tick, or a pad read in resim
+    // mode (frame_ms = 16.7).
+    double FrameUs() const { return cfg_.frame_ms * 1000.0; }
     const HistEntry* Hist(Frame f) const;
     FrameRec& Rec(Frame f) { return recs_[size_t(f % kRecRing)]; }
     const FrameRec& Rec(Frame f) const { return recs_[size_t(f % kRecRing)]; }

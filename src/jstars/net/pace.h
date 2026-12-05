@@ -4,7 +4,8 @@
 // pace.h -- applies netplay time sync to the emulated vblank (netplay only).
 //
 // The netcore session estimates how many frames this PC runs ahead of the other PC and turns it into a small clock-rate
-// multiplier (time_sync.h: within +-1 %). The game paces itself on vblanks, so the multiplier is applied there: while a
+// multiplier (time_sync.h: +-1 % near sync; while 1+ frame apart the leading PC brakes harder, see game_link.cpp
+// ApplyPace: a proportional slew plus a slow brake trim, so it also follows a peer that cannot hold full speed). The game paces itself on vblanks, so the multiplier is applied there: while a
 // match runs the present thread's vblank period becomes period / rate. The PC that runs ahead gets slightly longer
 // vblanks (it slows down), the one behind slightly shorter ones, until both PCs reach each frame at the same moment.
 //
@@ -21,13 +22,14 @@ namespace JStars::Net::Pace {
 
 class Pacer {
 public:
-    static constexpr double kMaxAdjust = 0.05; // hard bound (time sync: 1 % / 0.5 %, fast slew option 4.5 %)
+    static constexpr double kMaxAdjust = 0.05; // hard bound when faster (time sync: 1 %)
+    static constexpr double kMaxSlow = 0.20;   // hard bound when slower: the leading PC brakes to a slow peer's pace
 
     // Off: SetRate is ignored and the rate stays 1.0 (A/B switch JSTARS_NETPLAY_PACE=0).
     void SetEnabled(bool on);
     bool Enabled() const { return enabled_.load(std::memory_order_relaxed); }
     // Rate multiplier from the session (HostLoop::RateMultiplier): > 1 = run faster, < 1 = slower. Clamped to
-    // [1 - kMaxAdjust, 1 + kMaxAdjust]; NaN / non-positive values count as 1.0.
+    // [1 - kMaxSlow, 1 + kMaxAdjust]; NaN / non-positive values count as 1.0.
     void SetRate(double rate);
     // Back to exactly 1.0 (match over, netplay off).
     void Clear();
