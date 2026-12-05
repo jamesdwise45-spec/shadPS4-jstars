@@ -264,7 +264,12 @@ void CowJournal::Arm(std::vector<Range> r) {
     other_pending.store(false, std::memory_order_relaxed);
     live_start = 0;
     armed_pages = faults = passed_on = other_faults = other_pages = dropped = 0;
-    ranges = std::move(r);
+    {
+        std::scoped_lock lk{gpu_mtx}; // NoteGpuWrite reads `ranges`
+        gpu_log.clear();
+        gpu_logging = false;
+        ranges = std::move(r);
+    }
     for (const Range& x : ranges) {
         armed_pages += (x.end - x.start + page - 1) / page;
         arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, x.start, x.end - x.start,
@@ -278,6 +283,11 @@ void CowJournal::Disarm() {
     arbiter.Lock();
     if (armed.load(std::memory_order_relaxed)) {
         armed.store(false, std::memory_order_release);
+        {
+            std::scoped_lock lk{gpu_mtx};
+            gpu_logging = false;
+            gpu_log.clear();
+        }
         for (const Range& x : ranges) {
             arbiter.SetAllowedLocked(ProtectionArbiter::Snapshot, x.start, x.end - x.start,
                                      kAccessReadWrite);
@@ -315,7 +325,7 @@ CowJournal::Fault CowJournal::OnWriteFault(uintptr_t addr, bool other_writer) {
     u8* dst = entries.size() < max_pages ? SlabFor(entries.size()) : nullptr;
     if (dst != nullptr) {
         std::memcpy(dst, reinterpret_cast<const void*>(pg), page);
-        entries.push_back({pg, other_writer});
+        entries.push_back({pg, other_writer, addr});
         if (other_writer) {
             ++other_pages;
             other_lifted.push_back(pg);
@@ -332,6 +342,22 @@ CowJournal::Fault CowJournal::OnWriteFault(uintptr_t addr, bool other_writer) {
     }
     arbiter.Unlock();
     return writable ? Fault::Retry : Fault::PassOn;
+}
+
+void CowJournal::NoteGpuWrite(uintptr_t addr, const void* data, size_t len) {
+    if (len == 0) {
+        return;
+    }
+    std::scoped_lock lk{gpu_mtx};
+    if (!gpu_logging || (!InRanges(addr) && !InRanges(addr + len - 1))) {
+        return;
+    }
+    GpuWrite w{addr, len, {}};
+    if (len <= kGpuSmall) {
+        std::memcpy(w.data.data(), data, len);
+    }
+    gpu_log.push_back(w);
+    gpu_noted.fetch_add(1, std::memory_order_relaxed);
 }
 
 void CowJournal::OnOtherWritesDone() {
@@ -367,7 +393,11 @@ CowJournal::RestoreResult CowJournal::Restore(bool include_other) {
 void CowJournal::ArmEpochs(std::vector<Range> r, u64 tag) {
     Arm(std::move(r));
     arbiter.Lock();
-    epochs.push_back({tag, entries.size(), dropped});
+    {
+        std::scoped_lock lk{gpu_mtx};
+        gpu_logging = true;
+        epochs.push_back({tag, entries.size(), dropped, gpu_log.size()});
+    }
     arbiter.Unlock();
 }
 
@@ -387,7 +417,10 @@ void CowJournal::NewEpoch(u64 tag) {
     dropped_pages.clear();
     other_lifted.clear(); // protected again above
     other_pending.store(false, std::memory_order_relaxed);
-    epochs.push_back({tag, entries.size(), dropped});
+    {
+        std::scoped_lock lk{gpu_mtx};
+        epochs.push_back({tag, entries.size(), dropped, gpu_log.size()});
+    }
     arbiter.Unlock();
 }
 
@@ -443,46 +476,97 @@ bool CowJournal::RestoreToEpoch(u64 tag, bool include_other, RestoreResult* out)
     // but must not Compact() (it would move the slab under the copy): `restoring` stops that.
     std::vector<Entry> todo(entries.begin() + static_cast<std::ptrdiff_t>(from),
                             entries.begin() + static_cast<std::ptrdiff_t>(to));
+    std::vector<GpuWrite> gpu;
+    if (!include_other) {
+        std::scoped_lock lk{gpu_mtx};
+        gpu.assign(gpu_log.begin() + static_cast<std::ptrdiff_t>(epochs[k].gpu_start), gpu_log.end());
+    }
     restoring = true;
     other_lifted.clear();
     other_pending.store(false, std::memory_order_relaxed);
     arbiter.Unlock();
-    // Each page's pre-images, oldest first: the page goes back to its oldest one. Between two
-    // pre-images (or the newest one and the page now) only that entry's writer wrote the page: the
-    // game after a game fault, the GPU thread after a GPU-thread fault (OnOtherWritesDone protects
-    // the page again after the GPU thread's packet, so the game's next write faults). Unless
-    // include_other, what the GPU thread wrote stays: the bytes its stretches changed are laid over
-    // the oldest pre-image. (Putting them back can undo a fence or label the GPU already wrote, and
-    // the game would wait for it forever; keeping the whole page, as before, kept the game's own
-    // writes of that frame next to restored neighbours: torn lists, a main thread walking a cycle.)
+    // What the GPU side wrote since the epoch stays (the GPU does not run these frames again; a
+    // fence or label put back can leave the game waiting for it forever). Everything else on the
+    // journaled pages goes back to the epoch: each page to its oldest pre-image, then the noted
+    // GPU writes (gpu_log) laid over it in their order. The game's writes go back even when they
+    // share a page with a label (skipping or byte-merging such pages kept the game's writes of the
+    // undone frames next to restored neighbours: torn lists, a main thread walking a cycle).
     std::vector<size_t> order(todo.size());
     for (size_t j = 0; j < order.size(); ++j) {
         order[j] = j;
     }
     std::stable_sort(order.begin(), order.end(),
                      [&](size_t a, size_t b) { return todo[a].page < todo[b].page; });
+    std::vector<uintptr_t> pages; // sorted, unique: the pages put back
+    pages.reserve(order.size());
+    const auto in_pages = [&](uintptr_t pg) { return std::binary_search(pages.begin(), pages.end(), pg); };
+    const auto noted = [&](uintptr_t addr) {
+        for (const GpuWrite& w : gpu) {
+            if (addr >= w.addr && addr - w.addr < w.len) {
+                return true;
+            }
+        }
+        return false;
+    };
+    // Pieces of a write that fall on pages put back: fn(dst, offset in the write, bytes).
+    const auto for_pieces = [&](const GpuWrite& w, auto&& fn) {
+        uintptr_t a = w.addr;
+        const uintptr_t end = w.addr + w.len;
+        while (a < end) {
+            const uintptr_t pg = a & ~(static_cast<uintptr_t>(page) - 1);
+            const size_t n = static_cast<size_t>(std::min<uintptr_t>(pg + page, end) - a);
+            if (in_pages(pg)) {
+                fn(reinterpret_cast<u8*>(a), static_cast<size_t>(a - w.addr), n);
+            }
+            a += n;
+        }
+    };
+    for (size_t a = 0; a < order.size();) {
+        size_t b = a + 1;
+        while (b < order.size() && todo[order[b]].page == todo[order[a]].page) {
+            ++b;
+        }
+        pages.push_back(todo[order[a]].page);
+        a = b;
+    }
+    // Large GPU writes (downloads) keep their bytes as they are now: read before the copy.
+    std::vector<std::vector<u8>> large(gpu.size());
+    for (size_t g = 0; g < gpu.size(); ++g) {
+        if (gpu[g].len > kGpuSmall) {
+            large[g].resize(gpu[g].len);
+            for_pieces(gpu[g], [&](u8* dst, size_t off, size_t n) {
+                std::memcpy(large[g].data() + off, dst, n);
+            });
+        }
+    }
     std::vector<u8> merged, now;
     for (size_t a = 0; a < order.size();) {
         size_t b = a + 1;
         bool any_other = todo[order[a]].other;
+        bool unnoted = todo[order[a]].other && !noted(todo[order[a]].fault_addr);
         while (b < order.size() && todo[order[b]].page == todo[order[a]].page) {
-            any_other = any_other || todo[order[b]].other;
+            if (todo[order[b]].other) {
+                any_other = true;
+                unnoted = unnoted || !noted(todo[order[b]].fault_addr);
+            }
             ++b;
         }
         u8* const dst = reinterpret_cast<u8*>(todo[order[a]].page);
         const u8* const oldest = slab + (from + order[a]) * page;
-        if (!any_other || include_other) {
+        if (!unnoted || include_other) {
             std::memcpy(dst, oldest, page);
         } else {
+            // A GPU-thread write no call site noted (should not happen; counted): keep the bytes
+            // changed in its stretches (from its pre-image to the next one, or to the page now).
             merged.assign(oldest, oldest + page);
-            for (size_t k = a; k < b; ++k) {
-                if (!todo[order[k]].other) {
+            for (size_t q = a; q < b; ++q) {
+                if (!todo[order[q]].other) {
                     continue;
                 }
-                const u8* pre = slab + (from + order[k]) * page;
+                const u8* pre = slab + (from + order[q]) * page;
                 const u8* next = nullptr;
-                if (k + 1 < b) {
-                    next = slab + (from + order[k + 1]) * page;
+                if (q + 1 < b) {
+                    next = slab + (from + order[q + 1]) * page;
                 } else {
                     now.assign(dst, dst + page);
                     next = now.data();
@@ -494,10 +578,22 @@ bool CowJournal::RestoreToEpoch(u64 tag, bool include_other, RestoreResult* out)
                 }
             }
             std::memcpy(dst, merged.data(), page);
+            ++res.unnoted_other;
+        }
+        if (any_other && !include_other) {
             ++res.skipped_other;
         }
         ++res.restored;
         a = b;
+    }
+    for (size_t g = 0; g < gpu.size(); ++g) {
+        bool hit = false;
+        const u8* src = gpu[g].len > kGpuSmall ? large[g].data() : gpu[g].data.data();
+        for_pieces(gpu[g], [&](u8* d, size_t off, size_t n) {
+            std::memcpy(d, src + off, n);
+            hit = true;
+        });
+        res.gpu_writes += hit ? 1 : 0;
     }
     arbiter.Lock();
     restoring = false;
@@ -524,6 +620,14 @@ void CowJournal::DiscardEpochsBefore(u64 tag) {
     if (j > 0) {
         epochs.erase(epochs.begin(), epochs.begin() + static_cast<std::ptrdiff_t>(j));
         live_start = epochs.front().start;
+        std::scoped_lock lk{gpu_mtx};
+        const size_t cut = epochs.front().gpu_start;
+        if (cut != 0 && cut >= gpu_log.size() / 2) {
+            gpu_log.erase(gpu_log.begin(), gpu_log.begin() + static_cast<std::ptrdiff_t>(cut));
+            for (Epoch& e : epochs) {
+                e.gpu_start -= cut;
+            }
+        }
         if (live_start > max_pages / 2) {
             Compact();
         }

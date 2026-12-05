@@ -716,6 +716,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb,
                         u64* results = event->Address<u64*>();
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
                             *results = pixel_counter | OcclusionCounterValidMask;
+                            JStars::Snapshot::GuestGpuWrote(results, sizeof(u64));
                         }
                         pixel_counter += OcclusionCounterStep;
                     }
@@ -737,6 +738,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb,
                         rasterizer->Finish();
                         const u32 value = rasterizer->ReadDataFromGds(event_eos->gds_index);
                         *event_eos->Address() = value;
+                        JStars::Snapshot::GuestGpuWrote(event_eos->Address(), sizeof(u32));
                     }
                 }
                 break;
@@ -801,6 +803,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb,
                         rasterizer->OnFence();
                     }
                     std::memcpy(address, write_data->data, data_size);
+                    JStars::Snapshot::GuestGpuWrote(address, data_size);
                 } else {
                     UNREACHABLE();
                 }
@@ -826,6 +829,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb,
                     }
                     mem_semaphore->Decrement();
                 }
+                JStars::Snapshot::GuestGpuWrote(mem_semaphore->Address<u64*>(), sizeof(u64));
                 break;
             }
             case PM4ItOpcode::AcquireMem: {
@@ -932,6 +936,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb,
                     if (dst_addr && memory && memory->IsValidMapping(dst_addr, sizeof(offset))) {
                         std::memcpy(reinterpret_cast<void*>(dst_addr),
                                     &vgt_strmout_buffer_filled_size[buf_idx], sizeof(offset));
+                        JStars::Snapshot::GuestGpuWrote(reinterpret_cast<void*>(dst_addr),
+                                                        sizeof(offset));
                     }
                 }
                 regs.cp_strmout_cntl.offset_update_done = 1;
@@ -1008,6 +1014,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if constexpr (!is_indirect) {
                 *queue.read_addr += acb.size();
                 *queue.read_addr %= queue.ring_size_dw;
+                JStars::Snapshot::GuestGpuWrote(queue.read_addr, sizeof(*queue.read_addr));
             }
             break;
         }
@@ -1019,6 +1026,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if constexpr (!is_indirect) {
                 *queue.read_addr += next_dw_off;
                 *queue.read_addr %= queue.ring_size_dw;
+                JStars::Snapshot::GuestGpuWrote(queue.read_addr, sizeof(*queue.read_addr));
             }
             continue;
         }
@@ -1195,6 +1203,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     rasterizer->OnFence();
                 }
                 std::memcpy(write_data->Address<void*>(), write_data->data, data_size);
+                JStars::Snapshot::GuestGpuWrote(write_data->Address<void*>(), data_size);
             } else {
                 UNREACHABLE();
             }
@@ -1210,6 +1219,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 }
                 mem_semaphore->Decrement();
             }
+            JStars::Snapshot::GuestGpuWrote(mem_semaphore->Address<u64*>(), sizeof(u64));
             break;
         }
         case PM4ItOpcode::WaitRegMem: {
@@ -1253,6 +1263,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         if constexpr (!is_indirect) {
             *queue.read_addr += next_dw_off;
             *queue.read_addr %= queue.ring_size_dw;
+            JStars::Snapshot::GuestGpuWrote(queue.read_addr, sizeof(*queue.read_addr));
         }
         JStars::Snapshot::GuestGpuWritesDone(); // resim: see gpu_cow.h
     }

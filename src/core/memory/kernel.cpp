@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "jstars/m0/m0.h"
 #include "jstars/snapshot/dirty_hint.h"
+#include "jstars/snapshot/gpu_cow.h"
 
 namespace Core {
 
@@ -110,6 +111,9 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
             // only otherwise).
             JStars::Snapshot::GuestBackingWritten(reinterpret_cast<const void*>(virtual_addr),
                                                   copy_size);
+            // ... and a rewind keeps it (fences, labels, GPU downloads: see gpu_cow.h).
+            JStars::Snapshot::GuestGpuWrote(reinterpret_cast<const void*>(virtual_addr), copy_size,
+                                            src);
         }
         size -= copy_size;
         virtual_addr += copy_size;
