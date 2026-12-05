@@ -129,6 +129,9 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     // width/height as the windowed size to restore when leaving fullscreen.
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN,
                            EmulatorSettings.IsFullScreen());
+    // Hidden until the full screen mode is chosen: shown once, straight into that mode (no
+    // desktop-sized full screen first and a second switch to the exclusive mode).
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
     window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
     if (window == nullptr) {
@@ -167,6 +170,10 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
         SDL_SetWindowFullscreenMode(window, fullscreen_mode);
     }
     SDL_SetWindowFullscreen(window, EmulatorSettings.IsFullScreen());
+    SDL_ShowWindow(window);
+    // Take the foreground (a launcher that started this process hands it the right): an exclusive
+    // full screen window that never gets the focus is minimized by SDL at once.
+    SDL_RaiseWindow(window);
     SDL_SyncWindow(window);
     // The window geometry is only final once the fullscreen transition has settled; refresh
     // the cached size so the first swapchain and the splashscreen use the real drawable size.

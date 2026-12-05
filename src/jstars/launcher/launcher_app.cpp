@@ -1754,6 +1754,15 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
         OpenPads();
         return;
     }
+#ifdef _WIN32
+    // The launcher holds the foreground now. Once it hides, Windows' focus rules keep the game's window (made seconds
+    // later) in the background, and an exclusive full screen window without the focus minimizes itself. Hand the
+    // foreground right to the game while we still have it (fails harmlessly when the launcher is already hidden).
+    if (const auto pid = SDL_GetNumberProperty(SDL_GetProcessProperties(game_), SDL_PROP_PROCESS_PID_NUMBER, 0);
+        pid > 0 && !AllowSetForegroundWindow(static_cast<DWORD>(pid))) {
+        LOG_INFO(Frontend, "jstars launcher: no foreground hand-off to the game (error {})", GetLastError());
+    }
+#endif
     LOG_INFO(Frontend, "jstars launcher: game started (session {}, mode {}, online {}, netplay {})",
              session_.id, session_.mode, s.online ? "on" : "off",
              session_.netplay.empty() ? "off" : session_.netplay);
