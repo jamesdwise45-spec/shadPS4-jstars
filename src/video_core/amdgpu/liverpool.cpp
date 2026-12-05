@@ -224,6 +224,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb,
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
             memcpy(dump_const->Address<void*>(),
                    cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
+            JStars::Snapshot::GuestGpuWrote(dump_const->Address<void*>(), dump_const->Size());
             break;
         }
         case PM4ItOpcode::IncrementCeCounter: {
