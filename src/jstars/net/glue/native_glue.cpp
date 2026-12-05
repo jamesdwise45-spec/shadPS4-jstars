@@ -72,11 +72,58 @@ bool HostAccessible(u64 addr, u64 size, bool write) {
 }
 #endif
 
+#ifdef _WIN32
+// Readable host regions seen since the last boundary (VirtualQuery is slow over the emulator's huge reservation, and
+// the controller scan reads hundreds of qwords a frame: uncached it held fights at 7 fps). Cleared every boundary.
+struct ReadableRegion {
+    u64 lo, hi;
+};
+thread_local std::vector<ReadableRegion> tl_readable;
+
+bool CachedReadable(u64 addr, u64 n) {
+    for (const auto& r : tl_readable) {
+        if (addr >= r.lo && addr + n <= r.hi) {
+            return true;
+        }
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) == 0 || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+        return false;
+    }
+    const DWORD p = mbi.Protect & 0xFF;
+    const bool readable = p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READ ||
+                          p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+    const u64 lo = reinterpret_cast<u64>(mbi.BaseAddress);
+    const u64 hi = lo + mbi.RegionSize;
+    if (!readable || addr + n > hi) {
+        return false; // the caller falls back to the uncached path (spans, protected pages)
+    }
+    if (tl_readable.size() >= 64) {
+        tl_readable.erase(tl_readable.begin());
+    }
+    tl_readable.push_back({lo, hi});
+    return true;
+}
+#endif
+
+void BeginReads() {
+#ifdef _WIN32
+    tl_readable.clear();
+#endif
+}
+
 bool Read(u64 addr, void* dst, size_t n) {
     if (addr == 0 || addr + n < addr || !M0::InGuestSpace(addr, n)) {
         return false;
     }
 #ifdef _WIN32
+    if (CachedReadable(addr, n)) {
+        if (M0::SafeCopy(dst, reinterpret_cast<const void*>(addr), n)) {
+            return true;
+        }
+        tl_readable.clear(); // unmapped since it was cached: ask again below
+    }
     if (HostAccessible(addr, n, false)) {
         return M0::SafeCopy(dst, reinterpret_cast<const void*>(addr), n);
     }
@@ -682,6 +729,7 @@ void OnBoundary(u64 frame, int local_player, int num_players) {
     if (s.eboot == 0 && !ModuleBase("eboot", s.eboot)) {
         return;
     }
+    BeginReads();
     if (TakeoverOn()) {
         TakeoverBoundary(s, frame, local_player, num_players);
     } else {
