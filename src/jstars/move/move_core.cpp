@@ -114,6 +114,11 @@ void ForEachField(Tuning& t, F&& f) {
     f("wd_friction", t.wd_friction);
     f("wd_fall_t", t.wd_fall_t);
     f("face_smooth_ticks", t.face_smooth_ticks);
+    f("dash_start_drive", t.dash_start_drive);
+    f("dash_in_skip", t.dash_in_skip);
+    f("dash_in_seconds", t.dash_in_seconds);
+    f("probe_queue", t.probe_queue);
+    f("request_kind", t.request_kind);
     f("probe_phase_timer", t.probe_phase_timer);
     f("leader_switch", t.leader_switch);
     f("ls_window", t.ls_window);
@@ -493,6 +498,12 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
         } else if (t.followup_attack >= 0 && Live(s.sq_until, tick)) {
             out.request = t.followup_attack;
             s.sq_until = 0;
+            if (in.target_ok) {
+                // face the target for the pick: else the arbiter inserts its auto-turn and the attack is lost
+                // (run b bc_dash_5 / 7: Square in the skid after the dash -> turn 4 ticks -> stand)
+                out.set_yaw = true;
+                out.yaw = in.target_yaw;
+            }
             Note(s, kEvFollowup, tick);
         }
     }
@@ -769,8 +780,15 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         out.yaw = s.face_yaw;
         out.set_impulse = true;
         // the game adds its own drive speed (stock loop: 14 along the facing); the impulse makes up the rest
-        out.imp_x = dx * s.dash_spd - in.a70_x;
-        out.imp_z = dz * s.dash_spd - in.a70_z;
+        float ax = in.a70_x, az = in.a70_z;
+        if (changed && std::hypot(ax, az) < 1e-3f) {
+            // start tick: the dash phase sets its drive after the pick (run b: 1.0 u/tick on the first tick = our 16
+            // plus the drive 14), so subtract the drive it is about to add
+            ax = dx * t.dash_start_drive;
+            az = dz * t.dash_start_drive;
+        }
+        out.imp_x = dx * s.dash_spd - ax;
+        out.imp_z = dz * s.dash_spd - az;
         out.decay = 0;
         out.hold = 0;
         out.set_turn_rate = true; // our steering only: the stock loop clamp would pull toward the stick

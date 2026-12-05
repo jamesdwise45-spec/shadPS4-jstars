@@ -113,6 +113,11 @@ struct Tuning {
     int ls_slide_target = 0;         // 0 toward the opponent, 1 to the outgoing fighter's spot
 
     // probes (log only, no game writes)
+    float dash_start_drive = 14.0f; // drive the dash phase adds after the pick on its first tick (stock loop 14 u/s)
+    bool dash_in_skip = true;       // H9: push the dash's script phase timer past the dash-in on the start tick
+    float dash_in_seconds = 0.54f;  // dash-in length (16 ticks); the timer is *(P+0x150) +0x10 (state +0x18, s +0x1c)
+    bool probe_queue = false;       // log the arbiter queue (kind, id, flags, prio, phase) on each tick it is not empty
+    int request_kind = -1;          // kind argument of our native requests (desc+0); -1 = the action id (run b)
     bool probe_phase_timer = false; // H9: on a dash start, list objects that look like the script phase timer
 
     // 10. direction changes (H10)

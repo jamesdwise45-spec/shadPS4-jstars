@@ -439,6 +439,38 @@ void ProbePhaseTimer(const Fighter& f, u32 tick, bool start) {
     g_timer_cands.clear();
 }
 
+// H9: the action's script phase timer is *(P+0x150) +0x10 (found by the run b probe: elapsed +0x1c went 0 -> 0.167 s in
+// 5 dash ticks, state +0x18 = 1). Pushing elapsed past the dash-in length lets the script's phase-time branch (op 6,
+// 0x26450) move to the dash loop on the next update. Only below `below` (a fresh timer), never backwards.
+void SkipDashIn(const Fighter& f, const Tuning& t, float below) {
+    const u64 ctx = Rd<u64>(f.P + 0x150);
+    if (ctx < 0x10000) {
+        return;
+    }
+    const u32 st = Rd<u32>(ctx + 0x18);
+    const float el = Rd<float>(ctx + 0x1c, -1.0f);
+    if ((st == 1 || st == 2) && el >= 0 && el < below && el < t.dash_in_seconds) {
+        Wr<float>(ctx + 0x1c, t.dash_in_seconds);
+    }
+}
+
+// Probe: the arbiter queue (descs of 0xa0 at +0x90, count +0x80; 0x34be0 fills +0x0 kind, +0x4 action id, +0x8 rec
+// flags, +0xc prio, +0x10 has-phase, +0x20 phase id, +0x70 flag bits). Which kind the game's own requests use.
+void LogQueue(u64 arb, u32 idx, u32 tick, int action) {
+    const s32 n = Rd<s32>(arb + kArbQueueCount);
+    if (n <= 0 || n > s32(kArbQueueMax)) {
+        return;
+    }
+    std::string line;
+    for (s32 i = 0; i < n; ++i) {
+        const u64 d = arb + 0x90 + u64(i) * 0xa0;
+        line += fmt::format(" [kind {} id {} fl {:#x} prio {} ph {} {} b70 {:#x}]", Rd<s32>(d), Rd<s32>(d + 4),
+                            Rd<u32>(d + 8), Rd<float>(d + 0xc), Rd<s32>(d + 0x10), Rd<s32>(d + 0x20),
+                            Rd<u32>(d + 0x70));
+    }
+    LOG_INFO(Lib_Pad, "jstars move: queue f{} t{} act {}:{}", idx, tick, action, line);
+}
+
 // Nesting of the pick (it re-enters itself through 0x51c40); only the battle tick (the game's main thread) runs it.
 int t_depth = 0;
 
@@ -522,15 +554,21 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
             Wr<float>(f.grav + kGravT, out.gravity_t);
         }
         if (out.request >= 0 && Rd<s32>(arb + kArbQueueCount) < s32(kArbQueueMax)) {
-            g_request(f.P, u32(out.request), u32(out.request), t.request_prio);
+            g_request(f.P, u32(out.request), u32(t.request_kind >= 0 ? t.request_kind : out.request), t.request_prio);
         }
         LogEvent(*s, f.idx, tick, in.action, ev0);
+        if (t.dash_in_skip && in.action == kActDash && (s->flags & kFlagDash) != 0 && s->dash_age == 1) {
+            SkipDashIn(f, t, 0.1f); // the start-tick write was reset by the phase start: once more
+        }
         if (t.probe_phase_timer) {
             ProbePhaseTimer(f, tick, false);
         }
         if (out.leader_switch) {
             LogSwitchProbe(f.idx, tick, s->ls_mask);
         }
+    }
+    if (run && t.probe_queue) {
+        LogQueue(arb, f.idx, tick, pre_action);
     }
     ++t_depth;
     const u64 r = g_pick(arb, a1, a2, a3, a4, a5);
@@ -550,6 +588,9 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         in.stamina = Rd<s32>(f.status + kStStamina);
         const u32 ev0 = s->events;
         const PostOut out = Post(t, *s, in, pre_action);
+        if (t.dash_in_skip && in.action == kActDash && in.action != pre_action && (s->flags & kFlagDash) != 0) {
+            SkipDashIn(f, t, 1e9f);
+        }
         if (t.probe_phase_timer && s->last_event == kEvDashStart && s->last_event_tick == tick) {
             ProbePhaseTimer(f, tick, true);
         }

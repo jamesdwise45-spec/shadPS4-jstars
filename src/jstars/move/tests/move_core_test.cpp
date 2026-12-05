@@ -154,7 +154,8 @@ int main(int argc, char** argv) {
         p.stick_yaw = 1.0f;
         PostOut po = Post(t, s, p, kActStand);
         CHECK((s.flags & kFlagDash) && po.set_impulse, "dash starts this tick");
-        CHECK(std::fabs(std::hypot(po.imp_x, po.imp_z) - t.dash_burst_speed) < 1e-3f, "burst speed at once");
+        CHECK(std::fabs(std::hypot(po.imp_x, po.imp_z) - (t.dash_burst_speed - t.dash_start_drive)) < 1e-3f,
+              "burst speed at once (the start tick's drive, added after the pick, is subtracted)");
         // tap: R2 released, burst runs out, then stop
         int stop_tick = -1;
         for (std::uint32_t k = 301; k < 320; ++k) {
@@ -361,7 +362,11 @@ int main(int argc, char** argv) {
         m.slide_fric = 3;
         PreIn sq = Idle(970, kActGuard);
         sq.square = {true, true};
-        CHECK(Pre(t, m, sq).request == t.followup_attack, "Square out of a guard-slide = follow-up attack");
+        sq.target_ok = true;
+        sq.target_yaw = 2.0f;
+        const PreOut fo = Pre(t, m, sq);
+        CHECK(fo.request == t.followup_attack, "Square out of a guard-slide = follow-up attack");
+        CHECK(fo.set_yaw && fo.yaw == 2.0f, "the follow-up faces the target for the pick (no auto-turn)");
         po = Post(t, m, After(970, t.followup_attack), kActGuard);
         CHECK(po.set_impulse && po.imp_z > 10.0f, "the follow-up attack keeps the slide");
     }
