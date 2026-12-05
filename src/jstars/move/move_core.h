@@ -114,15 +114,15 @@ struct Tuning {
 
     // probes (log only, no game writes)
     float dash_start_drive = 14.0f; // loop drive the dash adds after the pick when H9 skips the start phase (14 u/s)
-    bool dash_in_skip = true;       // H9: push the dash's script phase timer past the dash-in on the start tick
+    bool dash_in_skip = false;      // H9 (off: run e, the timer write did not end the start phase; the first-tick drive does the work): push the dash's script phase timer past the dash-in on the start tick
     float dash_in_seconds = 0.54f;  // dash-in length (16 ticks) [R: run c 0.54 cut phase 1 to 9 ticks, run d 2.0 did nothing]; the timer is *(P+0x150) +0x10 (state +0x18, s +0x1c)
     bool ls_suppress_l2 = true;     // H11: clear L2 on the switch tick (the stock support call)
     int ls_experiment = 0;          // H11 probe runs only: 1 = swap the controller sources of leader and partner
     bool probe_queue = false;       // log the arbiter queue (kind, id, flags, prio, phase) on each tick it is not empty
     int request_kind = 0;           // kind (desc+0) of our native requests; the game's own use 0 (run c queue probe;
                                     // kind = id gave jumps without the squat / rise). -1 = the action id (run b / c)
-    int jump_request_kind = 0;      // kind of our jump requests (run d: kind 0 out of guard / charge / dash / attack is
-                                    // ended by the game after 1 tick; the game's own stand jumps use 0 and 1) [R]
+    int jump_request_kind = 1;      // kind of our jump requests (run d: kind 0 out of guard / charge / dash / attack is
+                                    // ended by the game after 1 tick; run e: kind 1 gives the full jump, air 28-31 ticks)
     int step_request_kind = -1;     // kind of our step requests; -1 = 16 (as run b / c, where steps worked)
     bool probe_phase_timer = false; // H9: on a dash start, list objects that look like the script phase timer
 
