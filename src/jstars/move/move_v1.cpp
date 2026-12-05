@@ -365,6 +365,64 @@ void LogSwitchProbe(int fighter, u32 tick, u32 mask) {
     }
     LOG_INFO(Lib_Pad, "jstars move: leader switch asked: tick {} fighter {} buffered bits {:#x};{}", tick, fighter, mask,
              line);
+    // raw words for the partner-switch design: the fighter object, its component table, the controller head, the
+    // input component head and the AI component head of every fighter
+    auto hex = [](u64 a, u32 n) {
+        std::string h;
+        for (u32 o = 0; o < n && a >= 0x10000; o += 4) {
+            h += fmt::format("{:x}{}", Rd<u32>(a + o), (o % 16 == 12) ? "|" : ".");
+        }
+        return h;
+    };
+    for (int i = 0; i < kMaxFighters && table; ++i) {
+        const u64 fobj = Rd<u64>(table + 8ull * i);
+        const u64 comps = fobj ? Rd<u64>(fobj + 0x18) : 0;
+        if (comps == 0) {
+            continue;
+        }
+        const u64 input = Comp(comps, 1), ai = Comp(comps, 0x10);
+        LOG_INFO(Lib_Pad, "jstars move: ls raw f{} obj {} | comps {} | ctrl {} | in {} | ai {}", i, hex(fobj, 0x40),
+                 hex(comps, 0xa0), hex(input + kCtrl, 0x40), hex(input, 0x40), hex(ai, 0x40));
+    }
+}
+
+// H11 partner: the other battle fighter of this fighter's team, run by the COM (controller source 3, an AI component,
+// an action running). Team = the fighter's player slot (fighter object +0xc, [R] confirm with the raw dump).
+int FindPartner(int self) {
+    const u64 battle = Rd<u64>(g_base + kBattleSlot);
+    const u64 table = battle ? Rd<u64>(battle + 0x90) : 0;
+    const u64 me = table ? Rd<u64>(table + 8ull * self) : 0;
+    if (me == 0) {
+        return -1;
+    }
+    for (int i = 0; i < kMaxFighters; ++i) {
+        const u64 fobj = i == self ? 0 : Rd<u64>(table + 8ull * i);
+        const u64 comps = fobj ? Rd<u64>(fobj + 0x18) : 0;
+        if (comps == 0 || Rd<s32>(fobj + 0xc) != Rd<s32>(me + 0xc)) {
+            continue;
+        }
+        const u64 input = Comp(comps, 1), wrap = Comp(comps, 4);
+        const u64 P = wrap ? Rd<u64>(wrap + 0x28) : 0;
+        if (input && P && Comp(comps, 0x10) && Rd<s32>(input + kCtrl + kCtrlSource) == 3 && Rd<s32>(P + kPAction) >= 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// H11 experiment 1 (probe run only, ls_experiment = 1): swap the controller sources of the leader and the partner.
+void SwapSources(int a, int b) {
+    const u64 battle = Rd<u64>(g_base + kBattleSlot);
+    const u64 table = battle ? Rd<u64>(battle + 0x90) : 0;
+    const u64 fa = Rd<u64>(table + 8ull * a), fb = Rd<u64>(table + 8ull * b);
+    const u64 ia = Comp(Rd<u64>(fa + 0x18), 1), ib = Comp(Rd<u64>(fb + 0x18), 1);
+    if (ia == 0 || ib == 0) {
+        return;
+    }
+    const s32 sa = Rd<s32>(ia + kCtrl + kCtrlSource), sb = Rd<s32>(ib + kCtrl + kCtrlSource);
+    Wr<s32>(ia + kCtrl + kCtrlSource, sb);
+    Wr<s32>(ib + kCtrl + kCtrlSource, sa);
+    LOG_INFO(Lib_Pad, "jstars move: ls experiment 1: sources swapped f{} {} -> {}, f{} {} -> {}", a, sa, sb, b, sb, sa);
 }
 
 // H9 probe: the script phase time (0x26450) is the timer at <script context>+0x10: +0x8 state (1 / 2 running), +0xc
@@ -442,16 +500,21 @@ void ProbePhaseTimer(const Fighter& f, u32 tick, bool start) {
 // H9: the action's script phase timer is *(P+0x150) +0x10 (found by the run b probe: elapsed +0x1c went 0 -> 0.167 s in
 // 5 dash ticks, state +0x18 = 1). Pushing elapsed past the dash-in length lets the script's phase-time branch (op 6,
 // 0x26450) move to the dash loop on the next update. Only below `below` (a fresh timer), never backwards.
-void SkipDashIn(const Fighter& f, const Tuning& t, float below) {
+bool SkipDashIn(const Fighter& f, const Tuning& t, float below) {
     const u64 ctx = Rd<u64>(f.P + 0x150);
     if (ctx < 0x10000) {
-        return;
+        return false;
     }
     const u32 st = Rd<u32>(ctx + 0x18);
     const float el = Rd<float>(ctx + 0x1c, -1.0f);
+    if (Rd<s32>(f.P + kPPhaseKind) != 1) {
+        return false; // only the dash start phase (run c: kind 0 requests start in phase 1; kind 11 started in the loop)
+    }
     if ((st == 1 || st == 2) && el >= 0 && el < below && el < t.dash_in_seconds) {
         Wr<float>(ctx + 0x1c, t.dash_in_seconds);
+        return true;
     }
+    return false;
 }
 
 // Probe: the arbiter queue (descs of 0xa0 at +0x90, count +0x80; 0x34be0 fills +0x0 kind, +0x4 action id, +0x8 rec
@@ -554,17 +617,29 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
             Wr<float>(f.grav + kGravT, out.gravity_t);
         }
         if (out.request >= 0 && Rd<s32>(arb + kArbQueueCount) < s32(kArbQueueMax)) {
-            g_request(f.P, u32(out.request), u32(t.request_kind >= 0 ? t.request_kind : out.request), t.request_prio);
+            const int kind = out.request == kActStep ? (t.step_request_kind >= 0 ? t.step_request_kind : out.request)
+                                                     : (t.request_kind >= 0 ? t.request_kind : out.request);
+            g_request(f.P, u32(out.request), u32(kind), t.request_prio);
         }
         LogEvent(*s, f.idx, tick, in.action, ev0);
         if (t.dash_in_skip && in.action == kActDash && (s->flags & kFlagDash) != 0 && s->dash_age == 1) {
-            SkipDashIn(f, t, 0.1f); // the start-tick write was reset by the phase start: once more
+            SkipDashIn(f, t, 0.1f); // the start-tick write was reset by the phase start: once more [R]
         }
         if (t.probe_phase_timer) {
             ProbePhaseTimer(f, tick, false);
         }
         if (out.leader_switch) {
             LogSwitchProbe(f.idx, tick, s->ls_mask);
+            if (t.ls_suppress_l2) {
+                // the stock support call reads L2 (command 10) in the arbiter's msg 8; drop it on the switch tick
+                Wr<u32>(f.ctrl + kCtrlPressed, Rd<u32>(f.ctrl + kCtrlPressed) & ~(1u << kCmdL2));
+                Wr<u32>(f.ctrl + kCtrlHeld, Rd<u32>(f.ctrl + kCtrlHeld) & ~(1u << kCmdL2));
+            }
+            const int partner = FindPartner(f.idx);
+            LOG_INFO(Lib_Pad, "jstars move: ls partner of f{}: {}", f.idx, partner);
+            if (t.ls_experiment == 1 && partner >= 0) {
+                SwapSources(f.idx, partner);
+            }
         }
     }
     if (run && t.probe_queue) {
@@ -587,10 +662,10 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         in.a70_z = Rd<float>(f.P + kPA70 + 8);
         in.stamina = Rd<s32>(f.status + kStStamina);
         const u32 ev0 = s->events;
-        const PostOut out = Post(t, *s, in, pre_action);
-        if (t.dash_in_skip && in.action == kActDash && in.action != pre_action && (s->flags & kFlagDash) != 0) {
-            SkipDashIn(f, t, 1e9f);
+        if (t.dash_in_skip && t.dash && in.action == kActDash && in.action != pre_action) {
+            in.dash_in_skipped = SkipDashIn(f, t, 1e9f);
         }
+        const PostOut out = Post(t, *s, in, pre_action);
         if (t.probe_phase_timer && s->last_event == kEvDashStart && s->last_event_tick == tick) {
             ProbePhaseTimer(f, tick, true);
         }

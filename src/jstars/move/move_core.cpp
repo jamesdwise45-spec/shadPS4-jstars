@@ -117,6 +117,9 @@ void ForEachField(Tuning& t, F&& f) {
     f("dash_start_drive", t.dash_start_drive);
     f("dash_in_skip", t.dash_in_skip);
     f("dash_in_seconds", t.dash_in_seconds);
+    f("ls_suppress_l2", t.ls_suppress_l2);
+    f("ls_experiment", t.ls_experiment);
+    f("step_request_kind", t.step_request_kind);
     f("probe_queue", t.probe_queue);
     f("request_kind", t.request_kind);
     f("probe_phase_timer", t.probe_phase_timer);
@@ -564,6 +567,10 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
     if ((s.flags & kFlagAir) != 0) {
         if (hitstun) {
             s.flags &= ~(kFlagAir | kFlagWavedash | kFlagBlockJumped);
+        } else if (in.grounded && s.air_ticks == 0 && !Airborne(in.action)) {
+            // the jump never left the ground (run b: native jump requests out of guard / charge / attacks) and is
+            // over: drop the air state, else it stays set into later actions
+            s.flags &= ~(kFlagAir | kFlagWavedash | kFlagBlockJumped);
         } else if (in.grounded && s.air_ticks > 0 && !(in.action == kActJump && in.phase_kind == 0)) {
             // landed (the landing action, or the jump's last tick on the ground). air_ticks > 0: a jump out of the
             // charge (block jump, run b 12-05) skips the squat and shows phase 4 while still grounded for a tick.
@@ -781,9 +788,9 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         out.set_impulse = true;
         // the game adds its own drive speed (stock loop: 14 along the facing); the impulse makes up the rest
         float ax = in.a70_x, az = in.a70_z;
-        if (changed && std::hypot(ax, az) < 1e-3f) {
-            // start tick: the dash phase sets its drive after the pick (run b: 1.0 u/tick on the first tick = our 16
-            // plus the drive 14), so subtract the drive it is about to add
+        if (in.dash_in_skipped && std::hypot(ax, az) < 1e-3f) {
+            // H9 moved the dash to its loop phase this tick: the loop sets its drive after the pick (run c: 1.86
+            // u/tick on that tick = our impulse plus the drive), so subtract the drive it is about to add
             ax = dx * t.dash_start_drive;
             az = dz * t.dash_start_drive;
         }

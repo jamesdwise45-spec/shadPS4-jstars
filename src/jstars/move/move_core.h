@@ -113,11 +113,15 @@ struct Tuning {
     int ls_slide_target = 0;         // 0 toward the opponent, 1 to the outgoing fighter's spot
 
     // probes (log only, no game writes)
-    float dash_start_drive = 14.0f; // drive the dash phase adds after the pick on its first tick (stock loop 14 u/s)
+    float dash_start_drive = 14.0f; // loop drive the dash adds after the pick when H9 skips the start phase (14 u/s)
     bool dash_in_skip = true;       // H9: push the dash's script phase timer past the dash-in on the start tick
-    float dash_in_seconds = 0.54f;  // dash-in length (16 ticks); the timer is *(P+0x150) +0x10 (state +0x18, s +0x1c)
+    float dash_in_seconds = 2.0f;   // past any dash-in (stock 16 ticks; run c showed 9 more ticks after 0.54); the timer is *(P+0x150) +0x10 (state +0x18, s +0x1c)
+    bool ls_suppress_l2 = true;     // H11: clear L2 on the switch tick (the stock support call)
+    int ls_experiment = 0;          // H11 probe runs only: 1 = swap the controller sources of leader and partner
     bool probe_queue = false;       // log the arbiter queue (kind, id, flags, prio, phase) on each tick it is not empty
-    int request_kind = -1;          // kind argument of our native requests (desc+0); -1 = the action id (run b)
+    int request_kind = 0;           // kind (desc+0) of our native requests; the game's own use 0 (run c queue probe;
+                                    // kind = id gave jumps without the squat / rise). -1 = the action id (run b / c)
+    int step_request_kind = -1;     // kind of our step requests; -1 = 16 (as run b / c, where steps worked)
     bool probe_phase_timer = false; // H9: on a dash start, list objects that look like the script phase timer
 
     // 10. direction changes (H10)
@@ -297,6 +301,7 @@ struct PostIn {
     float target_yaw = 0;
     float a70_x = 0, a70_z = 0;
     int stamina = 0;
+    bool dash_in_skipped = false; // H9 pushed the dash start phase's timer this tick: the loop drive arrives this tick
 };
 
 struct PostOut {

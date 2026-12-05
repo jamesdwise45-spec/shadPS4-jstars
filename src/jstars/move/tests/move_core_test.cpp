@@ -154,8 +154,16 @@ int main(int argc, char** argv) {
         p.stick_yaw = 1.0f;
         PostOut po = Post(t, s, p, kActStand);
         CHECK((s.flags & kFlagDash) && po.set_impulse, "dash starts this tick");
-        CHECK(std::fabs(std::hypot(po.imp_x, po.imp_z) - (t.dash_burst_speed - t.dash_start_drive)) < 1e-3f,
-              "burst speed at once (the start tick's drive, added after the pick, is subtracted)");
+        CHECK(std::fabs(std::hypot(po.imp_x, po.imp_z) - t.dash_burst_speed) < 1e-3f, "burst speed at once");
+        {
+            FighterState k = Fresh();
+            Pre(t, k, in);
+            PostIn ps = p;
+            ps.dash_in_skipped = true;
+            const PostOut pk = Post(t, k, ps, kActStand);
+            CHECK(std::fabs(std::hypot(pk.imp_x, pk.imp_z) - (t.dash_burst_speed - t.dash_start_drive)) < 1e-3f,
+                  "H9 skip on the start tick: the loop drive it adds after the pick is subtracted");
+        }
         // tap: R2 released, burst runs out, then stop
         int stop_tick = -1;
         for (std::uint32_t k = 301; k < 320; ++k) {
@@ -409,6 +417,8 @@ int main(int argc, char** argv) {
         g.r1 = {true, false};
         PreOut o = Pre(t, s, g);
         CHECK(o.request != kActGuard && (s.flags & kFlagAir), "grounded phase-4 tick before takeoff: no landing guard");
+        Pre(t, s, Idle(1302, kActGuard));
+        CHECK((s.flags & (kFlagAir | kFlagBlockJumped)) == 0, "a jump that never left the ground drops the air state");
     }
 
     { // H8: wavedash in the squat = straight into a guard-slide at wd speed; airborne = forced down first
