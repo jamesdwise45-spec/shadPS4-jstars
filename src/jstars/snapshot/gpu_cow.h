@@ -122,6 +122,7 @@ public:
         u64 skipped_other = 0; // pages with GPU-thread writes: those bytes kept, the rest put back
         u64 gpu_writes = 0;    // noted GPU writes laid over the restored pages
         u64 unnoted_other = 0; // GPU-thread fault with no noted write: old byte-diff merge used
+        uintptr_t unnoted_addr = 0; // the first such fault address (diagnostics)
     };
     /// Disarm(), then writes every journaled pre-image back (outside the arbiter lock).
     RestoreResult Restore(bool include_other);

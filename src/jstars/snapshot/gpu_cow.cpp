@@ -578,7 +578,14 @@ bool CowJournal::RestoreToEpoch(u64 tag, bool include_other, RestoreResult* out)
                 }
             }
             std::memcpy(dst, merged.data(), page);
-            ++res.unnoted_other;
+            if (res.unnoted_other++ == 0) {
+                for (size_t q = a; q < b; ++q) {
+                    if (todo[order[q]].other && !noted(todo[order[q]].fault_addr)) {
+                        res.unnoted_addr = todo[order[q]].fault_addr;
+                        break;
+                    }
+                }
+            }
         }
         if (any_other && !include_other) {
             ++res.skipped_other;

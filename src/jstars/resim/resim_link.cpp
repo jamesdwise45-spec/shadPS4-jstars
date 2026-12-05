@@ -514,6 +514,12 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
         s.gpu_restored += rr.restored;
         s.gpu_skipped_other += rr.skipped_other;
         s.gpu_writes_back += rr.gpu_writes;
+        if (rr.unnoted_other != 0 && s.gpu_unnoted < 8) {
+            LOG_WARNING(Lib_Pad,
+                        "jstars resim: rewind to frame {}: {} GPU-thread page(s) without a noted GPU write "
+                        "(first fault at {:#x}); their GPU bytes kept by comparison",
+                        frame, rr.unnoted_other, rr.unnoted_addr);
+        }
         s.gpu_unnoted += rr.unnoted_other;
     }
     for (const SavedStack* p : todo) {
