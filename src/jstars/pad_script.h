@@ -19,7 +19,8 @@ namespace JStars::PadScript {
 //   <start seconds> <duration seconds> <pad 1-4> <buttons|-> [lx ly]
 //
 // buttons: '+'-joined names (CROSS, CIRCLE, SQUARE, TRIANGLE, L1, R1, L2, R2, L3, R3,
-// OPTIONS, UP, DOWN, LEFT, RIGHT, TOUCHPAD) or '-' for none. lx/ly: left stick 0-255.
+// OPTIONS, UP, DOWN, LEFT, RIGHT, TOUCHPAD) or '-' for none. lx/ly: left stick 0-255; an optional rx ry after
+// them: right stick 0-255.
 // Time counts from the first pad read. While a step is active its buttons are OR-ed into
 // that pad's data and its stick replaces the left stick. Pad N is the N-th handle opened.
 //

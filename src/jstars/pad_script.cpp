@@ -43,6 +43,7 @@ struct Step {
     int pad;
     u32 buttons;
     std::optional<std::pair<u8, u8>> stick;
+    std::optional<std::pair<u8, u8>> rstick; // optional "rx ry" after "lx ly"
     bool announced = false;
     bool probe = false; // "probe": a tagged press for the latency probe
     int segment = -1;   // FRAMEZERO segment of a frame-timed start (-1: seconds)
@@ -265,6 +266,17 @@ Script* Load() {
                 step.stick = std::make_pair(static_cast<u8>(lx), static_cast<u8>(ly));
             }
         }
+        if (rest.size() >= 4) {
+            int rx = -1, ry = -1;
+            try {
+                rx = std::stoi(rest[2]);
+                ry = std::stoi(rest[3]);
+            } catch (...) {
+            }
+            if (rx >= 0 && rx <= 255 && ry >= 0 && ry <= 255) {
+                step.rstick = std::make_pair(static_cast<u8>(rx), static_cast<u8>(ry));
+            }
+        }
         if (step.probe) {
             probe_buttons |= step.buttons;
             ++probe_steps;
@@ -443,7 +455,7 @@ void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num) {
     // The last segment is the script's frame 0 (input log, replay, M0 script_frame).
     const auto f = frames_since(static_cast<int>(segs.size()) - 1);
     u32 buttons = 0;
-    std::optional<std::pair<u8, u8>> stick;
+    std::optional<std::pair<u8, u8>> stick, rstick;
     for (auto& step : script->steps) {
         if (step.pad != pad) {
             continue;
@@ -472,6 +484,9 @@ void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num) {
         if (step.stick) {
             stick = step.stick;
         }
+        if (step.rstick) {
+            rstick = step.rstick;
+        }
     }
     for (int i = 0; i < num; ++i) {
         data[i].buttons = static_cast<OrbisPadButtonDataOffset>(
@@ -479,6 +494,10 @@ void Apply(s32 handle, Libraries::Pad::OrbisPadData* data, int num) {
         if (stick) {
             data[i].leftStick.x = stick->first;
             data[i].leftStick.y = stick->second;
+        }
+        if (rstick) {
+            data[i].rightStick.x = rstick->first;
+            data[i].rightStick.y = rstick->second;
         }
         data[i].connected = true;
     }
