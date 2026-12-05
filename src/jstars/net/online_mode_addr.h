@@ -20,7 +20,7 @@ constexpr uint64_t kBattleSlot = 0x7e5bb8;   // battle object; +0xd0 = 9 fighter
 constexpr uint64_t kButtonTable = 0x80935c;  // default 29-entry command table (bss, filled at boot), used by 0x85ac0
 
 // ---- G layout ----
-constexpr uint64_t kGKind = 0x4;          // 1 Free Battle, 2 Online
+constexpr uint64_t kGKind = 0x4;          // 0 Free Battle (factory default), 2 Online
 constexpr uint64_t kGTwoViews = 0x18;     // 1 = two local players (split screen)
 constexpr uint64_t kGPlayers = 0x60;      // player i at G + 0x60 + i*0x94 (copy at G + 0x440)
 constexpr uint64_t kGPlayersCopy = 0x440;
