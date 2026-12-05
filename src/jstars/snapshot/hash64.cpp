@@ -20,6 +20,10 @@ constexpr u64 kLaneInit[8] = {
     0x243f6a8885a308d3ULL, 0x13198a2e03707344ULL, 0xa4093822299f31d0ULL, 0x082efa98ec4e6c89ULL,
     0x452821e638d01377ULL, 0xbe5466cf34e90c6cULL, 0xc0ac29b7c97c50ddULL, 0x3f84d5b5b5470917ULL,
 };
+// Added to the lane keys once per stripe of a 1 KiB block, so a word's term depends on its
+// stripe: without it the terms of a lane were summed in any order and two words swapped between
+// stripes of a block (list pointers of nodes 64 bytes apart) left the hash unchanged.
+constexpr u64 kStripeStep = 0xc2b2ae3d27d4eb4fULL;
 constexpr u64 kScramble = 0x9e3779b1ULL; // 32-bit multiplier: AVX2 does it as two 32x32 products
 constexpr u64 kLenMul = 0x9e3779b97f4a7c15ULL;
 constexpr size_t kStripe = 64;
@@ -31,8 +35,8 @@ inline u64 Load64(const u8* p) {
     return v;
 }
 
-inline void Word(u64 acc[8], unsigned lane, u64 d) {
-    const u64 x = d ^ kLaneKey[lane];
+inline void Word(u64 acc[8], unsigned lane, u64 d, u64 stripe) {
+    const u64 x = d ^ (kLaneKey[lane] + stripe * kStripeStep);
     acc[lane] += (x & 0xffffffffULL) * (x >> 32);
     acc[lane ^ 1] += d;
 }
@@ -49,18 +53,19 @@ inline void InitLanes(u64 acc[8], u64 seed) {
     }
 }
 
-// Tail (< 64 bytes): whole words, then the zero-padded partial word, then the finaliser.
-u64 Finish(u64 acc[8], const u8* p, size_t rest, size_t total_len, u64 seed) {
+// Tail (< 64 bytes, at stripe `stripe` of its block): whole words, then the zero-padded partial
+// word, then the finaliser.
+u64 Finish(u64 acc[8], const u8* p, size_t rest, size_t total_len, u64 seed, u64 stripe) {
     unsigned lane = 0;
     while (rest >= 8) {
-        Word(acc, lane++, Load64(p));
+        Word(acc, lane++, Load64(p), stripe);
         p += 8;
         rest -= 8;
     }
     if (rest) {
         u64 d = 0;
         std::memcpy(&d, p, rest);
-        Word(acc, lane, d);
+        Word(acc, lane, d, stripe);
     }
     u64 h = seed ^ (static_cast<u64>(total_len) * kLenMul);
     for (int i = 0; i < 8; ++i) {
@@ -79,7 +84,7 @@ u64 Hash64Scalar(const void* data, size_t len, u64 seed) {
     size_t in_block = 0;
     for (size_t s = 0; s < stripes; ++s) {
         for (unsigned i = 0; i < 8; ++i) {
-            Word(acc, i, Load64(p + 8 * i));
+            Word(acc, i, Load64(p + 8 * i), in_block);
         }
         p += kStripe;
         if (++in_block == kStripesPerBlock) {
@@ -87,7 +92,7 @@ u64 Hash64Scalar(const void* data, size_t len, u64 seed) {
             in_block = 0;
         }
     }
-    return Finish(acc, p, len % kStripe, len, seed);
+    return Finish(acc, p, len % kStripe, len, seed, in_block);
 }
 
 #if defined(__AVX2__)
@@ -120,30 +125,37 @@ u64 Hash64(const void* data, size_t len, u64 seed) {
     const __m256i k0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kLaneKey));
     const __m256i k1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kLaneKey + 4));
     const __m256i mul = _mm256_set1_epi64x(static_cast<long long>(kScramble));
+    const __m256i step = _mm256_set1_epi64x(static_cast<long long>(kStripeStep));
     size_t stripes = len / kStripe;
     // Whole 1 KiB blocks.
     while (stripes >= kStripesPerBlock) {
+        __m256i s0 = k0, s1 = k1;
         for (size_t s = 0; s < kStripesPerBlock; ++s) {
             const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
             const __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
-            a0 = StripeHalf(a0, d0, k0);
-            a1 = StripeHalf(a1, d1, k1);
+            a0 = StripeHalf(a0, d0, s0);
+            a1 = StripeHalf(a1, d1, s1);
+            s0 = _mm256_add_epi64(s0, step);
+            s1 = _mm256_add_epi64(s1, step);
             p += kStripe;
         }
         a0 = ScrambleV(a0, mul);
         a1 = ScrambleV(a1, mul);
         stripes -= kStripesPerBlock;
     }
+    __m256i s0 = k0, s1 = k1;
     for (size_t s = 0; s < stripes; ++s) {
         const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
         const __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
-        a0 = StripeHalf(a0, d0, k0);
-        a1 = StripeHalf(a1, d1, k1);
+        a0 = StripeHalf(a0, d0, s0);
+        a1 = StripeHalf(a1, d1, s1);
+        s0 = _mm256_add_epi64(s0, step);
+        s1 = _mm256_add_epi64(s1, step);
         p += kStripe;
     }
     _mm256_store_si256(reinterpret_cast<__m256i*>(acc), a0);
     _mm256_store_si256(reinterpret_cast<__m256i*>(acc + 4), a1);
-    return Finish(acc, p, len % kStripe, len, seed);
+    return Finish(acc, p, len % kStripe, len, seed, stripes);
 }
 
 bool BytesEqual(const void* a, const void* b, size_t len) {

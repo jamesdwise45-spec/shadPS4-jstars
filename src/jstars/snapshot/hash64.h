@@ -10,7 +10,9 @@
 //
 // Eight 64-bit accumulator lanes consume 64-byte stripes. Per lane and stripe, with d the input
 // word and k a fixed lane key:
-//     x = d ^ k;   acc[i] += lo32(x) * hi32(x);   acc[i ^ 1] += d;
+//     x = d ^ (k + s * S);   acc[i] += lo32(x) * hi32(x);   acc[i ^ 1] += d;
+// where s is the stripe's index in its 1 KiB block and S a fixed odd step (so moving a word to
+// another stripe of the block changes the hash).
 // Every 16 stripes (1 KiB) each lane is scrambled: acc = (acc ^ acc >> 29) * P (mod 2^64).
 // The tail (< 64 bytes) is folded word by word into the same lanes, the last partial word
 // zero-padded; the 8 lanes, the length and the seed are then folded through a 64-bit finaliser.
