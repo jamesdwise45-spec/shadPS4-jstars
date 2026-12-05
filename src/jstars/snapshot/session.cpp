@@ -119,12 +119,18 @@ Status Session::Save(Frame frame, SaveResult* out, const BoundaryContext* ctx) {
         if (dirty != nullptr) {
             dirty->After(false, 0);
         }
+        if (saved_hook != nullptr) {
+            saved_hook(saved_user, frame);
+        }
         workers.Release();
         return Refuse(st);
     }
     const auto t4 = TimeClock::now();
     if (dirty != nullptr) {
         dirty->After(true, res->missed_chunks);
+    }
+    if (saved_hook != nullptr) {
+        saved_hook(saved_user, frame);
     }
     const Status end = workers.End(token, &last_offender, &Overlaps, this, &last_woke);
     if (end != Status::Ok || !hold_after_save) {

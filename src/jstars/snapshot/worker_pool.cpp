@@ -75,7 +75,15 @@ void WorkerPool::Run(JobFn fn, void* ctx, unsigned width, unsigned spin_after) {
     }
 }
 
+namespace {
+thread_local bool t_pool_helper = false;
+}
+bool IsPoolHelperThread() {
+    return t_pool_helper;
+}
+
 void WorkerPool::HelperMain(unsigned index) {
+    t_pool_helper = true;
     using Clock = std::chrono::steady_clock;
     Slot& slot = slots[index];
     // Job is 0 until the first Run() that names this helper; a helper that starts late still sees

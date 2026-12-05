@@ -17,6 +17,9 @@
 // ahead of a job to hide the OS wake-up latency.
 namespace JStars::Snapshot {
 
+/// True on a WorkerPool helper thread (diagnostics: the hang diag's write watch exempts them).
+bool IsPoolHelperThread();
+
 class WorkerPool {
 public:
     using JobFn = void (*)(void* ctx, unsigned worker);

@@ -14,6 +14,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
 #include "core/signals.h"
+#include "jstars/resim/hang_diag.h"
 #include "jstars/resim/resim_link.h"
 #include "jstars/snapshot/dirty_hint.h"
 #include "jstars/snapshot/gpu_cow.h"
@@ -471,6 +472,9 @@ struct SignalImpl : public PageManager::Impl {
         const auto is_gpu_thread =
             std::this_thread::get_id() == rasterizer->GetGpuCommandProcessorThread();
         if (Common::IsWriteError(context)) {
+            if (JStars::Resim::HangDiag::WatchFault(addr, context, is_gpu_thread)) {
+                return true;
+            }
             // Snapshot clients first (synctest gpu=1 / resim netplay only): the GPU-mapped journal
             // takes the page's pre-image, the resim region tracker marks the page dirty; each lifts
             // its own protection. If the GPU caches still watch the page, they handle it next.

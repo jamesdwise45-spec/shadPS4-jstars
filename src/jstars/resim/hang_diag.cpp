@@ -17,6 +17,14 @@
 #include "core/memory/kernel.h"
 #include "jstars/m0/m0_internal.h"
 #include "jstars/resim/hang_diag.h"
+#include "jstars/snapshot/page_tracker.h"
+#include "jstars/snapshot/worker_pool.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace JStars::Resim::HangDiag {
 
@@ -156,7 +164,146 @@ std::string List(const std::vector<uintptr_t>& v) {
     return out;
 }
 
+// ---- write watch ----
+struct WatchHit {
+    u32 tid;
+    bool gpu;
+    u64 rip;
+    u64 addr;
+};
+std::atomic<bool> g_watch{false};
+std::atomic<u32> g_watch_owner{0};
+thread_local bool t_helper = false;
+std::mutex g_hits_mutex;
+std::vector<WatchHit> g_hits;
+u64 g_hits_total = 0;
+std::string g_watch_what;
+u64 g_watch_frame = 0;
+u64 g_watch_lines = 0;
+u64 g_watch_windows = 0, g_watch_windows_hit = 0;
+
+u32 CurTid() {
+#ifdef _WIN32
+    return GetCurrentThreadId();
+#else
+    return 0;
+#endif
+}
+
+std::string ThreadName(u32 tid) {
+#ifdef _WIN32
+    std::string out;
+    HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    if (h != nullptr) {
+        PWSTR d = nullptr;
+        if (SUCCEEDED(GetThreadDescription(h, &d)) && d != nullptr) {
+            for (PWSTR p = d; *p; ++p) {
+                out.push_back(*p < 128 ? static_cast<char>(*p) : '?');
+            }
+            LocalFree(d);
+        }
+        CloseHandle(h);
+    }
+    return out;
+#else
+    return {};
+#endif
+}
+
 } // namespace
+
+void MarkEngineHelper() {
+    t_helper = true;
+}
+
+void WatchArm(const char* what, u64 frame) {
+    if (!g_active.load(std::memory_order_acquire) || g_watch.load(std::memory_order_relaxed)) {
+        return;
+    }
+    auto* arb = Snapshot::ActiveGuestArbiter();
+    if (arb == nullptr) {
+        return;
+    }
+    State& s = S();
+    g_watch_what = what;
+    g_watch_frame = frame;
+    g_watch_owner.store(CurTid(), std::memory_order_relaxed);
+    arb->Lock();
+    for (const auto& r : s.win) {
+        arb->SetAllowedLocked(Snapshot::ProtectionArbiter::SnapshotCpu, r.start, r.end - r.start,
+                              Snapshot::kAccessRead);
+    }
+    g_watch.store(true, std::memory_order_release);
+    arb->Unlock();
+}
+
+void WatchDisarm() {
+    if (!g_watch.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto* arb = Snapshot::ActiveGuestArbiter();
+    State& s = S();
+    arb->Lock();
+    g_watch.store(false, std::memory_order_release);
+    for (const auto& r : s.win) {
+        arb->SetAllowedLocked(Snapshot::ProtectionArbiter::SnapshotCpu, r.start, r.end - r.start,
+                              Snapshot::kAccessReadWrite);
+    }
+    arb->Unlock();
+    std::vector<WatchHit> hits;
+    {
+        std::scoped_lock lk{g_hits_mutex};
+        hits.swap(g_hits);
+    }
+    ++g_watch_windows;
+    if (hits.empty()) {
+        return;
+    }
+    ++g_watch_windows_hit;
+    if (g_watch_lines >= 200) {
+        return;
+    }
+    ++g_watch_lines;
+    const u64 emu = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
+    std::string txt;
+    for (size_t i = 0; i < hits.size() && i < 8; ++i) {
+        const auto& h = hits[i];
+        txt += fmt::format(" | tid {} '{}'{} rip {:#x} (eboot+{:#x} / emulator+{:#x}) wrote {:#x}", h.tid,
+                           ThreadName(h.tid), h.gpu ? " GPU" : "", h.rip, h.rip - 0x40000000ull, h.rip - emu,
+                           h.addr);
+    }
+    LOG_WARNING(Lib_Pad, "jstars hang diag: {} of frame {}: {} write(s) to saved memory by other threads while held{}",
+                g_watch_what, g_watch_frame, hits.size(), txt);
+}
+
+bool WatchFault(uintptr_t addr, void* context, bool gpu_thread) {
+    if (!g_watch.load(std::memory_order_acquire)) {
+        return false;
+    }
+    auto* arb = Snapshot::ActiveGuestArbiter();
+    arb->Lock();
+    if (!g_watch.load(std::memory_order_relaxed) ||
+        (arb->AllowedLocked(Snapshot::ProtectionArbiter::SnapshotCpu, addr) & Snapshot::kAccessWrite) != 0) {
+        arb->Unlock();
+        return false;
+    }
+    const uintptr_t pg = addr & ~(kPage - 1);
+    arb->SetAllowedLocked(Snapshot::ProtectionArbiter::SnapshotCpu, pg, kPage, Snapshot::kAccessReadWrite);
+    const bool writable = (arb->EffectiveLocked(pg) & Snapshot::kAccessWrite) != 0;
+    arb->Unlock();
+    const u32 tid = CurTid();
+    if (tid != g_watch_owner.load(std::memory_order_relaxed) && !t_helper && !Snapshot::IsPoolHelperThread()) {
+        u64 rip = 0;
+#ifdef _WIN32
+        rip = static_cast<EXCEPTION_POINTERS*>(context)->ContextRecord->Rip;
+#endif
+        std::scoped_lock lk{g_hits_mutex};
+        if (g_hits.size() < 64) {
+            g_hits.push_back({tid, gpu_thread, rip, static_cast<u64>(addr)});
+        }
+    }
+    return writable;
+}
 
 bool Enabled() {
     static const bool on = [] {

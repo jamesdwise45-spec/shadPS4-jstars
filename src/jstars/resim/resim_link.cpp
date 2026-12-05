@@ -406,6 +406,7 @@ Status OnSave(State& s, Snapshot::Frame frame, const Snapshot::Quiescence::Token
     while (!s.side.empty() && s.side.back().frame >= frame) {
         s.side.pop_back();
     }
+    HangDiag::WatchArm("save", static_cast<u64>(frame));
     if (s.gpu && s.opt.gpu) {
         // Hang diag: window page hashes of this frame, before the journal starts its epoch.
         HangDiag::OnSave(static_cast<u64>(frame),
@@ -466,6 +467,7 @@ Status OnSave(State& s, Snapshot::Frame frame, const Snapshot::Quiescence::Token
 }
 
 Status OnLoad(State& s, Snapshot::Frame frame) {
+    HangDiag::WatchArm("rewind", static_cast<u64>(frame));
     // Everything that can refuse runs before anything is written: a refused load leaves memory as
     // it was (the session's contract), so the match stops cleanly instead of running on half-rewound.
     const FrameSide* fs = nullptr;
@@ -566,6 +568,7 @@ void OnLoaded(void* user, Snapshot::Frame frame) {
     }
     // Hang diag: GPU-mapped memory, stacks and CPU regions are all back now.
     HangDiag::AfterRestore(static_cast<u64>(frame));
+    HangDiag::WatchDisarm();
     // Wait objects back to the frame; wake-ups handed out since its save become void (a thread
     // woken in the frames taken back waits again instead of running into the restored memory).
     u32 objects = 0;
@@ -1745,6 +1748,7 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
             const Net::PerfSteps::Scope ps(Net::PerfSteps::kDriver);
             r = s.driver->Boundary(f, Net::GameLink::LocalInput());
         }
+        HangDiag::WatchDisarm(); // a refused save / load never reached its disarm
         RecordCosts(s);
         switch (r.kind) {
         case Driver::Kind::Run: {
@@ -1963,6 +1967,7 @@ void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) 
         // ... and B1: no save while a wake-up is in flight, and wait objects go back with memory.
         s.snap.SetWakesInFlight(&Park::WakesInFlight);
         s.snap.SetLoadedHook(&OnLoaded, &s);
+    s.snap.SetSavedHook([](void*, Snapshot::Frame) { HangDiag::WatchDisarm(); }, nullptr);
         Park::Bind(&s.snap.Workers());
     }
     if (RunAheadEnabled()) {

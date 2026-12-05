@@ -45,6 +45,16 @@ void AfterRestore(u64 frame);
 /// The memory manager wrote guest memory through the backing alias (no fault). Cheap when off.
 void NoteBacking(const void* addr, size_t size);
 
+/// Write watch over the window while the boundary holds the threads (save and rewind): every
+/// write by a thread other than the boundary thread and the engine helpers is recorded (thread,
+/// rip, address) and logged at disarm. Arm on the boundary thread.
+void WatchArm(const char* what, u64 frame);
+void WatchDisarm();
+/// Fault entry (page manager, write faults first). True: handled, retry the write.
+bool WatchFault(uintptr_t addr, void* context, bool gpu_thread);
+/// Marks the calling thread as a snapshot engine helper (exempt from the watch).
+void MarkEngineHelper();
+
 /// One line about `addr` for the stall dump.
 std::string Describe(u64 addr);
 

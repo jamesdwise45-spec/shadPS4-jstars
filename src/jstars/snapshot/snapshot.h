@@ -82,6 +82,11 @@ public:
         loaded_hook = hook;
         loaded_user = user;
     }
+    /// Called after the engine copied a save, threads still held (diagnostics).
+    void SetSavedHook(LoadedHook hook, void* user) {
+        saved_hook = hook;
+        saved_user = user;
+    }
     /// The next Save waits (within park_timeout_us) until the parked threads sit still at the same
     /// sites twice in a row: use it for a frame that may be rewound to. True if the last settled
     /// save did settle.
@@ -203,6 +208,8 @@ private:
     u64 wake_settles = 0;
     LoadedHook loaded_hook = nullptr;
     void* loaded_user = nullptr;
+    LoadedHook saved_hook = nullptr;
+    void* saved_user = nullptr;
     int self = -1;
     bool hold_after_save = false;
     bool settle_next = false;
