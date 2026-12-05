@@ -24,6 +24,7 @@
 #include "jstars/launcher/launcher_model.h"
 #include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
+#include "jstars/memory_reserve.h"
 #include "jstars/netcore/tests/check.h"
 #include "jstars/overlay/launcher_layout.h"
 #include "jstars/overlay/list_fit.h"
@@ -820,6 +821,33 @@ int main(int argc, char** argv) {
         Session::Info unknown = ci;
         unknown.exit_code.reset();
         CHECK(Session::CrashCause(unknown, vk_log, false).empty(), "unknown exit: no cause");
+        // the game's memory was refused (memory_reserve.h): named whenever it comes, Vulkan or not
+        Session::Info mem = late;
+        mem.exit_code = JStars::MemoryReserve::kExitNoMemory;
+        CHECK(Session::CrashCause(mem, "", true) == JStars::MemoryReserve::kMessage, "refused memory: plain cause");
+        CHECK(Session::ExitHex(mem.exit_code) == "0x4A530001", "refused memory exit code: %s",
+              Session::ExitHex(mem.exit_code).c_str());
+    }
+
+    { // memory_reserve.h Retry: tries until it works, waits between tries only, gives up after `tries`
+        int calls = 0, waits = 0, waited_ms = 0;
+        int used = JStars::MemoryReserve::Retry([&] { return ++calls == 3; },
+                                                [&](int ms) {
+                                                    ++waits;
+                                                    waited_ms += ms;
+                                                });
+        CHECK(used == 3 && calls == 3 && waits == 2 && waited_ms == 2 * JStars::MemoryReserve::kWaitMs,
+              "third try works (used %d, waits %d)", used, waits);
+        calls = waits = 0;
+        used = JStars::MemoryReserve::Retry([&] { return ++calls < 0; }, [&](int) { ++waits; });
+        CHECK(used == 0 && calls == JStars::MemoryReserve::kTries && waits == JStars::MemoryReserve::kTries - 1,
+              "gives up after %d tries", JStars::MemoryReserve::kTries);
+        CHECK(JStars::MemoryReserve::kTries * JStars::MemoryReserve::kWaitMs >= 5000 &&
+                  JStars::MemoryReserve::kTries * JStars::MemoryReserve::kWaitMs <= 6000,
+              "about 5 s in all");
+        calls = waits = 0;
+        used = JStars::MemoryReserve::Retry([&] { return ++calls > 0; }, [&](int) { ++waits; });
+        CHECK(used == 1 && waits == 0, "first try: no wait");
     }
 
     // ---- the page model -----------------------------------------------------------------------

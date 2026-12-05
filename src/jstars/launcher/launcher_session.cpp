@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "jstars/launcher/launcher_session.h"
+#include "jstars/memory_reserve.h"
 
 namespace JStars::Launcher::Session {
 
@@ -218,6 +219,9 @@ bool VulkanStartFailure(std::string_view text) {
 }
 
 std::string CrashCause(const Info& info, std::string_view log_text, bool vulkan_check_ok) {
+    if (info.exit_code == JStars::MemoryReserve::kExitNoMemory) {
+        return JStars::MemoryReserve::kMessage; // the game's memory was refused (memory_reserve.h)
+    }
     if (!info.Crashed() || info.ended < info.started || info.ended - info.started > kEarlyCrash) {
         return {};
     }

@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <map>
 #include <span>
+#include <string>
 #include <vector>
 #include <fmt/format.h>
 #include "common/alignment.h"
@@ -10,11 +12,13 @@
 #include "common/assert.h"
 #include "common/elf_info.h"
 #include "common/error.h"
+#include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/memory.h"
 #include "core/memory/address_space.h"
 #include "core/memory/vm_map.h"
 #include "jstars/net/fixed_layout.h"
+#include "jstars/memory_reserve.h"
 #include "jstars/resim/map_epoch.h"
 
 #ifdef _WIN32
@@ -235,11 +239,39 @@ struct AddressSpace::Impl {
                        EmulatorSettings.GetExtraFmemInMBytes() * 1_MB;
 
         // Allocate backing file that represents the total physical memory.
-        backing_handle = CreateFileMapping2(INVALID_HANDLE_VALUE, nullptr, FILE_MAP_ALL_ACCESS,
-                                            PAGE_EXECUTE_READWRITE, SEC_COMMIT, BackingSize,
-                                            nullptr, nullptr, 0);
-
-        ASSERT_MSG(backing_handle, "{}", Common::GetLastErrorMsg());
+        // J-Stars: a copy that is still closing may hold its commit for a moment (memory_reserve.h): try again
+        // for about 5 s, then end with a plain message instead of an assert.
+        std::string first_error;
+        const int tries = JStars::MemoryReserve::Retry(
+            [&] {
+                backing_handle = CreateFileMapping2(INVALID_HANDLE_VALUE, nullptr, FILE_MAP_ALL_ACCESS,
+                                                    PAGE_EXECUTE_READWRITE, SEC_COMMIT, BackingSize,
+                                                    nullptr, nullptr, 0);
+                if (backing_handle == nullptr && first_error.empty()) {
+                    first_error = Common::GetLastErrorMsg();
+                    LOG_WARNING(Core,
+                                "jstars memory: the guest memory backing ({} MiB) was refused ({}); trying "
+                                "again for about {} s",
+                                BackingSize >> 20, first_error,
+                                JStars::MemoryReserve::kTries * JStars::MemoryReserve::kWaitMs / 1000);
+                }
+                return backing_handle != nullptr;
+            },
+            [](int ms) { Sleep(static_cast<DWORD>(ms)); });
+        if (tries == 0) {
+            LOG_CRITICAL(Core, "jstars memory: the guest memory backing ({} MiB) could not be reserved: {}",
+                         BackingSize >> 20, Common::GetLastErrorMsg());
+            Common::Log::Shutdown();
+            if (std::getenv("JSTARS_LAUNCH_ID") == nullptr) {
+                // Started by hand: say it here. Under the launcher the launcher says it (kExitNoMemory).
+                MessageBoxA(nullptr, JStars::MemoryReserve::kMessage, JStars::MemoryReserve::kTitle,
+                            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+            }
+            ExitProcess(static_cast<UINT>(JStars::MemoryReserve::kExitNoMemory));
+        }
+        if (tries > 1) {
+            LOG_INFO(Core, "jstars memory: the guest memory backing was reserved on try {}", tries);
+        }
         // Allocate a virtual memory for the backing file map as placeholder
         backing_base = static_cast<u8*>(VirtualAlloc2(process, nullptr, BackingSize,
                                                       MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,

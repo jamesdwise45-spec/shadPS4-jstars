@@ -720,6 +720,13 @@ private:
     BundleResult bundle_result_;
     // the game
     SDL_Process* game_ = nullptr;
+#ifdef _WIN32
+    // the last game this launcher started, opened for SYNCHRONIZE right after the start (so never another process
+    // that reuses its PID): the next start waits for it to be gone (memory_reserve.h, C7)
+    HANDLE last_game_ = nullptr;
+    int64_t last_game_pid_ = 0;
+#endif
+    void WaitForLastGame();
     Session::Info session_;
     fs::path session_dir_;
     fs::file_time_type session_since_{};
@@ -1749,9 +1756,17 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     ClosePads();
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     pads_up_ = false;
+    WaitForLastGame(); // the previous copy may still hold its memory (a start in the same second crashed, C7)
     game_ = SDL_CreateProcessWithProperties(props);
     SDL_DestroyProperties(props);
     SDL_DestroyEnvironment(env);
+#ifdef _WIN32
+    if (game_ != nullptr) {
+        last_game_pid_ = SDL_GetNumberProperty(SDL_GetProcessProperties(game_), SDL_PROP_PROCESS_PID_NUMBER, 0);
+        last_game_ = last_game_pid_ > 0 ? OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(last_game_pid_))
+                                        : nullptr;
+    }
+#endif
     if (game_ == nullptr) {
         LOG_ERROR(Frontend, "jstars launcher: the game could not start: {}", SDL_GetError());
         model_->Notice(std::string("The game could not start: ") + SDL_GetError());
@@ -1797,6 +1812,34 @@ void App::StartGame(Session::NetplayProfile::Role role, const JStars::Online::Lo
     } else {
         SDL_HideWindow(window_);
     }
+}
+
+// Before a start: the game this launcher started last must be gone, its memory released (it may still be closing when
+// a lobby relaunch or a quick restart comes). Bounded: after kLastGameWaitMs the start goes ahead (the game then
+// retries its memory itself, memory_reserve.h).
+void App::WaitForLastGame() {
+#ifdef _WIN32
+    constexpr DWORD kLastGameWaitMs = 15000;
+    if (last_game_ == nullptr) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const DWORD r = WaitForSingleObject(last_game_, kLastGameWaitMs);
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (r == WAIT_OBJECT_0) {
+        if (ms >= 50) {
+            LOG_INFO(Frontend, "jstars launcher: waited {} ms for the previous game (PID {}) to close", ms,
+                     last_game_pid_);
+        }
+    } else {
+        LOG_WARNING(Frontend, "jstars launcher: the previous game (PID {}) is still running after {} ms; starting anyway",
+                    last_game_pid_, ms);
+    }
+    CloseHandle(last_game_);
+    last_game_ = nullptr;
+    last_game_pid_ = 0;
+#endif
 }
 
 void App::PollLink() {
