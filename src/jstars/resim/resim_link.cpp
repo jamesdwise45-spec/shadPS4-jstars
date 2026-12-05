@@ -25,6 +25,7 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/pad/pad.h"
 #include "core/tls.h"
+#include "jstars/net/perf_steps.h"
 #include "jstars/net/audio_gate.h"
 #include "jstars/net/det_time.h"
 #include "core/cpu_patches.h"
@@ -1548,11 +1549,14 @@ std::string StallState(void* ctx) {
 void Hook(Snapshot::BoundaryFrame* f, void* user) {
     auto& s = *static_cast<State*>(user);
     StallWatch::Beat(++s.pad_reads);
+    const bool perf = Net::PerfSteps::On();
+    const s64 perf_t0 = perf ? Net::PerfSteps::NowNs() : 0;
     // What HOST_CALL does for every HLE function: the guest caller for logs and patches.
     const VAddr previous = Core::g_guest_caller_address;
     Core::g_guest_caller_address = f->ctx.rip;
     f->result = Snapshot::CallBoundaryPassthrough(f); // this entry's import (Read or ReadState)
     Core::g_guest_caller_address = previous;
+    const s64 perf_t1 = perf ? Net::PerfSteps::NowNs() : 0;
     if (s.ra.on) {
         RunAheadRead(s, f);
         return;
@@ -1562,12 +1566,31 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
     if (!Net::GameLink::TakeBoundary(&player) || s.phase == Phase::Off) {
         return; // not a frame boundary: GameLink already applied this frame's inputs
     }
+    // JSTARS_NETPLAY_PERF_STEPS: the main thread's time outside boundaries, the pad read, the whole boundary.
+    struct PerfBoundary {
+        bool on;
+        s64 t1;
+        ~PerfBoundary() {
+            if (on) {
+                const s64 now = Net::PerfSteps::NowNs();
+                Net::PerfSteps::Add(Net::PerfSteps::kBoundary, now - t1);
+                Net::PerfSteps::BoundaryExit(now);
+            }
+        }
+    } perf_boundary{perf, perf_t1};
+    if (perf) {
+        Net::PerfSteps::BoundaryEnter(perf_t0);
+        Net::PerfSteps::Add(Net::PerfSteps::kPadRead, perf_t1 - perf_t0);
+    }
     auto& source = Net::GameLink::ResimSource();
     if (s.phase == Phase::Start) {
         s.driver = std::make_unique<Driver>(s.snap, source);
         // The cross-PC check: the fight-state items (equal on both PCs; all zero before the fight).
         s.driver->SetStateHash([&s](std::vector<uint64_t>& out) {
-            out = Rewind::FightHashes();
+            {
+                const Net::PerfSteps::Scope ps(Net::PerfSteps::kFightHash);
+                out = Rewind::FightHashes();
+            }
             if (s.last_run != Netcore::kNoFrame && u64(s.last_run) >= s.itemlog_from &&
                 u64(s.last_run) <= s.itemlog_to) {
                 std::string hs;
@@ -1586,7 +1609,10 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                     break;
                 }
             }
-            ClockUpdate(s, out); // every run records its frame; first runs also feed the local clock
+            {
+                const Net::PerfSteps::Scope ps(Net::PerfSteps::kClock);
+                ClockUpdate(s, out); // every run records its frame; first runs also feed the local clock
+            }
             return true;
         });
         Net::GameLink::SetPredictionLimit(0);
@@ -1613,8 +1639,12 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                  Net::GameLink::ResimWindow(), s.opt.gate ? "on" : "OFF");
     }
     ++s.boundaries;
-    PhaseStep(s, f);
+    {
+        const Net::PerfSteps::Scope ps(Net::PerfSteps::kPhase);
+        PhaseStep(s, f);
+    }
     if (s.phase == Phase::Resim || s.phase == Phase::Draining) {
+        const Net::PerfSteps::Scope ps(Net::PerfSteps::kPrep);
         s.snap.Prewake();
         if (s.snap.Fp().CheckCurrent() != Status::Ok) {
             s.driver->Fail(Driver::RefusalText(Status::FpControlMismatch));
@@ -1642,17 +1672,27 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
     // Waiting here (network, save / load) is not a stuck main thread: no audio free run (audio_gate.h).
     const Net::AudioGate::BoundaryScope audio_boundary;
     for (;;) {
-        const Driver::Result r = s.driver->Boundary(f, Net::GameLink::LocalInput());
+        Driver::Result r;
+        {
+            const Net::PerfSteps::Scope ps(Net::PerfSteps::kDriver);
+            r = s.driver->Boundary(f, Net::GameLink::LocalInput());
+        }
         RecordCosts(s);
         switch (r.kind) {
         case Driver::Kind::Run: {
             TimeRun(s, r.resim, waited);
-            Net::GameLink::OnResimRun(r.frame, r.resim, s.phase != Phase::Lockstep);
+            {
+                const Net::PerfSteps::Scope ps(Net::PerfSteps::kOnRun);
+                Net::GameLink::OnResimRun(r.frame, r.resim, s.phase != Phase::Lockstep);
+            }
             const bool rewound = r.resim && s.last_run != Netcore::kNoFrame && r.frame <= s.last_run;
             const Netcore::Frame was_at = s.last_run;
             s.last_run = r.frame;
             s.last_resim = r.resim;
-            Net::GameLink::SetFrameInputs(r.inputs);
+            {
+                const Net::PerfSteps::Scope ps(Net::PerfSteps::kFrameInputs);
+                Net::GameLink::SetFrameInputs(r.inputs);
+            }
             // This call's buffer and sample count, also when the thunk resumes an earlier
             // frame's pad read (the guest reads the same buffer at the same stack position).
             auto* data = reinterpret_cast<Libraries::Pad::OrbisPadData*>(Snapshot::BoundaryPadData(f));
@@ -1679,12 +1719,20 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                          "the read that found the correction was player {}'s",
                          r.frame, was_at, was_at - r.frame + 1, reader + 1, player + 1);
             }
-            Net::GameLink::TraceRun(r.frame, r.inputs, r.resim, reader, rewound, was_at);
+            {
+                const Net::PerfSteps::Scope ps(Net::PerfSteps::kTrace);
+                Net::GameLink::TraceRun(r.frame, r.inputs, r.resim, reader, rewound, was_at);
+            }
             if (reader == 0 || reader == 1) {
+                const Net::PerfSteps::Scope ps(Net::PerfSteps::kApplyRead);
                 Net::GameLink::ApplyRead(r.inputs, reader, data, count);
             }
             // Frame-paced audio for this frame (re-runs: consumed, not heard) and the held pad effects.
-            Net::GameLink::OnResimAudio(r.frame, r.resim, s.phase != Phase::Lockstep, reader);
+            {
+                const Net::PerfSteps::Scope ps(Net::PerfSteps::kAudio);
+                Net::GameLink::OnResimAudio(r.frame, r.resim, s.phase != Phase::Lockstep, reader);
+            }
+            const Net::PerfSteps::Scope ps_own(Net::PerfSteps::kOwn);
             if (s.phase != Phase::Lockstep || s.hashed_live != 0) {
                 RecordOwn(s, r.frame, r.inputs);
             }
@@ -1697,6 +1745,13 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                     LogPositions(r.frame, r.inputs);
                 }
                 LogStats(s, false);
+                if (perf) {
+                    const std::string t = Net::PerfSteps::FrameDone(
+                        u64(r.frame), s.phase == Phase::Lockstep ? "lockstep" : PhaseName(s.phase));
+                    if (!t.empty()) {
+                        LOG_INFO(Lib_Pad, "jstars perf steps: {}", t);
+                    }
+                }
             }
             pause_script();
             return;
@@ -1725,7 +1780,10 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
                          r.kind == Driver::Kind::Handshaking ? "waiting for the other player"
                                                              : "waiting for the other player's input");
             }
-            Net::GameLink::WaitForRemote(); // wakes when the other PC's packet arrives
+            {
+                const Net::PerfSteps::Scope ps(Net::PerfSteps::kWait);
+                Net::GameLink::WaitForRemote(); // wakes when the other PC's packet arrives
+            }
             break;
         }
         }

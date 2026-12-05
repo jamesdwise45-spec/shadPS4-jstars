@@ -74,6 +74,18 @@ void TestReadSample() {
     g.m[0x2'0f50'0000] = 0x1234;
     s = NoPause::ReadSample(g.Fn(), g.eboot);
     CHECK(s.owner == 0 && !s.timer, "stale owner (freed timer): no fight");
+    // full = false (the boundary's sample): outside the battle scene the owner is not searched, the scene key is the same
+    g.m[0x2'0f50'0000] = 0; // undo the stale vtable above
+    g.Fight(0x2'0f4f'd340, 0x2'0f50'0000, 318);
+    s = NoPause::ReadSample(g.Fn(), g.eboot, false);
+    CHECK(s.owner == 0 && !s.timer && s.scene == ((uint64_t{5} << 32) | 0x7be340),
+          "non-battle scene, full=false: scene key %llx, no owner search", (unsigned long long)s.scene);
+    Mem b;
+    b.Fight(0x2'0f4f'd340, 0x2'0f50'0000, 319);
+    s = NoPause::ReadSample(b.Fn(), b.eboot, false);
+    const NoPause::Sample f = NoPause::ReadSample(b.Fn(), b.eboot, true);
+    CHECK(s.scene == 0 && s.owner == f.owner && s.timer == f.timer && s.elapsed == f.elapsed && s.owner != 0,
+          "battle scene (key 0), full=false: the same owner and timer as full=true (elapsed %u)", s.elapsed);
 }
 
 // One session from the gate's point of view (one sample per first-run boundary).

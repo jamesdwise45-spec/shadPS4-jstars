@@ -8,6 +8,7 @@
 // the share pad words so the game's own queue and stall check stand still, replace the pad take, check that this PC's
 // pad drives its own fighter), ported to the PS4 eboot (addresses: native_addresses.h).
 
+#include "jstars/net/readable_cache.h"
 #include "jstars/net/glue/native_glue.h"
 
 #include <algorithm>
@@ -52,7 +53,7 @@ namespace {
 bool HostAccessible(u64 addr, u64 size, bool write) {
     while (size != 0) {
         MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) == 0 || mbi.State != MEM_COMMIT ||
+        if (ReadableCache::Query(addr, &mbi) == 0 || mbi.State != MEM_COMMIT ||
             (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
             return false;
         }
@@ -81,13 +82,17 @@ struct ReadableRegion {
 thread_local std::vector<ReadableRegion> tl_readable;
 
 bool CachedReadable(u64 addr, u64 n) {
+    if (ReadableCache::On()) {
+        // kept across frames, dropped by MapEpoch (readable_cache.h): the same answer as a fresh VirtualQuery
+        return ReadableCache::Readable(addr, n);
+    }
     for (const auto& r : tl_readable) {
         if (addr >= r.lo && addr + n <= r.hi) {
             return true;
         }
     }
     MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) == 0 || mbi.State != MEM_COMMIT ||
+    if (ReadableCache::Query(addr, &mbi) == 0 || mbi.State != MEM_COMMIT ||
         (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
         return false;
     }
@@ -123,6 +128,7 @@ bool Read(u64 addr, void* dst, size_t n) {
             return true;
         }
         tl_readable.clear(); // unmapped since it was cached: ask again below
+        ReadableCache::Forget();
     }
     if (HostAccessible(addr, n, false)) {
         return M0::SafeCopy(dst, reinterpret_cast<const void*>(addr), n);

@@ -57,10 +57,22 @@ struct Sample {
 };
 
 /// Reads one Sample through `read(addr, &u64) -> bool` (guest u64; false or 0: nothing there); `eboot` = eboot base.
+/// `full` = false: outside the battle scene (scene key != 0) the fight clock owner is not searched (owner 0): the
+/// gate's decision is the same, and the search is most of the sample's guest reads.
 template <class Read>
-Sample ReadSample(Read&& read, uint64_t eboot) {
+Sample ReadSample(Read&& read, uint64_t eboot, bool full = true) {
     namespace FR = M0::FightRoot;
     Sample out;
+    // the scene key as the resim fight clock logs it: current scene id << 32 | the scene object's vtable (eboot offset)
+    if (const uint64_t mgr = FR::Ptr(read, eboot + FR::kSceneManager); mgr != 0) {
+        uint64_t id = 0;
+        read(mgr + FR::kSceneId, &id);
+        const uint64_t vt = FR::Ptr(read, FR::Ptr(read, mgr + FR::kSceneObject));
+        out.scene = ((id & 0xFFFFFFFFu) << 32) | (vt >= eboot && vt - eboot < 0x1000000 ? vt - eboot : 0);
+    }
+    if (out.scene != 0 && !full) {
+        return out; // a menu, character select or loader: Gate::Update never looks at the owner there
+    }
     FR::Result r;
     if (FR::Find(read, eboot, &r)) {
         if (const uint64_t timer = FR::Ptr(read, r.owner + FR::kTimer); timer != 0) {
@@ -71,13 +83,6 @@ Sample ReadSample(Read&& read, uint64_t eboot) {
                 out.elapsed = static_cast<uint32_t>(v); // little-endian u32 at +0x30
             }
         }
-    }
-    // the scene key as the resim fight clock logs it: current scene id << 32 | the scene object's vtable (eboot offset)
-    if (const uint64_t mgr = FR::Ptr(read, eboot + FR::kSceneManager); mgr != 0) {
-        uint64_t id = 0;
-        read(mgr + FR::kSceneId, &id);
-        const uint64_t vt = FR::Ptr(read, FR::Ptr(read, mgr + FR::kSceneObject));
-        out.scene = ((id & 0xFFFFFFFFu) << 32) | (vt >= eboot && vt - eboot < 0x1000000 ? vt - eboot : 0);
     }
     return out;
 }
