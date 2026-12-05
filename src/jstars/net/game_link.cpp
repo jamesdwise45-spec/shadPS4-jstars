@@ -207,7 +207,9 @@ struct State {
     u64 media_windows_logged = 0;
     // Frame-paced audio (audio_gate.h).
     int boundary_player = -1;   // delay-based: the pad of the boundary read being stepped
-    s64 load_gate_frame = -1;   // the frame the load gate ran for last (it already ran a CRI server pass)
+    s64 load_gate_frame = -1;   // the frame the load gate ran a CRI server pass for last
+    s64 load_prev_frame = -1;   // the frame and pad reader of the previous load gate (fast gate: light boundaries)
+    int load_prev_player = -1;
     u64 audio_timeout_logs = 0;
     u64 audio_first_logged = 0;
     // Free-run diagnostics (pairs 094318/094325 and 100504/100512: the join free-ran, the host did not).
@@ -1605,11 +1607,11 @@ bool SetupLink(State& s) {
         };
         LOG_INFO(Lib_Pad,
                  "jstars netplay: load sync on (JSTARS_NETPLAY_LOAD_SYNC={}, {}): settle {} us, cap {} ms, ticker "
-                 "passes {}; tracking {}",
+                 "passes {}, fast gate {} (JSTARS_NETPLAY_LOAD_FAST); tracking {}",
                  lcfg.mode, lcfg.mode == 2 ? "agreed release" : "barrier + compare", lcfg.barrier.settle_us,
                  lcfg.barrier.max_wait_us / 1000,
                  lcfg.barrier.ticker_pass ? (lcfg.barrier.pass_every_frame ? "every frame" : "after file I/O") : "off",
-                 tracker->Describe());
+                 lcfg.barrier.fast ? "on" : "off", tracker->Describe());
     } else {
         LOG_INFO(Lib_Pad, "jstars netplay: load sync off (JSTARS_NETPLAY_LOAD_SYNC=0)");
     }
@@ -1972,9 +1974,9 @@ void KeepLinkAlive(State& s, s64 now, s64& last_poll) {
 }
 
 // Runs the barrier for `frame` until it opens (bounded inside the barrier).
-void HoldForLoaders(State& s, s32 frame) {
+void HoldForLoaders(State& s, s32 frame, bool light = false) {
     s64 last_poll = NowUs();
-    while (s.load_barrier->Step(frame, NowUs()) == LoadSync::Verdict::Hold) {
+    while (s.load_barrier->Step(frame, NowUs(), light) == LoadSync::Verdict::Hold) {
         KeepLinkAlive(s, NowUs(), last_poll);
         Common::AccurateSleep(std::chrono::microseconds(100), nullptr, false);
     }
@@ -2013,9 +2015,10 @@ void LogLoadGate(State& s, const LoadSync::Release& rel) {
         if (st.gated != l.gated) {
             LOG_INFO(Lib_Pad,
                      "jstars netplay: load sync: frames {}-{}: {} held, {} ms waited (max so far {} ms at frame {}), "
-                     "{} ticker passes, {} timeouts",
+                     "{} ticker passes ({} early), {} light, {} timeouts",
                      s.load_window_start, rel.frame, st.gated - l.gated, (st.total_wait_us - l.total_wait_us) / 1000,
-                     st.max_wait_us / 1000, st.max_wait_frame, st.passes - l.passes, st.timeouts - l.timeouts);
+                     st.max_wait_us / 1000, st.max_wait_frame, st.passes - l.passes,
+                     st.early_passes - l.early_passes, st.light - l.light, st.timeouts - l.timeouts);
         }
         s.load_logged = st;
         s.load_window_start = rel.frame;
@@ -2073,11 +2076,17 @@ void AgreeRelease(State& s, s32 frame, LoadSync::FrameReport rep) {
     }
 }
 
-// The load gate for `frame` (about to run): barrier, report, agreed release in mode 2.
-void LoadGate(State& s, s32 frame) {
-    HoldForLoaders(s, frame);
-    s.load_gate_frame = frame;
+// The load gate for `frame` (about to run): barrier, report, agreed release in mode 2. `player`: whose pad this
+// boundary reads (0/1); player 2's read right after player 1's is a light boundary (load_sync.h, fast gate).
+void LoadGate(State& s, s32 frame, int player) {
+    const bool light = player == 1 && s.load_prev_player == 0 && s.load_prev_frame == s64(frame) - 1;
+    s.load_prev_frame = frame;
+    s.load_prev_player = player;
+    HoldForLoaders(s, frame, light);
     const LoadSync::Release& rel = s.load_barrier->Last();
+    if (rel.passes > 0) {
+        s.load_gate_frame = frame;
+    }
     LoadSync::FrameReport rep;
     rep.frame = frame;
     rep.fp = rel.fp;
@@ -2404,7 +2413,7 @@ void Step(State& s) {
             RecordFrames(s);
             if (s.load_barrier) {
                 // Last thing before the game runs the frame: everything loaded so far is finished on both PCs.
-                LoadGate(s, static_cast<s32>(r.frame));
+                LoadGate(s, static_cast<s32>(r.frame), s.boundary_player);
             }
             AudioStep(s, static_cast<s64>(r.frame), false, s.boundary_player);
             if (!s.det_time_logged && DetTime::DeterministicReads() != 0) {
@@ -2700,7 +2709,7 @@ void ReplayStep(State& s) {
     CriClock::Install();
     Voice::OnFrame(f, in[0].aux, in[1].aux, s.opt.role == Role::Host ? 0 : 1);
     if (s.load_barrier) {
-        LoadGate(s, static_cast<s32>(f));
+        LoadGate(s, static_cast<s32>(f), s.boundary_player);
     }
     AudioStep(s, static_cast<s64>(f), false, s.boundary_player);
     ReplayProgress(s, f);
@@ -3163,7 +3172,7 @@ void OnResimRun(Netcore::Frame frame, bool resim, bool predicting) {
     }
     if (!predicting && s.load_barrier && s.phase == Phase::Linked) {
         // Lockstep (no prediction): the load gate as in delay-based play.
-        LoadGate(s, static_cast<s32>(frame));
+        LoadGate(s, static_cast<s32>(frame), tl_player);
     }
     AfterBoundary(s, static_cast<u64>(frame) + 1, !predicting || s.opt.replay); // the replay: every frame final
 }

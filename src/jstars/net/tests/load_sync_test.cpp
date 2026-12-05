@@ -66,11 +66,16 @@ struct CopyResult {
     int64_t hold_us = 0;
     uint64_t timeouts = 0;
     uint64_t passes = 0;
+    uint64_t light = 0;
+    uint64_t early = 0;
 };
 
 class Copy {
 public:
-    Copy(uint64_t seed, bool barrier, int frames) : seed_(seed), barrier_on_(barrier), frames_(frames) {
+    // `fast`: the fast gate (light boundaries, early passes); `two_reads`: two boundaries per frame (player 1's read,
+    // then player 2's right after it, as the game reads both pads before it runs a frame).
+    Copy(uint64_t seed, bool barrier, int frames, bool fast = false, bool two_reads = false)
+        : seed_(seed), barrier_on_(barrier), frames_(frames), fast_(fast), two_reads_(two_reads) {
         stage_.assign(kAssetCount, None);
     }
 
@@ -88,6 +93,8 @@ public:
         BarrierConfig bc;
         bc.settle_us = 2000; // generous: the test machine may be busy (sanitizer build, other copies)
         bc.max_wait_us = 2'000'000;
+        bc.fast = fast_;
+        bc.light_gap_us = 1'000'000; // the test machine may be busy: lightness here is about the reads only
         Barrier b(bc, tr_);
         CopyResult res;
         res.complete_frame.assign(kAssetCount, -1);
@@ -95,11 +102,14 @@ public:
         bool asked_dependent = false;
         for (int f = 0; f < frames_; ++f) {
             if (barrier_on_) {
-                const int64_t t0 = NowUs();
-                while (b.Step(f, NowUs()) == Verdict::Hold)
-                    SpinUs(50);
-                res.hold_us += NowUs() - t0;
-                res.fps.push_back(b.Last().fp);
+                for (int r = 0; r < (two_reads_ ? 2 : 1); ++r) {
+                    const int32_t bf = two_reads_ ? 2 * f + r : f;
+                    const int64_t t0 = NowUs();
+                    while (b.Step(bf, NowUs(), r == 1) == Verdict::Hold)
+                        SpinUs(50);
+                    res.hold_us += NowUs() - t0;
+                    res.fps.push_back(b.Last().fp);
+                }
             }
             {
                 std::lock_guard lk(m_);
@@ -150,6 +160,8 @@ public:
             t.join();
         res.timeouts = b.Stats().timeouts;
         res.passes = b.Stats().passes;
+        res.light = b.Stats().light;
+        res.early = b.Stats().early_passes;
         return res;
     }
 
@@ -249,6 +261,8 @@ private:
     uint64_t seed_;
     bool barrier_on_;
     int frames_;
+    bool fast_ = false;
+    bool two_reads_ = false;
     Tracker tr_;
     std::mutex m_;
     std::condition_variable cv_;
@@ -434,6 +448,95 @@ int main(int argc, char** argv) {
         CHECK(steps > 0 && steps < 100, "opens after about two settles (%d steps)", steps);
         CHECK(b.Last().ticker_blocked && !b.Last().timed_out, "marked ticker-blocked");
     }
+    { // scripted barrier, fast gate: early pass on a quiet frame (no first settle), light boundary right after it
+        FakeProbe p;
+        p.s.workers = 2;
+        p.s.tickers = 1;
+        p.s.ticker[0].asleep = true;
+        BarrierConfig c;
+        c.settle_us = 1000;
+        Barrier b(c, p);
+        CHECK(c.fast, "fast gate on by default");
+        int64_t now = 1'000'000;
+        p.s.wakes = 3; // job workers ran during the frame, parked again: no file I/O
+        CHECK(b.Step(0, now) == Verdict::Hold && p.kicks == 1, "quiet, no I/O: the pass is kicked at the boundary");
+        now += 100;
+        b.Step(0, now);
+        p.s.ticker[0].passed_gen = p.s.gen; // the ticker ran its pass, nothing moved
+        const int64_t t0 = now;
+        const int steps = StepUntilOpen(b, 0, now, 100, 1000);
+        CHECK(steps >= 10 && steps <= 12 && p.kicks == 1, "one settle after the pass (%d steps, %d kicks)", steps,
+              p.kicks);
+        CHECK(b.Last().passes == 1 && b.Last().gated && now - t0 <= 1200, "one pass, gated (job activity)");
+        CHECK(b.Stats().early_passes == 1, "counted as early");
+        // Player 2's read right after: nothing moved -> goes at once, no kick.
+        now += 50;
+        CHECK(b.Step(1, now, true) == Verdict::Proceed && p.kicks == 1, "light boundary goes at once");
+        CHECK(b.Stats().light == 1 && b.Last().frame == 1 && b.Last().waited_us == 0 && b.Last().fp.reads == 0,
+              "light release recorded");
+        // Not light: a worker woke since the release -> the gate runs.
+        p.s.wakes += 1;
+        now += 50;
+        CHECK(b.Step(2, now, true) == Verdict::Hold, "light flag, but a worker moved: the gate runs");
+        StepUntilOpen(b, 2, now, 100, 1000);
+        // Light flag but long after the release -> the gate runs.
+        now += 10'000;
+        CHECK(b.Step(3, now, true) == Verdict::Hold, "light flag, but long after the release: the gate runs");
+        StepUntilOpen(b, 3, now, 100, 1000);
+        // Light flag on a frame that does not follow the previous one -> the gate runs.
+        now += 50;
+        CHECK(b.Step(5, now, true) == Verdict::Hold, "light flag, but not the next frame: the gate runs");
+        StepUntilOpen(b, 5, now, 100, 1000);
+        // A read in flight -> the gate runs.
+        p.s.reads_in_flight = 1;
+        p.s.reads_started += 1;
+        now += 50;
+        CHECK(b.Step(6, now, true) == Verdict::Hold, "light flag, but a read in flight: the gate runs");
+        p.s.reads_in_flight = 0;
+        p.s.reads_done += 1;
+        StepUntilOpen(b, 6, now, 100, 1000);
+        CHECK(b.Stats().light == 1, "only the one light boundary");
+    }
+    { // scripted barrier, fast gate: a worker moves after the early kick -> a normal pass after it, then settle
+        FakeProbe p;
+        p.s.workers = 1;
+        p.s.tickers = 1;
+        p.s.ticker[0].asleep = true;
+        BarrierConfig c;
+        c.settle_us = 1000;
+        Barrier b(c, p);
+        int64_t now = 0;
+        CHECK(b.Step(0, now) == Verdict::Hold && p.kicks == 1, "early kick");
+        p.s.wakes = 1; // a worker signalled before the boundary wakes now (it may queue a request)
+        p.s.ticker[0].passed_gen = p.s.gen;
+        int opened = StepUntilOpen(b, 0, now += 100, 100, 15); // 1.5 ms
+        CHECK(opened == -1, "held: the worker moved after the kick");
+        opened = StepUntilOpen(b, 0, now, 100, 30);
+        CHECK(opened == -1 && b.Stats().passes == 2, "a normal pass after it (passes %llu)",
+              (unsigned long long)b.Stats().passes);
+        p.s.ticker[0].passed_gen = p.s.gen;
+        opened = StepUntilOpen(b, 0, now, 100, 1000);
+        CHECK(opened >= 0 && b.Last().passes == 2 && !b.Last().timed_out, "opens after the second pass (%u)",
+              b.Last().passes);
+    }
+    { // scripted barrier, old gate (JSTARS_NETPLAY_LOAD_FAST=0): settle first, no light boundaries
+        FakeProbe p;
+        p.s.tickers = 1;
+        p.s.ticker[0].asleep = true;
+        BarrierConfig c;
+        c.settle_us = 1000;
+        c.fast = false;
+        Barrier b(c, p);
+        int64_t now = 0;
+        CHECK(b.Step(0, now) == Verdict::Hold && p.kicks == 0, "old gate: no kick at the boundary");
+        for (int k = 0; k < 12; ++k)
+            b.Step(0, now += 100);
+        CHECK(p.kicks == 1, "old gate: kick after the settle");
+        p.s.ticker[0].passed_gen = p.s.gen;
+        StepUntilOpen(b, 0, now, 100, 1000);
+        CHECK(b.Step(1, now + 50, true) == Verdict::Hold, "old gate: no light boundary");
+        CHECK(b.Stats().light == 0 && b.Stats().early_passes == 0, "old gate: no fast-gate counts");
+    }
     { // scripted barrier: a worker that never parks -> timeout, then the degraded cap
         FakeProbe p;
         p.s.workers = 1;
@@ -591,6 +694,42 @@ int main(int argc, char** argv) {
     RESULT("load_sync_ticker_passes", "%llu", (unsigned long long)passes);
     RESULT("load_sync_timeouts", "%llu", (unsigned long long)timeouts);
 
+    // ---- the same two-copy simulation with the fast gate (default in the game): one and two boundaries per frame.
+    //      Both copies must still observe the same thing every frame and agree on every read fingerprint.
+    for (const bool two : {false, true}) {
+        int same_fast = 0;
+        int64_t hold_fast = 0, hold_old = 0;
+        uint64_t light = 0, early = 0;
+        for (int p = 0; p < pairs; ++p) {
+            const uint64_t sa = 3000 + uint64_t(p) * 2, sb = 3001 + uint64_t(p) * 2;
+            const CopyResult fa = Copy(sa, true, frames, true, two).Run();
+            const CopyResult fb = Copy(sb, true, frames, true, two).Run();
+            const CopyResult oa = Copy(sa, true, frames, false, two).Run();
+            const bool same = fa.trace == fb.trace && fa.roster == fb.roster && fa.fps == fb.fps;
+            same_fast += same ? 1 : 0;
+            CHECK(same, "fast gate%s, pair %d: both copies observe the same thing and agree on the fingerprints",
+                  two ? " (two reads per frame)" : "", p);
+            CHECK(fa.trace == oa.trace && fa.roster == oa.roster,
+                  "fast gate%s, pair %d: same observations as the old gate", two ? " (two reads per frame)" : "", p);
+            CHECK(fa.roster.size() == size_t(kAssetCount) && fa.timeouts == 0 && fb.timeouts == 0,
+                  "fast gate%s, pair %d: every asset loaded, no timeout", two ? " (two reads per frame)" : "", p);
+            hold_fast += fa.hold_us + fb.hold_us;
+            hold_old += 2 * oa.hold_us;
+            light += fa.light + fb.light;
+            early += fa.early + fb.early;
+        }
+        if (two) {
+            CHECK(light > 0, "two reads per frame: light boundaries let go (%llu)", (unsigned long long)light);
+        }
+        CHECK(early > 0, "early passes taken (%llu)", (unsigned long long)early);
+        const char* tag = two ? "two_reads" : "one_read";
+        RESULT((std::string("load_sync_fast_") + tag + "_same").c_str(), "%d/%d", same_fast, pairs);
+        RESULT((std::string("load_sync_fast_") + tag + "_hold_us_total").c_str(), "%lld (old gate %lld)", (long long)hold_fast,
+               (long long)hold_old);
+        RESULT((std::string("load_sync_fast_") + tag + "_light_early").c_str(), "%llu / %llu", (unsigned long long)light,
+               (unsigned long long)early);
+    }
+
     { // exchange: a real difference is reported once both sides are past it; order-only is told apart
         Wire a_wire, b_wire;
         ExchangeConfig xc;
@@ -693,6 +832,9 @@ int main(int argc, char** argv) {
               "overrides and clamps");
         env["JSTARS_NETPLAY_LOAD_TICK"] = "0";
         CHECK(!ConfigFromEnv(get).barrier.ticker_pass, "no ticker passes");
+        CHECK(ConfigFromEnv(get).barrier.fast, "fast gate on by default");
+        env["JSTARS_NETPLAY_LOAD_FAST"] = "0";
+        CHECK(!ConfigFromEnv(get).barrier.fast, "JSTARS_NETPLAY_LOAD_FAST=0: the old gate");
         CHECK(GlobalTracker() == nullptr && !HooksOn(), "hooks off in this process (no JSTARS_NETPLAY)");
     }
 

@@ -22,6 +22,17 @@
 //            gets another pass.
 // Every frame waits at least settle_us (a worker signalled just before the boundary may not be awake yet) and, by
 // default (JSTARS_NETPLAY_LOAD_TICK=2), one ticker pass (a request queued for the CRI server has no worker awake yet).
+// Fast gate (JSTARS_NETPLAY_LOAD_FAST=1, the default; tester pair 7a7c769 spent ~3.3 ms per boundary here, ~20 % of
+// every lockstep step in menus):
+//   light boundary  the second pad read of a game frame (player 2's read right after player 1's): no game code ran
+//                   since the previous release. With nothing moved since that release (counters equal, no worker
+//                   busy, no read in flight) and the release under light_gap_us ago, the frame goes at once: the
+//                   previous release already settled and ran the pass. Anything that moved: the full gate.
+//   early pass      a boundary with no file I/O since the previous release and no worker running: the ticker pass
+//                   starts at once instead of after the first settle (there is no read to see complete before it);
+//                   the settle after the pass covers a worker signalled just before the boundary, and any worker
+//                   activity seen after the early kick gets a normal pass of its own (settle, pass, settle).
+// JSTARS_NETPLAY_LOAD_FAST=0: the old gate on every boundary (for desync hunts).
 // Bounded: max_wait_us per frame, a shorter cap after degrade_after timeouts in a row; a ticker blocked in a non-sleep
 // wait (e.g. on a lock the main thread holds) ends its pass early instead of timing out.
 //
@@ -170,6 +181,9 @@ struct BarrierConfig {
     bool pass_every_frame = true;
     int64_t kick_every_us = 500;
     int max_passes = 8;
+    // Fast gate (see the top of this file): light boundaries and early passes.
+    bool fast = true;
+    int64_t light_gap_us = 4000; // a light boundary this long after the previous release runs the full gate
 };
 
 struct Fingerprint {
@@ -207,13 +221,16 @@ struct BarrierStats {
     int64_t total_wait_us = 0;
     int64_t max_wait_us = 0;
     int32_t max_wait_frame = -1;
+    uint64_t light = 0;       // light boundaries let go at once (fast gate)
+    uint64_t early_passes = 0; // ticker passes started at the boundary (fast gate)
 };
 
 class Barrier {
 public:
     Barrier(const BarrierConfig& cfg, Probe& probe);
-    // At the boundary right before `frame` runs. Call again with the same frame while it answers Hold.
-    Verdict Step(int32_t frame, int64_t now_us);
+    // At the boundary right before `frame` runs. Call again with the same frame while it answers Hold. `light`: this
+    // boundary is the second pad read of the game frame the previous boundary started (no game code ran since).
+    Verdict Step(int32_t frame, int64_t now_us, bool light = false);
     // Agreed release: run the gate again for the frame just released; its fingerprint then also counts reads that
     // finished since (the next Step with that frame waits for quiet even without new activity).
     void Reopen();
@@ -241,6 +258,9 @@ private:
     int64_t blocked_since_ = -1;
     Key key_{};
     bool need_pass_ = false;
+    bool early_ = false;  // the current pass was started at the boundary (fast gate)
+    Key pass_key_{};      // counters when the early pass was kicked
+    int64_t released_us_ = INT64_MIN; // time of the last release
     bool active_ = false;
     bool force_ = false;
     uint64_t target_ = 0;
@@ -334,7 +354,7 @@ struct Config {
 // JSTARS_NETPLAY (host / host:<port> / join:<code>; off when unset, empty or 0), JSTARS_NETPLAY_WINDOW (> 0: resim
 // mode: the gate runs in its lockstep phase only), JSTARS_NETPLAY_LOAD_SYNC (0 off, 1 default, 2 agreed release), JSTARS_NETPLAY_LOAD_SETTLE_US,
 // JSTARS_NETPLAY_LOAD_MAX_MS, JSTARS_NETPLAY_LOAD_TICK (2 every frame, 1 after I/O, 0 never), JSTARS_NETPLAY_LOAD_WORKERS,
-// JSTARS_NETPLAY_LOAD_TICKERS, JSTARS_NETPLAY_LOAD_STRICT_MS.
+// JSTARS_NETPLAY_LOAD_TICKERS, JSTARS_NETPLAY_LOAD_STRICT_MS, JSTARS_NETPLAY_LOAD_FAST (1 default, 0 old gate).
 using GetEnvFn = std::function<const char*(const char*)>;
 Config ConfigFromEnv(const GetEnvFn& getenv_fn);
 

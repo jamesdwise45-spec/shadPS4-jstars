@@ -280,25 +280,47 @@ void Barrier::StartPass(const Sample& s, int64_t now) {
     ++stats_.passes;
 }
 
-Verdict Barrier::Step(int32_t frame, int64_t now) {
+Verdict Barrier::Step(int32_t frame, int64_t now, bool light) {
     const Sample s = probe_.Read();
     if (phase_ == Phase::Idle || frame != cur_) {
+        const int32_t prev = cur_;
         cur_ = frame;
         start_us_ = now;
         passes_ = 0;
         ticker_blocked_ = false;
         blocked_since_ = -1;
+        early_ = false;
         ++stats_.boundaries;
         const bool io = s.reads_started != base_.reads_started || s.io_wakes != base_.io_wakes || s.busy_io > 0 ||
                         s.reads_in_flight > 0;
-        active_ = force_ || io || s.wakes != base_.wakes || s.busy > 0;
+        const bool moved = io || s.wakes != base_.wakes || s.busy > 0 || s.reads_done != base_.reads_done;
+        active_ = force_ || moved;
         need_pass_ = cfg_.ticker_pass && s.tickers > 0 && (io || force_ || cfg_.pass_every_frame);
+        // Fast gate, light boundary: player 2's read right after player 1's, nothing moved since that release (which
+        // settled and ran the pass): go at once.
+        if (cfg_.fast && light && !force_ && !moved && prev != INT32_MIN && frame == prev + 1 &&
+            released_us_ != INT64_MIN && now - released_us_ < cfg_.light_gap_us) {
+            ++stats_.light;
+            phase_ = Phase::Settle;
+            return Open(s, now, false);
+        }
         force_ = false;
         if (active_)
             ++stats_.gated;
+        key_ = KeyOf(s);
+        // Fast gate, early pass: no file I/O since the previous release and no worker running, so no read waits to
+        // be seen complete by the pass: kick it now. The settle after it covers a worker signalled just before the
+        // boundary; worker activity after the kick gets a normal pass of its own (AfterPass).
+        if (cfg_.fast && need_pass_ && !io && s.busy == 0 && s.reads_done == base_.reads_done) {
+            StartPass(s, now);
+            early_ = true;
+            pass_key_ = key_;
+            ++stats_.early_passes;
+            quiet_since_ = now - cfg_.settle_us; // the Pass phase may end as soon as the ticker finished its pass
+            return Verdict::Hold;
+        }
         // Even with nothing moving: settle once (a worker signalled just before the boundary is not awake yet).
         phase_ = Phase::Settle;
-        key_ = KeyOf(s);
         quiet_since_ = now;
         return Verdict::Hold;
     }
@@ -369,7 +391,15 @@ Verdict Barrier::Step(int32_t frame, int64_t now) {
         return Verdict::Hold;
     }
     case Phase::AfterPass:
+        if (early_ && !(KeyOf(s) == pass_key_) && int(passes_) < cfg_.max_passes) {
+            // A worker moved after the early kick (it may have queued a request the pass did not see yet): now quiet
+            // for settle_us, so a normal pass, then settle again.
+            early_ = false;
+            StartPass(s, now);
+            return Verdict::Hold;
+        }
         if (s.reads_started != pass_reads_ && int(passes_) < cfg_.max_passes) {
+            early_ = false;
             StartPass(s, now); // the pass started more reads: they need a pass of their own
             return Verdict::Hold;
         }
@@ -419,6 +449,7 @@ Verdict Barrier::Open(const Sample& s, int64_t now, bool timed_out) {
     base_ = s;
     last_ = r;
     phase_ = Phase::Idle;
+    released_us_ = now;
     return Verdict::Proceed;
 }
 
@@ -657,6 +688,8 @@ Config ConfigFromEnv(const GetEnvFn& getenv_fn) {
     if (const char* t = get("JSTARS_NETPLAY_LOAD_TICKERS"); t != nullptr)
         c.tickers = t;
     c.strict_wait_ms = int(std::clamp<long>(ToLong(get("JSTARS_NETPLAY_LOAD_STRICT_MS"), 1000), 0, 60000));
+    // 1 (default): light boundaries and early passes (load_sync.h); 0: the full gate on every boundary.
+    c.barrier.fast = ToLong(get("JSTARS_NETPLAY_LOAD_FAST"), 1) != 0;
     return c;
 }
 
