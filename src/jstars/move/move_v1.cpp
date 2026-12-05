@@ -394,6 +394,8 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         if (wants) {
             in.stick_yaw_ok = StickYaw(f, t, &in.stick_yaw);
             in.target_ok = TargetYaw(f, &in.target_yaw);
+        } else if (t.guard_slide && (in.r1.pressed || (s->guard_until && tick < s->guard_until))) {
+            in.target_ok = TargetYaw(f, &in.target_yaw); // guard-slide start: face the target for the pick only
         }
         const float be4 = Rd<float>(f.P + kPBe4);
         if (be4 > 1e-6f) {

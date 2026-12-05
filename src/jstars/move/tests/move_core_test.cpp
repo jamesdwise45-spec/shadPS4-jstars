@@ -278,5 +278,33 @@ int main(int argc, char** argv) {
         CHECK(!o.set_stamina && !o.zero_costs, "charge untouched");
     }
 
+    { // guard-slide start skips the auto-turn (owner 12-05): R1 in a run with the target behind
+        Tuning t;
+        FighterState s = Fresh(kActRun);
+        PreIn in = Idle(800, kActRun);
+        in.yaw = 0.5f;
+        in.vel_x = 6.0f;
+        in.r1 = {true, true};
+        in.target_ok = true;
+        in.target_yaw = 0.5f - pi;
+        PreOut po = Pre(t, s, in);
+        CHECK(po.request == kActGuard && po.set_yaw && po.yaw == in.target_yaw,
+              "R1 in a run requests guard, facing the target for the pick");
+        PostIn p = After(800, kActGuard);
+        p.yaw = in.target_yaw;
+        PostOut o = Post(t, s, p, kActRun);
+        CHECK(o.set_yaw && o.yaw == 0.5f && o.set_impulse && o.imp_x == 6.0f,
+              "guard starts with the old facing and the run's speed");
+        CHECK((s.flags & kFlagKeepYaw) == 0, "facing kept for the start tick only");
+        PreIn g = Idle(801, kActGuard);
+        g.r1 = {true, false};
+        CHECK(Pre(t, s, g).request < 0, "no request once guarding");
+        FighterState n = Fresh(kActStand);
+        PreIn st = Idle(810, kActStand);
+        st.r1 = {true, true};
+        st.target_ok = true;
+        CHECK(Pre(t, n, st).request < 0, "standing R1 stays the game's own guard");
+    }
+
     return Check::Finish("move_core_test");
 }

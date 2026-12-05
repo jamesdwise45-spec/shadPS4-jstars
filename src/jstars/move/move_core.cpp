@@ -351,6 +351,30 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
         s.dash_until = 0;
     }
 
+    // ---- 6. guard-slide start (owner 12-05: skip the auto-turn) -------------------------------------------------------
+    // R1 in a run, our dash or a skid goes straight into guard with the current facing. The arbiter inserts its
+    // auto-turn (id 4) when the facing is far from the lock target, so for the pick the facing points at the target
+    // (out.set_yaw) and Post puts the old facing back (kFlagKeepYaw).
+    if (in.r1.pressed) {
+        s.guard_until = tick + buf;
+    }
+    if (in.action == kActGuard) {
+        s.guard_until = 0;
+    }
+    const bool moving = in.action == kActRun || (in.action == kActDash && (s.flags & kFlagDash) != 0) ||
+                        ((in.action == kActStand || in.action == kActTurn) && (s.flags & kFlagSlide) != 0);
+    if (t.guard_slide && moving && Live(s.guard_until, tick) && in.r1.held && in.grounded && !hitstun &&
+        out.request < 0 && !in.queue_full) {
+        out.request = kActGuard;
+        s.flags |= kFlagKeepYaw;
+        s.keep_yaw = in.action == kActDash && (s.flags & kFlagDash) != 0 ? s.dash_yaw : in.yaw;
+        if (in.target_ok) {
+            out.set_yaw = true;
+            out.yaw = in.target_yaw;
+        }
+        Note(s, kEvGuardRequest, tick);
+    }
+
     s.vel_x = in.vel_x;
     s.vel_z = in.vel_z;
     return out;
@@ -455,6 +479,15 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         out.hold = 0;
         out.set_turn_rate = true; // our steering only: the stock loop clamp would pull toward the stick
         out.turn_rate = 0;
+    }
+
+    // ---- 6. guard-slide start: the facing the fighter had before the pick ------------------------------------------
+    if (s.flags & kFlagKeepYaw) {
+        if (in.action == kActGuard || in.action == pre_action) {
+            out.set_yaw = true;
+            out.yaw = s.keep_yaw;
+        }
+        s.flags &= ~kFlagKeepYaw; // one pick only (Pre sets it again while the request is buffered)
     }
 
     // ---- 1. fast fall: the pick may have written the new phase's gravity scale --------------------------------------

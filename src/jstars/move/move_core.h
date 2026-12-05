@@ -122,7 +122,9 @@ struct FighterState {
     std::uint32_t last_event_tick;
     float slide_x, slide_z;     // carried slide / skid velocity for the next tick (u/s), kept by us (kFlagSlide)
     float slide_fric;           // its friction (per second)
-    std::uint32_t reserved[6];
+    std::uint32_t guard_until;  // R1 (guard-slide) buffered until this tick + 1
+    float keep_yaw;             // facing kept through a guard-slide start (kFlagKeepYaw)
+    std::uint32_t reserved[4];
 };
 static_assert(sizeof(FighterState) == 128);
 
@@ -130,6 +132,8 @@ inline constexpr std::uint32_t kFlagFastFall = 1u << 0;
 inline constexpr std::uint32_t kFlagDash = 1u << 1;    // our dash model runs this action
 inline constexpr std::uint32_t kFlagSlide = 1u << 2;   // guard-slide (or dash skid) carried into the action
 inline constexpr std::uint32_t kFlagStopping = 1u << 3; // we requested the end of the dash
+inline constexpr std::uint32_t kFlagKeepYaw = 1u << 4;  // guard-slide start: facing pointed at the target for the
+                                                        // pick (no auto-turn), put back to keep_yaw after it
 
 enum Event : std::int32_t {
     kEvNone = 0,
@@ -145,6 +149,7 @@ enum Event : std::int32_t {
     kEvSlide = 10,
     kEvStaminaKept = 11,
     kEvDashRequest = 12,
+    kEvGuardRequest = 13, // R1 in a run / dash / skid: guard requested natively, facing kept
 };
 
 inline constexpr std::uint32_t kBlockMagic = 0x564f4d4au; // "JMOV"
