@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <imgui.h>
 
@@ -20,6 +22,7 @@
 #include "jstars/overlay/hub_layer.h"
 #include "jstars/overlay/hub_painter.h"
 #include "jstars/overlay/lobby_controller.h"
+#include "jstars/training/training_glue.h"
 
 namespace JStars::Overlay::Hub {
 
@@ -29,7 +32,8 @@ class HubLayer final : public ImGui::Layer {
 public:
     void Draw() override;
     bool ShouldKeepDrawing() override {
-        return Bridge::IsOpen() || HubPainter::StatusVisible() || HubPainter::CurrentPing() >= 0 || cover_up_ ||
+        return Bridge::IsOpen() || Training::PanelVisible() || HubPainter::StatusVisible() ||
+               HubPainter::CurrentPing() >= 0 || cover_up_ ||
                Net::AutostartGlue::MaskingLocalPad();
     }
 
@@ -74,6 +78,35 @@ void PaintPlainStatus() {
     dl->AddRectFilled(ImVec2(at.x - 10.0f, at.y - 6.0f), ImVec2(at.x + sz.x + 10.0f, at.y + sz.y + 6.0f),
                       IM_COL32(0, 0, 0, 190), 4.0f);
     dl->AddText(at, st.warn ? IM_COL32(255, 200, 60, 255) : IM_COL32(255, 255, 255, 255), text.c_str());
+}
+
+// The Training readout (training_glue.h): plain text on a dark box, left side under the health bars. A version in
+// the game's own art (the earlier port's Training skin) is a later step.
+void PaintTrainingPanel() {
+    if (!Training::PanelVisible()) {
+        return;
+    }
+    const std::vector<std::string> lines = Training::PanelLines();
+    if (lines.empty()) {
+        return;
+    }
+    auto& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const float lh = ImGui::GetTextLineHeightWithSpacing();
+    float w = 0.0f;
+    for (const auto& l : lines) {
+        w = std::max(w, ImGui::CalcTextSize(l.c_str()).x);
+    }
+    const ImVec2 at(24.0f, io.DisplaySize.y * 0.22f);
+    const float h = lh * float(lines.size());
+    dl->AddRectFilled(ImVec2(at.x - 10.0f, at.y - 8.0f), ImVec2(at.x + w + 10.0f, at.y + h + 6.0f),
+                      IM_COL32(0, 0, 0, 160), 4.0f);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const bool key = i + 1 == lines.size();
+        const ImU32 col = i < 4 ? IM_COL32(255, 255, 255, 255)
+                                : (key ? IM_COL32(255, 200, 60, 255) : IM_COL32(170, 220, 255, 255));
+        dl->AddText(ImVec2(at.x, at.y + lh * float(i)), col, lines[i].c_str());
+    }
 }
 
 // The in-match ping readout without the game's art (art folder missing): plain text in the tier colour, top left.
@@ -210,6 +243,7 @@ void HubLayer::Draw() {
     }
     if (!open) {
         PaintMenuHint();
+        PaintTrainingPanel(); // Training readout (Enhanced + JSTARS_TRAINING=1 only)
         // the ping readout (every online match, both PCs; the netplay glue sets it only while the link runs)
         if (HubPainter::CurrentPing() >= 0) {
             Art::Load();
@@ -339,7 +373,12 @@ void Register() {
     // Netplay also needs the layer (status and end line), with or without the hub.
     // (The variable only: GameLink::Enabled() would parse the netplay options here, on the render thread.)
     const char* np = std::getenv("JSTARS_NETPLAY");
-    if (Bridge::Enabled() || Net::Profile::NetplayRole(np) || (np != nullptr && std::string_view(np) == "replay")) {
+    // Training's readout panel (JSTARS_TRAINING=1; the glue itself decides Enhanced / offline, the panel stays empty
+    // otherwise).
+    const char* tr = std::getenv("JSTARS_TRAINING");
+    const bool training = tr != nullptr && tr[0] == '1';
+    if (Bridge::Enabled() || training || Net::Profile::NetplayRole(np) ||
+        (np != nullptr && std::string_view(np) == "replay")) {
         ImGui::Layer::AddLayer(&g_layer);
     }
 }

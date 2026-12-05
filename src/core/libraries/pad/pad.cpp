@@ -26,6 +26,7 @@
 #include "jstars/net/glue/autostart_glue.h"
 #include "jstars/net/host_effects.h"
 #include "jstars/net/glue/solo_screen.h"
+#include "jstars/training/training_glue.h"
 #include "jstars/resim/present_gate.h"
 #include "jstars/resim/resim_link.h"
 #include "jstars/resim/synctest_glue.h"
@@ -500,6 +501,19 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
                 pData[i].touchData.touchNum = 0;
             }
         }
+    }
+    if (JStars::Training::On()) {
+        // Training (Enhanced + JSTARS_TRAINING=1, offline): the rules once per game frame, the position chords on
+        // pad 1 and the dummy record / playback on pad 2.
+        auto& all = *Common::Singleton<GameControllers>::Instance();
+        int pad_index = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (all[i] == &controller) {
+                pad_index = i;
+                break;
+            }
+        }
+        JStars::Training::OnPadRead(pad_index, boundary, pData, result);
     }
     if (JStars::Net::AutostartGlue::Enabled()) {
         // Linked autostart (lobby sessions only): the route's presses go into the local pad (controller 0) and the

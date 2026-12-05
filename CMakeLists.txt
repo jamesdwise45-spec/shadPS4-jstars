@@ -721,6 +721,9 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/mode/mode.cpp
             src/jstars/mode/mode.h
             src/jstars/mode/mode_runtime.cpp
+            src/jstars/training/training_core.h
+            src/jstars/training/training_glue.cpp
+            src/jstars/training/training_glue.h
             src/jstars/launcher/display_settings.h
             src/jstars/launcher/firewall.cpp
             src/jstars/launcher/firewall.h
