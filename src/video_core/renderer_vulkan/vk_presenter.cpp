@@ -714,7 +714,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     std::optional<ScreenshotReadback> pending_screenshot;
 
     // Capture the guest output before any host-side scaling (FSR/PP) is applied.
-    if (capture_game_only_count > 0) {
+    if (capture_game_only_count > 0 && (image_size.width == 0 || image_size.height == 0)) {
+        LOG_WARNING(Render_Vulkan, "Screenshot (game only) skipped: image is {}x{}",
+                    image_size.width, image_size.height);
+    } else if (capture_game_only_count > 0) {
         const bool hdr_encoded =
             attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
         auto& readback = pending_screenshot.emplace(
@@ -854,13 +857,35 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
     };
 
-    // Recreate the swapchain if the window was resized.
-    if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+    // JStars: window minimized (surface 0x0). Skip presenting this frame only; the guest's
+    // flip, the GPU work and the frame pacing carry on. Overlay screenshot requests made while
+    // minimized are dropped with a warning (there is no window image to capture).
+    const auto skip_minimized = [&] {
+        if (const u32 dropped = VideoCore::ConsumeWithOverlaysScreenshotRequests(); dropped > 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "Screenshot (with overlays) skipped: window minimized ({} request(s))",
+                        dropped);
+        }
+        free_frame();
+        if (!is_reusing_frame && is_game_frame) {
+            DebugState.IncFlipFrameNum();
+        }
+    };
+
+    // Recreate the swapchain if the window was resized (or is back from minimized).
+    if (swapchain.IsZeroSized() || window.GetWidth() != swapchain.GetWidth() ||
+        window.GetHeight() != swapchain.GetHeight()) {
+        if (!swapchain.Recreate(window.GetWidth(), window.GetHeight())) {
+            skip_minimized();
+            return;
+        }
     }
 
     if (!swapchain.AcquireNextImage()) {
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+        if (!swapchain.Recreate(window.GetWidth(), window.GetHeight())) {
+            skip_minimized();
+            return;
+        }
         if (!swapchain.AcquireNextImage()) {
             // User resizes the window too fast and GPU can't keep up. Skip this frame.
             LOG_WARNING(Render_Vulkan, "Skipping frame!");
@@ -994,7 +1019,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
         ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
 
-        if (capture_with_overlays_count > 0) {
+        if (capture_with_overlays_count > 0 && (extent.width == 0 || extent.height == 0)) {
+            LOG_WARNING(Render_Vulkan, "Screenshot (with overlays) skipped: swapchain is {}x{}",
+                        extent.width, extent.height);
+        } else if (capture_with_overlays_count > 0) {
             auto& readback = pending_screenshot.emplace(
                 instance, ScreenshotKind::WithOverlays,
                 BuildScreenshotPaths(ScreenshotKind::WithOverlays, capture_with_overlays_count),
