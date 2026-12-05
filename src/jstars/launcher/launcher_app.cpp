@@ -556,7 +556,7 @@ public:
         if (t.empty()) {
             return 0.0f;
         }
-        const float sz = size * k_, ww = wrap * k_;
+        const float sz = std::max(size * k_, 1.0f), ww = wrap * k_; // never a 0 font size
         const ImVec2 ts = font_->CalcTextSizeA(sz, FLT_MAX, ww, t.c_str());
         ImVec2 p = Art::ToScreen(ImVec2(x, y));
         p.x -= ts.x * align;
@@ -1372,6 +1372,11 @@ void App::EnsureArt() {
 
 void App::Paint() {
     hits_ = {};
+    // Minimised (or started minimised): the window has no area, so the design scale is 0 and every text size with it
+    // (ImGui asserts on a 0 font size). Nothing to paint or click; painting resumes when the window is restored.
+    if (const ImVec2 ds = ImGui::GetIO().DisplaySize; !(ds.x >= 1.0f && ds.y >= 1.0f)) {
+        return;
+    }
     if (art_running_) {
         PaintPreparing();
         return;
