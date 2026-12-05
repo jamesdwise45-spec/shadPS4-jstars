@@ -114,6 +114,16 @@ void ForEachField(Tuning& t, F&& f) {
     f("wd_friction", t.wd_friction);
     f("wd_fall_t", t.wd_fall_t);
     f("face_smooth_ticks", t.face_smooth_ticks);
+    f("probe_phase_timer", t.probe_phase_timer);
+    f("leader_switch", t.leader_switch);
+    f("ls_window", t.ls_window);
+    f("ls_flick_hi", t.ls_flick_hi);
+    f("ls_flick_lo", t.ls_flick_lo);
+    f("ls_buffer_ticks", t.ls_buffer_ticks);
+    f("ls_cooldown_ticks", t.ls_cooldown_ticks);
+    f("ls_slide_speed", t.ls_slide_speed);
+    f("ls_slide_friction", t.ls_slide_friction);
+    f("ls_slide_target", t.ls_slide_target);
 }
 
 } // namespace
@@ -580,6 +590,40 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
             s.slide_x = vx;
             s.slide_z = vz;
         }
+    }
+
+    // ---- 11. leader switch (H11): L2 + right-stick flick within ls_window ticks; detection only -------------------
+    {
+        const float rmag = std::hypot(in.rx, in.ry);
+        const bool rflick = rmag >= t.ls_flick_hi && std::min(s.rmag1, s.rmag2) < t.ls_flick_lo;
+        s.rmag2 = s.rmag1;
+        s.rmag1 = rmag;
+        // a down flick while a fast fall is possible (airborne in a jump / free fall) stays the fast fall
+        const bool ff_possible = t.fast_fall && !in.grounded && Airborne(in.action);
+        const bool down = in.ry > 0 && in.ry >= std::fabs(in.rx);
+        if (rflick && !(ff_possible && down)) {
+            s.rflick_tick = tick + 1;
+        }
+        if (in.l2.pressed) {
+            s.l2_tick = tick + 1;
+        }
+        const std::uint32_t w = std::uint32_t(std::max(0, t.ls_window));
+        const bool cool = s.ls_tick == 0 || tick + 1 >= s.ls_tick + std::uint32_t(std::max(0, t.ls_cooldown_ticks));
+        if (t.leader_switch && !hitstun && cool && s.l2_tick != 0 && s.rflick_tick != 0 &&
+            (s.l2_tick == tick + 1 || s.rflick_tick == tick + 1) && tick + 1 - s.l2_tick <= w &&
+            tick + 1 - s.rflick_tick <= w && s.ls_tick != tick + 1) {
+            s.ls_tick = tick + 1;
+            s.l2_tick = s.rflick_tick = 0;
+            out.leader_switch = true;
+            Note(s, kEvLeaderSwitch, tick);
+        }
+        // the switch buffer: what was pressed in the last ls_buffer_ticks (kept by the outgoing fighter)
+        if (s.ls_tick == tick + 1) {
+            const int n = std::clamp(t.ls_buffer_ticks, 1, 3);
+            s.ls_mask = in.pressed_bits | (n >= 2 ? s.pressed1 : 0u) | (n >= 3 ? s.pressed2 : 0u);
+        }
+        s.pressed2 = s.pressed1;
+        s.pressed1 = in.pressed_bits;
     }
 
     s.vel_x = in.vel_x;

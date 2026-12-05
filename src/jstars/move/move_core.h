@@ -99,6 +99,22 @@ struct Tuning {
     float wd_friction = 4.0f;    // slide friction (per second)
     float wd_fall_t = 8.0f;      // gravity time forced on an airborne wavedash (lands in about 1 tick)
 
+    // 11. leader switch (H11): L2 + a right-stick flick. Detection only for now (event + probe log); the switch
+    // itself needs the support fighter to be battle-capable (MOVEMENT_V1_RESULTS 9)
+    bool leader_switch = false;
+    int ls_window = 3;           // L2 press and the flick within this many ticks of each other
+    float ls_flick_hi = 0.7f;    // right stick magnitude past this ...
+    float ls_flick_lo = 0.3f;    // ... coming from below this within 2 ticks
+    int ls_buffer_ticks = 3;     // inputs pressed in this many ticks up to the switch stay with the outgoing fighter
+                                 // (1..3: the state keeps the last 3 ticks)
+    int ls_cooldown_ticks = 0;
+    float ls_slide_speed = 20.0f;    // entry slide of the incoming fighter (not used until the switch exists)
+    float ls_slide_friction = 4.0f;
+    int ls_slide_target = 0;         // 0 toward the opponent, 1 to the outgoing fighter's spot
+
+    // probes (log only, no game writes)
+    bool probe_phase_timer = false; // H9: on a dash start, list objects that look like the script phase timer
+
     // 10. direction changes (H10)
     int face_smooth_ticks = 3;   // the facing turns to a new dash direction over this many ticks (1 = snap);
                                  // the velocity changes on the input tick
@@ -163,7 +179,12 @@ struct FighterState {
     float preset_x, preset_z;   // slide velocity for the next guard start (kFlagPreset)
     float preset_fric;
     float pos_y_pre;            // height seen in this tick's Pre
-    std::uint32_t reserved[8];
+    std::uint32_t l2_tick;      // tick + 1 of the last L2 press
+    std::uint32_t rflick_tick;  // tick + 1 of the last right-stick flick that may switch
+    float rmag1, rmag2;         // right stick magnitude one and two ticks ago
+    std::uint32_t ls_tick;      // tick + 1 of the last leader-switch event
+    std::uint32_t ls_mask;      // command bits pressed on the switch tick and the 2 ticks before (outgoing fighter)
+    std::uint32_t pressed1, pressed2; // command bits pressed one and two ticks ago
 };
 static_assert(sizeof(FighterState) == 192);
 
@@ -203,6 +224,7 @@ enum Event : std::int32_t {
     kEvWavedash = 20,
     kEvSlideStep = 21,
     kEvMoveJump = 22,     // Cross out of a dash / skid
+    kEvLeaderSwitch = 23, // L2 + right-stick flick (H11; detection only)
 };
 
 inline constexpr std::uint32_t kBlockMagic = 0x564f4d4au; // "JMOV"
@@ -230,9 +252,11 @@ struct PreIn {
     int action = 0;
     int phase_kind = 0;
     bool grounded = true;
-    Buttons cross, r1, r2, square;
+    Buttons cross, r1, r2, square, l2;
+    std::uint32_t pressed_bits = 0; // all command bits pressed this tick (the switch buffer)
     float lx = 0, ly = 0; // left stick (game floats, -1..1)
     float ry = 0;         // right stick y, down = +1 (camera invert undone)
+    float rx = 0;         // right stick x
     float yaw = 0;        // facing (rad)
     float pos_y = 0;      // height (u)
     bool stick_yaw_ok = false;
@@ -253,6 +277,7 @@ struct PreOut {
     float gravity_scale = 0;
     bool kick_gravity_t = false;
     float gravity_t = 0;
+    bool leader_switch = false; // H11 event this tick (s.ls_mask = the buffered command bits)
 };
 
 // Read after the pick (the action may have changed inside it).

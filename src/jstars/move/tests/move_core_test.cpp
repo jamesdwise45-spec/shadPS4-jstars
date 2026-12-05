@@ -436,5 +436,48 @@ int main(int argc, char** argv) {
               "reversal: dash yaw flips, facing turns a third (%.2f)", o.yaw);
     }
 
+    { // H11: L2 + right-stick flick = leader switch event; down flick in the air stays the fast fall
+        Tuning t;
+        t.leader_switch = true;
+        FighterState s = Fresh(kActStand);
+        PreIn a = Idle(1400);
+        a.l2 = {true, true};
+        a.pressed_bits = 1u << 4; // Square on the same tick: buffered for the outgoing fighter
+        CHECK(!Pre(t, s, a).leader_switch, "L2 alone: no switch");
+        PreIn b = Idle(1401);
+        b.rx = 1.0f;
+        CHECK(Pre(t, s, b).leader_switch && (s.ls_mask & (1u << 4)), "flick 1 tick after L2: switch, Square kept");
+        FighterState f = Fresh(kActJump);
+        PreIn c = Idle(1500, kActJump);
+        c.grounded = false;
+        c.phase_kind = 4;
+        c.l2 = {true, true};
+        Pre(t, f, c);
+        PreIn d = c;
+        d.tick = 1501;
+        d.l2 = {true, false};
+        d.ry = 1.0f; // down
+        PreOut o = Pre(t, f, d);
+        CHECK(!o.leader_switch && (f.flags & kFlagFastFall), "airborne down flick with L2 = fast fall, no switch");
+        FighterState g = Fresh(kActJump);
+        Pre(t, g, c);
+        PreIn e = c;
+        e.tick = 1501;
+        e.l2 = {true, false};
+        e.rx = -1.0f; // side
+        CHECK(Pre(t, g, e).leader_switch, "airborne side flick with L2 = switch");
+        Tuning off;
+        FighterState h = Fresh(kActStand);
+        Pre(off, h, a);
+        CHECK(!Pre(off, h, b).leader_switch, "off by default");
+        FighterState k = Fresh(kActStand);
+        PreIn late = Idle(1600);
+        late.rx = 1.0f;
+        Pre(t, k, late);
+        PreIn l2l = Idle(1605);
+        l2l.l2 = {true, true};
+        CHECK(!Pre(t, k, l2l).leader_switch, "L2 5 ticks after the flick: outside ls_window");
+    }
+
     return Check::Finish("move_core_test");
 }

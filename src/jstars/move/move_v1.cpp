@@ -16,6 +16,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -23,6 +24,8 @@
 #endif
 #include <windows.h>
 #endif
+
+#include <fmt/format.h>
 
 #include "common/logging/log.h"
 #include "common/path_util.h"
@@ -56,7 +59,7 @@ constexpr std::array<u8, 10> kSnapPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56
 constexpr u32 kTfPos = 0x90, kTfVel = 0xb0, kTfYaw = 0xc4, kTfSetDirSlot = 0xa0;
 constexpr u32 kCtrl = 0x200, kCtrlSource = 0x14, kCtrlHeld = 0x1c, kCtrlPressed = 0x24, kCtrlLx = 0x2e8,
               kCtrlRy = 0x2f4, kCtrlCamera = 0x37c;
-constexpr u32 kCmdSquare = 4, kCmdCross = 7, kCmdR1 = 8, kCmdR2 = 9;
+constexpr u32 kCmdSquare = 4, kCmdCross = 7, kCmdR1 = 8, kCmdR2 = 9, kCmdL2 = 10;
 constexpr u32 kPIdx = 0x8, kPTarget = 0xc, kPAction = 0xb4, kPPhaseKind = 0x160, kPA70 = 0xa70, kPA80 = 0xa80,
               kPDecay = 0xad0, kPHold = 0xad4, kPBe4 = 0xbe4, kPTurn = 0xc04;
 constexpr u32 kStStamina = 0xb8, kStCost = 0x118, kStDrain = 0x11c;
@@ -335,6 +338,107 @@ void LogEvent(const FighterState& s, int fighter, u32 tick, int action, u32 even
              fighter, action, s.last_event, s.dash_spd, s.dash_yaw * 57.2958f, s.dash_age);
 }
 
+// H11 probe: what the game holds for every fighter when a switch is asked for (controller source, input class,
+// AI brain component, camera component, action player class and action, position). The switch itself is not done.
+void LogSwitchProbe(int fighter, u32 tick, u32 mask) {
+    if (g_log_lines.load() >= kMaxLogLines) {
+        return;
+    }
+    g_log_lines.fetch_add(1);
+    const u64 battle = Rd<u64>(g_base + kBattleSlot);
+    const u64 table = battle ? Rd<u64>(battle + 0x90) : 0;
+    std::string line;
+    for (int i = 0; i < kMaxFighters && table; ++i) {
+        const u64 fobj = Rd<u64>(table + 8ull * i);
+        const u64 comps = fobj ? Rd<u64>(fobj + 0x18) : 0;
+        if (comps == 0) {
+            continue;
+        }
+        const u64 input = Comp(comps, 1), wrap = Comp(comps, 4), tf = Comp(comps, 0);
+        const u64 P = wrap ? Rd<u64>(wrap + 0x28) : 0;
+        line += fmt::format(" [f{} src {} in_vt {:#x} ai {:#x} cam {:#x} P_vt {:#x} act {} pos ({:.1f},{:.1f},{:.1f}) "
+                            "speed {:.2f}]",
+                            i, input ? Rd<s32>(input + kCtrl + kCtrlSource) : -1, input ? Rd<u64>(input) - g_base : 0,
+                            Comp(comps, 0x10), Comp(comps, 5), P ? Rd<u64>(P) - g_base : 0,
+                            P ? Rd<s32>(P + kPAction) : -1, Rd<float>(tf + kTfPos), Rd<float>(tf + kTfPos + 4),
+                            Rd<float>(tf + kTfPos + 8), Rd<float>(fobj + 0x10));
+    }
+    LOG_INFO(Lib_Pad, "jstars move: leader switch asked: tick {} fighter {} buffered bits {:#x};{}", tick, fighter, mask,
+             line);
+}
+
+// H9 probe: the script phase time (0x26450) is the timer at <script context>+0x10: +0x8 state (1 / 2 running), +0xc
+// elapsed s (0x2f2c50). On a dash start, scan P, the fighter's components and one more pointer level for contexts
+// whose +0x18 is 1 / 2 and +0x1c a small time, and log them; 5 ticks later log the same addresses again (the right
+// one grew by 5/30 s and restarted at the action start). Host-side list: probe only, nothing written to the game.
+struct TimerCand {
+    u64 path_a = 0, path_b = 0, ctx = 0;
+    float t0 = 0;
+};
+std::vector<TimerCand> g_timer_cands;
+u32 g_timer_tick = 0;
+
+bool TimerLike(u64 q, float* t) {
+    if (q < 0x10000 || (q & 7) != 0) {
+        return false;
+    }
+    const u32 st = Rd<u32>(q + 0x18, 0);
+    const float el = Rd<float>(q + 0x1c, -1.0f);
+    if ((st == 1 || st == 2) && el >= 0.0f && el < 5.0f) {
+        *t = el;
+        return true;
+    }
+    return false;
+}
+
+void ProbePhaseTimer(const Fighter& f, u32 tick, bool start) {
+    if (start) {
+        g_timer_cands.clear();
+        g_timer_tick = tick;
+        std::array<u64, 12> roots{f.P};
+        for (u32 k = 0; k < 11; ++k) {
+            roots[k + 1] = Comp(f.comps, k);
+        }
+        // path: root (0 = P, k + 1 = component slot k) << 16 | offset, then the second-level offset
+        for (u32 r = 0; r < roots.size(); ++r) {
+            const u64 root = roots[r];
+            if (root == 0) {
+                continue;
+            }
+            const u32 span = root == f.P ? 0xd00 : 0x400;
+            for (u32 o = 0; o < span && g_timer_cands.size() < 64; o += 8) {
+                const u64 q = Rd<u64>(root + o);
+                float el = 0;
+                if (TimerLike(q, &el)) {
+                    g_timer_cands.push_back({(u64(r) << 16) | o, ~0ull, q, el});
+                }
+                if (q < 0x10000 || (q & 7) != 0) {
+                    continue;
+                }
+                for (u32 o2 = 0; o2 < 0x200 && g_timer_cands.size() < 64; o2 += 8) {
+                    const u64 q2 = Rd<u64>(q + o2);
+                    if (TimerLike(q2, &el)) {
+                        g_timer_cands.push_back({(u64(r) << 16) | o, o2, q2, el});
+                    }
+                }
+            }
+        }
+        LOG_INFO(Lib_Pad, "jstars move: H9 probe: dash start tick {} fighter {}: {} timer-like contexts", tick, f.idx,
+                 g_timer_cands.size());
+        return;
+    }
+    if (g_timer_cands.empty() || tick != g_timer_tick + 5) {
+        return;
+    }
+    std::string line;
+    for (const auto& c : g_timer_cands) {
+        line += fmt::format(" [{:#x}/{:#x} ctx {:#x}: {:.3f} -> {:.3f} st {}]", c.path_a, c.path_b, c.ctx, c.t0,
+                            Rd<float>(c.ctx + 0x1c, -1.0f), Rd<u32>(c.ctx + 0x18, 0));
+    }
+    LOG_INFO(Lib_Pad, "jstars move: H9 probe: +5 ticks:{}", line);
+    g_timer_cands.clear();
+}
+
 // Nesting of the pick (it re-enters itself through 0x51c40); only the battle tick (the game's main thread) runs it.
 int t_depth = 0;
 
@@ -379,6 +483,9 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         in.r1 = Btn(f, kCmdR1);
         in.r2 = Btn(f, kCmdR2);
         in.square = Btn(f, kCmdSquare);
+        in.l2 = Btn(f, kCmdL2);
+        in.pressed_bits = Rd<u32>(f.ctrl + kCtrlPressed);
+        in.rx = Rd<float>(f.ctrl + kCtrlRy - 4);
         in.pos_y = Rd<float>(f.tf + kTfPos + 4);
         in.lx = Rd<float>(f.ctrl + kCtrlLx);
         in.ly = Rd<float>(f.ctrl + kCtrlLx + 4);
@@ -418,6 +525,12 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
             g_request(f.P, u32(out.request), u32(out.request), t.request_prio);
         }
         LogEvent(*s, f.idx, tick, in.action, ev0);
+        if (t.probe_phase_timer) {
+            ProbePhaseTimer(f, tick, false);
+        }
+        if (out.leader_switch) {
+            LogSwitchProbe(f.idx, tick, s->ls_mask);
+        }
     }
     ++t_depth;
     const u64 r = g_pick(arb, a1, a2, a3, a4, a5);
@@ -437,6 +550,9 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         in.stamina = Rd<s32>(f.status + kStStamina);
         const u32 ev0 = s->events;
         const PostOut out = Post(t, *s, in, pre_action);
+        if (t.probe_phase_timer && s->last_event == kEvDashStart && s->last_event_tick == tick) {
+            ProbePhaseTimer(f, tick, true);
+        }
         if (out.set_yaw) {
             SetYaw(f, out.yaw);
         } else if (in.stick_yaw_ok) {
