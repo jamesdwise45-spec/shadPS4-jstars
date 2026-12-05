@@ -229,6 +229,16 @@ struct State {
     std::array<FrameRecord, kRecRing> rec{};
     ArmAgreement agree;
     u64 agree_offs_mark = 0; // agree.offs at the last configuration
+    // per-PC re-join back-off (local only): after each local drain or failed re-join within one agreement the wait
+    // before the next re-join doubles (30, 60, 120, ... frames, capped at kRejoinCap)
+    static constexpr u64 kRejoinCap = 600;
+    u64 rejoin_arms = ~u64{0};  // agree.arms the back-off belongs to
+    u64 rejoin_step = 0;
+    u64 rejoin_not_before = 0;  // netcore frame
+    // armed, prediction still off: waiting for the new session's anchor save (Driver::BeginSession)
+    bool await_anchor = false;
+    u64 armed_at = 0;           // boundary of the configuration
+    bool armed_agreed = false;  // the configuration was the agreed frame (not a re-join)
     u64 rec_missing = 0;     // confirmed frames fed without a record (ring overrun; should stay 0)
 
     // CPU regions: dirty-page hint (write protection through the shared arbiter)
@@ -950,6 +960,23 @@ void LogPositions(Netcore::Frame frame, const Netcore::InputFrame& in) {
     }
 }
 
+// After a local drain or a failed re-join within one agreement: wait 30, 60, 120, ... frames (cap kRejoinCap) before
+// the next re-join; one log line per step. Local only (re-joins are per PC; nothing confirmed changes).
+// Armed, but the anchor save keeps being refused this many boundaries: drain (and back off) instead of waiting on.
+constexpr u64 kAnchorWait = 60;
+
+void RejoinBackoff(State& s, u64 frame, const char* why) {
+    if (s.rejoin_arms != s.agree.arms) {
+        s.rejoin_arms = s.agree.arms;
+        s.rejoin_step = 0;
+    }
+    const u64 wait = std::min<u64>(u64(s.agree.every) << std::min<u64>(s.rejoin_step, 16), State::kRejoinCap);
+    ++s.rejoin_step;
+    s.rejoin_not_before = frame + wait;
+    LOG_INFO(Lib_Pad, "jstars resim: frame {}: {}; this PC re-joins the agreement in {} frames (step {})", frame, why,
+             wait, s.rejoin_step);
+}
+
 // ---- the boundary -------------------------------------------------------------------------------
 
 void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
@@ -957,8 +984,8 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
     FeedAgreement(s);
     if (s.phase != Phase::Lockstep && s.last_run != Netcore::kNoFrame && s.agree.ArmNow(u64(s.last_run) + 1)) {
         // the drain outlasted the lead (fight_clock.h): this PC skips the agreed arm and stays out of resim
-        LOG_WARNING(Lib_Pad, "jstars resim: frame {}: agreed arm frame missed ({}); this PC re-joins at the next try "
-                    "frame", s.last_run + 1, PhaseName(s.phase));
+        LOG_WARNING(Lib_Pad, "jstars resim: frame {}: agreed arm frame missed ({}); this PC re-joins at a later try "
+                    "frame while the agreement is still on", s.last_run + 1, PhaseName(s.phase));
     }
     switch (s.phase) {
     case Phase::Lockstep: {
@@ -969,26 +996,34 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
         }
         const u64 next = u64(s.last_run) + 1; // lockstep: the frame this boundary runs
         const bool agreed = s.agree.ArmNow(next);
-        // Re-join an agreement that is still on (this PC drained on its own, missed or failed the arm frame) at the
-        // next try frame (netcore frame): no more asymmetric than the local drain that caused it.
-        const bool rejoin = !agreed && s.agree.RejoinNow(next);
+        if (s.rejoin_arms != s.agree.arms) {
+            // a new agreement: the back-off starts again
+            s.rejoin_arms = s.agree.arms;
+            s.rejoin_step = 0;
+            s.rejoin_not_before = 0;
+        }
+        // Re-join an agreement that is still on (this PC drained on its own, missed or failed the arm frame) at a
+        // try frame (netcore frame), after this PC's back-off: no more asymmetric than the local drain that caused it.
+        const bool rejoin = !agreed && s.agree.RejoinNow(next) && next >= s.rejoin_not_before;
         if (!agreed && !rejoin) {
             return;
         }
         Rewind::SetFightClockHint(true); // the agreement proved the clock on confirmed frames
         if (Configure(s, f->ctx.rsp)) {
             s.agree_offs_mark = s.agree.offs;
-            Net::GameLink::SetPredictionLimit(window);
+            // Prediction stays off until the new session's anchor save (Driver::BeginSession): nothing can rewind
+            // before it, and a refused first save falls back to it.
+            s.driver->BeginSession();
+            s.await_anchor = true;
+            s.armed_at = s.boundaries;
+            s.armed_agreed = agreed;
             s.phase = Phase::Resim;
-            LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from frame {} ({}; boundary {})", window,
+            LOG_INFO(Lib_Pad, "jstars resim: armed at frame {} ({}; boundary {}); prediction on after the first save",
                      next, agreed ? "agreed" : "re-joined the agreement", s.boundaries);
-            Net::GameLink::TraceNote("phase", fmt::format("prediction on (window {})", window));
         } else {
             Rewind::SetFightClockHint(s.clock.timer_proven);
-            if (agreed) {
-                LOG_WARNING(Lib_Pad, "jstars resim: frame {}: agreed arm frame, but the configuration did not take; "
-                            "this PC re-tries at the next try frame", next);
-            }
+            RejoinBackoff(s, next, agreed ? "the agreed arm frame's configuration did not take"
+                                          : "the re-join's configuration did not take");
         }
         return;
     }
@@ -1000,11 +1035,22 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
         const bool saves_behind = s.driver && s.driver->WantsLockstep();
         std::string why;
         std::string note;
+        if (s.await_anchor && s.driver && s.driver->HasAnchor()) {
+            s.await_anchor = false;
+            Net::GameLink::SetPredictionLimit(window);
+            LOG_INFO(Lib_Pad, "jstars resim: prediction on (window {}) from frame {} ({}; first save at frame {}; "
+                     "boundary {})", window, s.last_run + 1, s.armed_agreed ? "agreed" : "re-joined the agreement",
+                     s.driver->AnchorFrame(), s.boundaries);
+            Net::GameLink::TraceNote("phase", fmt::format("prediction on (window {})", window));
+        }
         if (s.agree.offs != s.agree_offs_mark) {
             why = fmt::format("agreed off at frame {} (confirmed fight clock)", s.agree.off_frame);
         } else if (saves_behind) {
             why = fmt::format("{} saves refused (a game thread busy at the frame boundary)",
                               s.driver->Stats().skipped_saves);
+        } else if (s.await_anchor && s.boundaries - s.armed_at >= kAnchorWait) {
+            why = fmt::format("no first save in {} frames ({} refused: a game thread busy at the frame boundary)",
+                              kAnchorWait, s.driver->Stats().anchor_refused);
         } else if (s.opt.park && MappingsChanged(s.ev_config, Park::Events())) {
             why = "guest mappings changed (" + Park::EventDiff(s.ev_config, Park::Events(), false) + ")";
         } else if (s.clock.SceneChangedSince(s.scene_mark)) {
@@ -1013,7 +1059,9 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             return;
         } else if (!Rewind::RequirementsMet(s.list_text, &note)) {
             why = "fight state gone (" + note + ")";
-        } else if (s.opt.clock_stop != 0 && FightClockStopped(s, s.opt.clock_stop)) {
+        } else if (s.timer_item < 0 && s.opt.clock_stop != 0 && FightClockStopped(s, s.opt.clock_stop)) {
+            // with the timer item the clock stop is the agreement's (confirmed frames only, agree.stop): no local
+            // first-run clock decides it, so an owner flicker on one PC cannot drain it alone (review N1)
             why = ClockText(s);
         }
         if (!why.empty()) {
@@ -1041,6 +1089,11 @@ void PhaseStep(State& s, Snapshot::BoundaryFrame* f) {
             s.side.clear();
             s.driver->ResetSaveFailures();
             s.phase = Phase::Lockstep;
+            s.await_anchor = false;
+            if (s.agree.armed && s.last_run != Netcore::kNoFrame) {
+                // drained on its own while the agreement is still on: re-join after the back-off
+                RejoinBackoff(s, u64(s.last_run) + 1, "drained on this PC while the agreement is on");
+            }
             M0::ResetOutsideLog(); // the next load's stale reads get logged too
             LOG_INFO(Lib_Pad, "jstars resim: boundary {}: every frame confirmed; lockstep", s.boundaries);
             Net::GameLink::TraceNote("phase", "every frame confirmed; lockstep");
@@ -1514,6 +1567,7 @@ void Hook(Snapshot::BoundaryFrame* f, void* user) {
         if (s.timer_item < 0) {
             s.opt.clock_stop = 0;
         }
+        s.agree.stop = s.opt.clock_stop; // part of the compared match settings: equal on both PCs
         if (const char* v = std::getenv("JSTARS_NETPLAY_RESIM_ITEMLOG"); v != nullptr && *v != '\0') {
             const std::string t(v);
             const size_t dash = t.find('-');

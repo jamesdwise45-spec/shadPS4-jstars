@@ -164,17 +164,27 @@ struct Side {
     bool drain = false;            // turn prediction off while the driver asks for lockstep (as resim_link)
     bool drained = false;
     uint64_t lockstep_asks = 0, drains = 0;
+    // re-join (as resim_link after a local drain): at rejoin_at prediction off; once every frame is confirmed a new
+    // snapshot session (Driver::BeginSession); prediction on again only once the driver has its anchor save
+    Frame rejoin_at = -1;
+    int rj = 0;                    // 0 before, 1 draining, 2 waiting for the anchor, 3 predicting again
+    Frame rj_begin = -1, rj_on = -1;
+    uint64_t rj_reruns_waiting = 0; // re-runs while waiting for the anchor (must stay 0: prediction is off)
 
     Side(int i, uint64_t seed) : index(i), pad(seed) {
         regions.Add("world", game.w, sizeof(World));
         regions.Exclude(0, offsetof(World, presented), 8);
         regions.Add("bulk", game.bulk, kBulk);
         CHECK(regions.Finalize() == Snapshot::Status::Ok, "side %d: region list rejected", i);
+        CHECK(snap.Configure(regions, SideConfig()) == Snapshot::Status::Ok, "side %d: snapshot configure", i);
+    }
+
+    static Snapshot::SessionConfig SideConfig() {
         Snapshot::SessionConfig sc;
         sc.engine.threads = 1;
         sc.engine.chunk_size = 256;
         sc.engine.max_frames = kWindow + 4 + 8;
-        CHECK(snap.Configure(regions, sc) == Snapshot::Status::Ok, "side %d: snapshot configure", i);
+        return sc;
     }
 
     Input8 Pad() {
@@ -226,6 +236,26 @@ struct Side {
                 loop->SetPredictionLimit(kWindow);
                 drained = false;
             }
+        }
+        if (rejoin_at >= 0) {
+            const Netcore::Session* ss = loop->GetSession();
+            if (rj == 0 && gf >= rejoin_at) {
+                rj = 1;
+                loop->SetPredictionLimit(0);
+            } else if (rj == 1 && ss != nullptr && ss->ConfirmedFrame() != Netcore::kFrameMax &&
+                       ss->ConfirmedFrame() + 1 >= ss->CurrentFrame() && !ss->CorrectionPending() && drv->Idle()) {
+                CHECK(snap.Configure(regions, SideConfig()) == Snapshot::Status::Ok, "side %d: re-configure", index);
+                drv->BeginSession();
+                rj = 2;
+                rj_begin = gf;
+            } else if (rj == 2 && drv->HasAnchor()) {
+                loop->SetPredictionLimit(kWindow);
+                rj = 3;
+                rj_on = gf;
+            }
+        }
+        if (r.kind == Resim::Driver::Kind::Run && rj == 2 && r.resim) {
+            ++rj_reruns_waiting;
         }
         if (r.kind != Resim::Driver::Kind::Run) {
             if (Resim::InResim())
@@ -279,6 +309,7 @@ struct Run {
     Frame corrupt_at = -1;       // side 1
     Frame refuse_from = -1, refuse_to = -1; // side 1: saves refused on these frames
     bool drain = false;          // side 1
+    Frame rejoin_at = -1;        // side 1: drain, new snapshot session, re-join (S1)
     bool state_hash = false;     // checksums from a state hash (no checkpoint save), as in the emulator
 };
 
@@ -318,6 +349,7 @@ Outcome Play(const Run& cfg) {
     o.s[1]->refuse_from = cfg.refuse_from;
     o.s[1]->refuse_to = cfg.refuse_to;
     o.s[1]->drain = cfg.drain;
+    o.s[1]->rejoin_at = cfg.rejoin_at;
     for (int i = 0; i < 2; ++i) {
         Side& s = *o.s[i];
         s.snap.SetWakesInFlight(&Busy);
@@ -582,6 +614,40 @@ void SkippedSaves(const char* name, Frame from, Frame to, bool drain) {
                 (unsigned long long)b.drains);
 }
 
+// S1 (review of c6ef831): a re-join after a drain starts a new snapshot session. The old session's checkpoints are
+// gone; saves are refused right then (the busy thread that caused the drain). The driver's anchor save is retried
+// until it goes through, prediction stays off until then (no re-run while waiting), and no Load can end the match
+// with FrameNotSaved. Then prediction resumes and both PCs still agree on every frame.
+void RejoinRefusedFirstSave() {
+    Run r;
+    r.name = "rejoin_refused_first_save";
+    r.link = Link(130, 36, 0.02);
+    r.seed = 23;
+    r.frames = 1500;
+    r.rejoin_at = 500;
+    r.refuse_from = 500; // covers the drain, the new session and its first anchor attempts
+    r.refuse_to = 560;
+    r.state_hash = true;
+    Match(r);
+    const Outcome o = Play(r);
+    const Side& b = *o.s[1];
+    const auto& st = b.drv->Stats();
+    CHECK(o.finished && !b.drv->Ended(), "rejoin: ended: '%s'", b.drv->EndText().c_str());
+    CHECK(b.rj == 3, "rejoin: prediction never came back (state %d)", b.rj);
+    CHECK(st.anchor_refused > 0, "rejoin: no anchor save was refused (begin %d)", b.rj_begin);
+    CHECK(st.anchors == 1 && b.drv->AnchorFrame() >= r.refuse_to, "rejoin: anchor %d (anchors %llu)",
+          b.drv->AnchorFrame(), (unsigned long long)st.anchors);
+    CHECK(b.rj_on >= b.drv->AnchorFrame(), "rejoin: prediction on at %d before the anchor %d", b.rj_on,
+          b.drv->AnchorFrame());
+    CHECK(b.rj_reruns_waiting == 0, "rejoin: %llu re-runs while waiting for the anchor",
+          (unsigned long long)b.rj_reruns_waiting);
+    CHECK(st.rewinds > 0, "rejoin: no rewind after prediction came back");
+    std::printf("  rejoin_refused_first_save: session %d, %llu anchor saves refused, anchor at %d, prediction on at %d, "
+                "%llu rewinds\n",
+                b.rj_begin, (unsigned long long)st.anchor_refused, b.drv->AnchorFrame(), b.rj_on,
+                (unsigned long long)st.rewinds);
+}
+
 // A save with a wake-up in flight waits at most the wake budget (2 ms), not the park timeout: a woken job that does
 // not get back to a wait in time costs the frame its checkpoint (skipped by the driver), never a 50 ms stall. The
 // first save of a session (nothing to fall back to) still waits up to the park timeout. A wake-up that clears within
@@ -750,6 +816,7 @@ int main(int argc, char** argv) {
     SkippedSaves("skip_saves_40", 400, 440, false);
     SkippedSaves("skip_saves_40_drain", 600, 640, true);
     SavesKeepFailing();
+    RejoinRefusedFirstSave();
     SaveBudget();
     return Check::Finish("resim_test");
 }

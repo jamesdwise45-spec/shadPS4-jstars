@@ -154,7 +154,10 @@ struct ArmAgreement {
             held_owner = r.owner;
             held_timer = r.timer;
         } else if (armed && ++dead < kOffFrames) {
-            // one confirmed frame without the owner: held (the timer reads still for it)
+            // one confirmed frame without the owner: held (the timer reads still for it). `dead` counts only while
+            // armed: a pending arm (arm_at set, not armed yet) is not turned off by owner gone (unchanged). A miss
+            // on one PC only means the records already differ (it would show as a checksum difference); then a
+            // one-frame longer timer_still on that PC could reach `stop` a frame early there (review N1).
             r.owner = held_owner;
             r.timer = held_timer;
             live = true;

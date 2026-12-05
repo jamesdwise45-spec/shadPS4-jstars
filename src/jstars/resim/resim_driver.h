@@ -27,6 +27,12 @@
 // both PCs: the game ends up in the same state either way). WantsLockstep() asks the caller to turn prediction off
 // while the frames since the last good save exceed the drain limit; only when saves keep failing for
 // SetSaveFailLimit() first-run frames (2 s) does the match end.
+//
+// Every (re)configuration of the snapshot session starts with BeginSession(): the previous session's checkpoints are
+// forgotten (they are not in the new ring) and the driver takes an anchor save of the frame the guest is at, at the
+// next boundary (repeated at later boundaries while it is refused). The caller keeps prediction off until
+// HasAnchor(): every frame up to the anchor ran with confirmed inputs, so nothing can rewind past it, and a refused
+// first netcore save then falls back to the anchor instead of ending the match (FrameNotSaved).
 #pragma once
 
 #include <array>
@@ -108,6 +114,8 @@ struct DriverStats {
     uint64_t replayed_frames = 0; // frames re-run for them before the requested frame (not netcore re-runs)
     uint64_t checksums = 0;
     uint64_t waits = 0;          // Boundary() returned Wait or Handshaking
+    uint64_t anchors = 0;        // anchor saves taken (BeginSession)
+    uint64_t anchor_refused = 0; // anchor saves refused (tried again at the next boundary)
     int max_rewind_depth = 0;    // frames between the guest frame and the Load target
 };
 
@@ -150,6 +158,13 @@ public:
     bool SavesFailing() const { return fail_since_ != UINT64_MAX; }
     /// Back in lockstep with every frame confirmed (no rewind can need a checkpoint): forget the refused saves.
     void ResetSaveFailures() { fail_since_ = UINT64_MAX; }
+    /// A new snapshot session (Session::Configure emptied the ring): forget the old session's checkpoints and take an
+    /// anchor save at the next boundary. Call only with prediction off and every frame confirmed (header).
+    void BeginSession();
+    /// The current session has a checkpoint to fall back to: prediction may go on.
+    bool HasAnchor() const { return last_good_ != Netcore::kNoFrame && !anchor_wanted_; }
+    /// The frame of the anchor save (kNoFrame before it).
+    Netcore::Frame AnchorFrame() const { return anchor_frame_; }
 
     /// Ends the match from outside (e.g. the hook found the FP control word changed). Idempotent.
     void Fail(const std::string& reason);
@@ -212,6 +227,9 @@ private:
     std::deque<std::pair<Netcore::Frame, Netcore::InputFrame>> ran_; // inputs each frame last ran with
     std::deque<std::pair<Netcore::Frame, uint64_t>> saved_rsp_;              // boundary rsp of every saved frame
     uint32_t region_count_ = 0;
+    bool anchor_wanted_ = false;                       // BeginSession: the anchor save is still to take
+    Netcore::Frame anchor_tried_ = Netcore::kNoFrame;  // the boundary it was last tried at (once per boundary)
+    Netcore::Frame anchor_frame_ = Netcore::kNoFrame;
     DriverStats stats_;
     std::function<bool(std::vector<uint64_t>&)> state_hash_;
     std::vector<uint64_t> hash_scratch_;

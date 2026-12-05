@@ -101,6 +101,17 @@ Driver::Driver(Snapshot::Session& snapshot, RequestSource& source) : snap_(snaps
     ckpt_.fill(kNoFrame);
 }
 
+void Driver::BeginSession() {
+    slots_.fill(kNoFrame);
+    ckpt_.fill(kNoFrame);
+    last_good_ = kNoFrame;
+    fail_since_ = UINT64_MAX;
+    saved_rsp_.clear();
+    anchor_wanted_ = true;
+    anchor_tried_ = kNoFrame;
+    anchor_frame_ = kNoFrame;
+}
+
 std::string Driver::RefusalText(Status s) {
     const char* why = "the saved game state was not set up correctly";
     switch (s) {
@@ -257,8 +268,9 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
             fail_since_ = UINT64_MAX;
             last_good_ = q.frame;
             ckpt_[size_t(q.slot)] = q.frame;
-        } else if (SoftSaveRefusal(st) && last_good_ != kNoFrame) {
+        } else if (SoftSaveRefusal(st) && (last_good_ != kNoFrame || anchor_wanted_)) {
             // No checkpoint for this frame: the slot falls back to the newest one (header). The game is unchanged.
+            // Before the anchor (BeginSession) prediction is off, so nothing can load this slot.
             ++stats_.skipped_saves;
             if (fail_since_ == UINT64_MAX) {
                 fail_since_ = first_runs_;
@@ -420,6 +432,21 @@ Driver::Result Driver::Boundary(Snapshot::BoundaryFrame* f, const Netcore::Input
         ++stats_.boundaries;
     }
     SetInResim(false); // no frame runs while the guest is held here
+    if (anchor_wanted_ && guest_ != kNoFrame && queue_.empty() && anchor_tried_ != guest_) {
+        // BeginSession: the new session's first checkpoint, at a frame every input of which is confirmed.
+        anchor_tried_ = guest_;
+        const Status st = DoSave(f, guest_, nullptr, nullptr, nullptr);
+        if (st == Status::Ok) {
+            anchor_wanted_ = false;
+            last_good_ = guest_;
+            anchor_frame_ = guest_;
+            ++stats_.anchors;
+        } else if (SoftSaveRefusal(st)) {
+            ++stats_.anchor_refused; // the game runs on unchanged; tried again at the next boundary
+        } else {
+            return Stop(RefusalText(st));
+        }
+    }
     for (int round = 0; round < 8; ++round) {
         while (!queue_.empty()) {
             const Request q = queue_.front();

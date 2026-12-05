@@ -181,6 +181,21 @@ struct Copy {
     enum { Lockstep, Resim, Draining } phase = Lockstep;
     uint64_t drain_until = 0, offs_mark = 0, missed = 0;
     std::vector<uint64_t> local_drains; // frames where this PC drains for a reason of its own (refused saves, mappings)
+    bool drain_always = false;          // drains on its own at every boundary in resim (a persistent local cause)
+    // per-PC re-join back-off, as resim_link (RejoinBackoff): 30, 60, 120, ... frames, capped at 600
+    uint64_t rejoin_arms = ~uint64_t{0}, rejoin_step = 0, rejoin_not_before = 0, backoff_logs = 0;
+    std::vector<uint64_t> waits;
+    void Backoff(uint64_t f) {
+        if (rejoin_arms != agree.arms) {
+            rejoin_arms = agree.arms;
+            rejoin_step = 0;
+        }
+        const uint64_t wait = std::min<uint64_t>(agree.every << std::min<uint64_t>(rejoin_step, 16), 600);
+        ++rejoin_step;
+        rejoin_not_before = f + wait;
+        waits.push_back(wait);
+        ++backoff_logs;
+    }
     std::vector<uint64_t> configures;
     std::vector<std::string> events;
 
@@ -198,7 +213,8 @@ struct Copy {
                 agree.note_no_clock = false;
             }
         }
-        const bool local = std::find(local_drains.begin(), local_drains.end(), f) != local_drains.end();
+        const bool local =
+            drain_always || std::find(local_drains.begin(), local_drains.end(), f) != local_drains.end();
         if (phase == Resim && (agree.offs != offs_mark || local)) {
             phase = Draining;
             drain_until = f + drain_lag;
@@ -206,11 +222,19 @@ struct Copy {
         }
         if (phase == Draining && f >= drain_until) {
             phase = Lockstep;
+            if (agree.armed) {
+                Backoff(f);
+            }
         }
         if (phase != Lockstep && agree.ArmNow(f)) {
             ++missed;
         }
-        if (phase == Lockstep && (agree.ArmNow(f) || agree.RejoinNow(f))) {
+        if (rejoin_arms != agree.arms) {
+            rejoin_arms = agree.arms;
+            rejoin_step = 0;
+            rejoin_not_before = 0;
+        }
+        if (phase == Lockstep && (agree.ArmNow(f) || (agree.RejoinNow(f) && f >= rejoin_not_before))) {
             phase = Resim;
             offs_mark = agree.offs;
             configures.push_back(f);
@@ -345,7 +369,10 @@ static void TestLocalDrainRejoins() {
     for (size_t i = 1; i < p.b.configures.size(); ++i) {
         CHECK(p.b.configures[i] % 30 == 0);
         CHECK(p.b.configures[i] > p.b.local_drains[i - 1] + p.b.drain_lag);
-        CHECK(p.b.configures[i] <= p.b.local_drains[i - 1] + p.b.drain_lag + 30);
+        // back-off within one agreement: 30 frames, then 60; then the next try frame
+        const uint64_t wait = uint64_t(30) << (i - 1);
+        CHECK(p.b.configures[i] >= p.b.local_drains[i - 1] + p.b.drain_lag + wait);
+        CHECK(p.b.configures[i] <= p.b.local_drains[i - 1] + p.b.drain_lag + wait + 30);
     }
     CHECK(p.a.phase == Copy::Resim && p.b.phase == Copy::Resim);
     // the agreed off still ends both
@@ -366,8 +393,28 @@ static void TestMissedArmRejoins() {
     p.Frame(H(2999), H(1), 2, 0);                                                    // straight into fight 2's scene
     for (int i = 0; i < 1000; ++i) p.Frame(H(9000 + i), H(7000 + i), kBattle, t2);
     CHECK(p.a.configures.size() == 2 && p.b.configures.size() == 2);
-    CHECK(p.b.missed <= 1);
-    CHECK(p.b.configures[1] >= p.a.configures[1] && p.b.configures[1] % 30 == 0);
+    CHECK(p.b.missed == 1); // the missed-arm path ran
+    CHECK(p.b.configures[1] > p.a.configures[1] && p.b.configures[1] % 30 == 0);
+}
+
+// S2 (review of c6ef831): a PC with a persistent local cause (it drains at once every time it re-joins) backs off
+// 30, 60, 120, ... frames, capped at 600; its re-joins and back-off log lines stay bounded; the other PC is untouched.
+static void TestRejoinLoopBacksOff() {
+    Pair p(2, 3, 9, 5);
+    const uint64_t kBattle = 0x5'007d0000ull, t = 0x20f4fd430ull;
+    for (int i = 0; i < 300; ++i) p.Frame(H(1000), H(i), kBattle, t);
+    p.b.drain_always = true;
+    for (int i = 0; i < 9000; ++i) p.Frame(H(2000 + i), H(5000 + i), kBattle, t); // a 5-minute round
+    CHECK(p.a.configures.size() == 1 && p.a.phase == Copy::Resim);
+    CHECK(!p.b.waits.empty());
+    for (size_t i = 1; i < p.b.waits.size(); ++i) {
+        CHECK(p.b.waits[i] >= p.b.waits[i - 1] && p.b.waits[i] <= 600);
+    }
+    CHECK(p.b.waits.back() == 600);
+    // 30+60+120+240+480 = 930 frames, then one try per ~600: about 5 + 8100/600 < 25 re-joins in 9000 frames
+    CHECK(p.b.configures.size() < 25 && p.b.backoff_logs < 25);
+    std::printf("  rejoin loop: %zu re-joins, %llu back-off lines, last wait %llu frames\n", p.b.configures.size(),
+                (unsigned long long)p.b.backoff_logs, (unsigned long long)p.b.waits.back());
 }
 
 // Owner gone for one confirmed frame (a racy read during a load): held, no agreed off; two frames: off.
@@ -438,6 +485,7 @@ int main() {
     TestPeersArmAlike();
     TestLocalDrainRejoins();
     TestMissedArmRejoins();
+    TestRejoinLoopBacksOff();
     TestOwnerGoneDebounce();
     TestOwnerSwitch();
     TestExplore();
