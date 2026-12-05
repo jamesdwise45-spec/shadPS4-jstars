@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
+
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -254,6 +257,21 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
         return false;
     }
 
+    // From upstream PR #5583 (open): a pipeline's descriptor set layout sizes dynamic mip arrays
+    // from the image descriptors of the shader info. A cached info holds only the descriptors of
+    // the session that wrote it, so the layout can disagree with what the draw later binds
+    // (device loss on a warm cache). Leave such pipelines to be compiled at first use.
+    const bool dynamic_mip_images =
+        std::ranges::any_of(program->info.images, [](const Shader::ImageResource& image) {
+            return image.mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex;
+        });
+    if (dynamic_mip_images) {
+        LOG_INFO(Render_Vulkan,
+                 "Not preloading {:#x}: its descriptor layout depends on runtime image descriptors",
+                 program->info.pgm_hash);
+        return false;
+    }
+
     std::vector<u32> spv{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
                                        fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
@@ -342,6 +360,7 @@ void PipelineCache::WarmUp() {
                                            std::move(profile_data));
         return;
     }
+    const auto warm_start = std::chrono::steady_clock::now();
     u32 num_pipelines{};
     u32 num_total_pipelines{};
 
@@ -373,7 +392,10 @@ void PipelineCache::WarmUp() {
             }
         });
 
-    LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
+    const auto warm_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - warm_start)
+                             .count();
+    LOG_INFO(Render, "Preloaded {} pipelines in {} ms", num_pipelines, warm_ms);
     if (num_total_pipelines > num_pipelines) {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     num_total_pipelines - num_pipelines);
