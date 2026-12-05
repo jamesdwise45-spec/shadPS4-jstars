@@ -17,7 +17,7 @@ const char* OnOff(bool on) {
 
 bool IsToggle(RowId id) {
     return id == RowId::Online || id == RowId::Enhanced || id == RowId::RecordPerf ||
-           id == RowId::Fullscreen || id == RowId::HostAddress;
+           id == RowId::Display || id == RowId::Resolution || id == RowId::HostAddress;
 }
 
 constexpr size_t kMaxCode = 340; // format 2 with 8 IPv6 addresses: 265 symbols + dashes
@@ -30,7 +30,7 @@ std::string PortText() {
 } // namespace
 
 Model::Model(const Settings& settings, const ModelConfig& config)
-    : s_(settings), c_(config), fullscreen_(config.fullscreen) {
+    : s_(settings), c_(config), display_(config.display) {
     // online is always on in a build that has it (owner 2026-12-04: no switch anywhere; it lives only in the game, and
     // nothing contacts a server until the player opens the in-game lobby); setup-check builds (tb0) have none
     s_.online = c_.online_available;
@@ -46,7 +46,7 @@ std::vector<RowId> Model::Rows() const {
         // off there). No online row here; the Host / Join pages stay for tests and command-line paths (OpenHostJoin).
         return {RowId::Play, RowId::Enhanced, RowId::GameFolder, RowId::OpenSettings, RowId::Bundle, RowId::Quit};
     case Page::Settings:
-        return {RowId::RecordPerf, RowId::Fullscreen, RowId::RebuildArt, RowId::CheckPc,
+        return {RowId::RecordPerf, RowId::Display, RowId::Resolution, RowId::RebuildArt, RowId::CheckPc,
                 RowId::Back};
     case Page::Host:
         if (c_.ladder) {
@@ -428,8 +428,22 @@ Action Model::Activate(RowId id, int dir) {
     case RowId::RecordPerf:
         s_.record_perf = !s_.record_perf;
         return Action::SaveSettings;
-    case RowId::Fullscreen:
-        return Action::ToggleFullscreen;
+    case RowId::Display:
+        Display::SetMode(display_, Display::NextMode(Display::ModeOf(display_), dir));
+        return Action::SaveDisplay;
+    case RowId::Resolution: {
+        if (Display::ModeOf(display_) == Display::Mode::Borderless) {
+            return Action::None; // the screen's own size
+        }
+        const Display::Size now{display_.width, display_.height};
+        const Display::Size next = Display::NextSize(c_.screen, now, dir);
+        if (next == now) {
+            return Action::None;
+        }
+        display_.width = next.w;
+        display_.height = next.h;
+        return Action::SaveDisplay;
+    }
     case RowId::RebuildArt:
         return dir == 0 ? Action::RebuildArt : Action::None;
     case RowId::Back:
@@ -1036,7 +1050,7 @@ View Model::BuildView() const {
             break;
         case RowId::OpenSettings:
             r.label = "Settings";
-            r.desc = "Frame timing, full screen, the menu art and a check of this PC.";
+            r.desc = "Frame timing, display, resolution, the menu art and a check of this PC.";
             break;
         case RowId::Bundle:
             r.label = "Make a support bundle";
@@ -1055,11 +1069,25 @@ View Model::BuildView() const {
             r.value = OnOff(s_.record_perf);
             r.desc = "Keeps one line per frame for bug reports.";
             break;
-        case RowId::Fullscreen:
-            r.label = "Full screen";
-            r.value = OnOff(fullscreen_);
-            r.desc = "The game and this screen fill the whole screen.";
+        case RowId::Display:
+            r.label = "Display";
+            r.value = Display::ModeName(Display::ModeOf(display_));
+            r.desc = "Windowed, full screen, or borderless full screen (fills the screen, quick to switch apps).";
             break;
+        case RowId::Resolution: {
+            const Display::Mode dm = Display::ModeOf(display_);
+            r.label = "Resolution";
+            r.value = Display::SizeText(Display::ShownSize(display_, c_.screen), c_.screen);
+            if (dm == Display::Mode::Borderless) {
+                r.enabled = false; // greyed; still focusable so the reason shows
+                r.toggle = false;
+                r.desc = "Borderless full screen always uses your screen's size.";
+            } else {
+                r.desc = dm == Display::Mode::Fullscreen ? "The screen resolution while the game runs."
+                                                         : "The size of the game window.";
+            }
+            break;
+        }
         case RowId::RebuildArt:
             r.label = "Rebuild the menu art";
             r.desc = "Makes the menu art again from your game copy (about a minute).";

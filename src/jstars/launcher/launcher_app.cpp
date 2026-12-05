@@ -684,7 +684,7 @@ private:
     void OnGameExit(int code);
     void StartBundle();
     void RebuildArt();
-    void ToggleFullscreen();
+    void SaveDisplay();
     void OpenPads();
     void ClosePads();
     static void SDLCALL OnPicked(void* userdata, const char* const* files, int filter);
@@ -804,7 +804,8 @@ void App::LoadState(const char* argv0) {
         folder_gone = true;
     }
     ModelConfig c;
-    c.fullscreen = EmulatorSettings.IsFullScreen();
+    c.display = Display::Config{EmulatorSettings.IsFullScreen(), EmulatorSettings.GetFullScreenMode(),
+                                EmulatorSettings.GetWindowWidth(), EmulatorSettings.GetWindowHeight()};
     std::string flavor = "dev";
     c.build_label = "dev";
     if (const auto b = ReadText(root_ / "BUILD.json")) {
@@ -1073,8 +1074,8 @@ void App::Handle(Action a) {
     case Action::RebuildArt:
         RebuildArt();
         break;
-    case Action::ToggleFullscreen:
-        ToggleFullscreen();
+    case Action::SaveDisplay:
+        SaveDisplay();
         break;
     case Action::Quit:
         quit_ = true;
@@ -1226,12 +1227,30 @@ void App::Save() {
     }
 }
 
-void App::ToggleFullscreen() {
-    const bool on = !EmulatorSettings.IsFullScreen();
-    EmulatorSettings.SetFullScreen(on);
-    EmulatorSettings.Save();
-    SDL_SetWindowFullscreen(window_, on);
-    model_->SetFullscreen(on);
+// The emulator's own window settings (the game, a second process, reads them when it starts). Only what changed is
+// written; this window follows full screen on / off (always the borderless kind: no resolution switch here).
+void App::SaveDisplay() {
+    const Display::Config& d = model_->GetDisplay();
+    bool changed = false;
+    if (EmulatorSettings.IsFullScreen() != d.full_screen) {
+        EmulatorSettings.SetFullScreen(d.full_screen);
+        changed = true;
+    }
+    if (EmulatorSettings.GetFullScreenMode() != d.full_screen_mode) {
+        EmulatorSettings.SetFullScreenMode(d.full_screen_mode);
+        changed = true;
+    }
+    if (EmulatorSettings.GetWindowWidth() != d.width || EmulatorSettings.GetWindowHeight() != d.height) {
+        EmulatorSettings.SetWindowWidth(d.width);
+        EmulatorSettings.SetWindowHeight(d.height);
+        changed = true;
+    }
+    if (changed) {
+        EmulatorSettings.Save();
+    }
+    if (window_ != nullptr) {
+        SDL_SetWindowFullscreen(window_, d.full_screen);
+    }
 }
 
 void App::ShowPicker() {
@@ -2200,6 +2219,10 @@ int App::Run(const char* argv0, bool lobby) {
     }
     SDL_SetRenderVSync(renderer_, 1);
     SDL_SetWindowMinimumSize(window_, 960, 540); // the main page's smallest layout (launcher_art_test)
+    // the game's window opens on the primary screen: its desktop size bounds the Resolution row
+    if (const SDL_DisplayMode* dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay()); dm != nullptr) {
+        model_->SetScreen(Display::Size{static_cast<std::uint32_t>(dm->w), static_cast<std::uint32_t>(dm->h)});
+    }
     g_renderer = renderer_;
     OpenPads();
 

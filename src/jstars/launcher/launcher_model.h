@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "jstars/launcher/display_settings.h"
 #include "jstars/launcher/game_check.h"
 #include "jstars/launcher/launcher_session.h"
 #include "jstars/launcher/launcher_settings.h"
@@ -19,7 +20,7 @@
 //
 // Pages: Welcome (first run: choose the game folder), Main (Play, Host a match, Join a match,
 // Online, Enhanced mode, Game folder, Settings, Make a support bundle, Quit), Settings (frame
-// timing, full screen, rebuild the menu art, Check this PC, Back), Host (address, port, Start
+// timing, display, resolution, rebuild the menu art, Check this PC, Back), Host (address, port, Start
 // hosting), Join (join code, Paste, Connect), Hosting / Joining (the game is starting: the join
 // code, Copy, Go to the game, Stop), Doctor (Check this PC: game files, graphics, network port).
 // Dialogs: turn online on, game folder problems, notes, the game closed unexpectedly, bundle saved
@@ -38,7 +39,7 @@ enum class Action : std::uint8_t {
     SaveSettings,     // write Settings() to launcher.json (and online to the emulator config)
     MakeBundle,       // run the support bundle tool, then call BundleMade
     RebuildArt,       // delete the menu art and start again
-    ToggleFullscreen, // flip the window's full screen setting, then call SetFullscreen
+    SaveDisplay,      // write GetDisplay() to the emulator config (the game reads it when it starts); match this window
     Quit,
     HostStart,        // start the game as host on HostIp(), then call NetplayStarted
     JoinStart,        // start the game as joiner with JoinCode(), then call NetplayStarted
@@ -68,7 +69,8 @@ enum class RowId : std::uint8_t {
     Quit,
     ChooseFolder,
     RecordPerf,
-    Fullscreen,
+    Display,    // Windowed / Full screen / Borderless full screen
+    Resolution, // the game's window size, or its full screen resolution
     RebuildArt,
     Back,
     HostMatch,
@@ -154,7 +156,8 @@ struct View {
 
 struct ModelConfig {
     bool online_available = true; // false in setup-check builds (tb0)
-    bool fullscreen = false;
+    Display::Config display; // the emulator's window settings as they are now
+    Display::Size screen;    // this PC's screen size (0 x 0 = unknown)
     std::string build_label;        // e.g. "tb1-1a2b3c4"
     CodeCheck check_code = nullptr; // null: any non-empty code is taken
     // The connection ladder (net/traversal): the game finds the path itself, so the Host page has no address row and
@@ -193,8 +196,13 @@ public:
     const std::string& BundlePath() const {
         return bundle_path_;
     }
-    void SetFullscreen(bool on) {
-        fullscreen_ = on;
+    /// The screen size, known once the window system is up (0 x 0 = unknown: every size is offered).
+    void SetScreen(Display::Size screen) {
+        c_.screen = screen;
+    }
+    /// The display settings as the player left them (Action::SaveDisplay writes them).
+    const Display::Config& GetDisplay() const {
+        return display_;
     }
     /// The menu art folder was built (kept in launcher.json for the console launcher).
     void SetArtBuilt(bool built) {
@@ -296,7 +304,7 @@ private:
     Page page_ = Page::Welcome;
     int focus_ = 0;
     int main_focus_ = 0; // where Main's focus was before another page
-    bool fullscreen_ = false;
+    Display::Config display_;
     std::string busy_;
     std::string notice_;
     std::string bundle_path_;

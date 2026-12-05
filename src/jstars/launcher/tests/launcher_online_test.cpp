@@ -442,7 +442,7 @@ int main(int argc, char** argv) {
 
     // ---- offer only: no Host / Join in a setup-check build; mouse ----------------------------------
     {
-        Model t0(Ready(), ModelConfig{false, false, "tb0-x", &JoinCheck});
+        Model t0(Ready(), ModelConfig{false, {}, {}, "tb0-x", &JoinCheck});
         const View v = t0.BuildView();
         CHECK(RowIndex(v, RowId::HostMatch) < 0 && RowIndex(v, RowId::JoinMatch) < 0, "tb0: no Host / Join");
         Settings none;
@@ -461,9 +461,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 3; ++i) m.Feed(Input::Down); // past Mode, Game folder
         CHECK(Focused(m.BuildView()) == RowId::OpenSettings, "settings row");
         m.Feed(Input::Confirm);
-        m.Feed(Input::Down);
-        m.Feed(Input::Down);
-        m.Feed(Input::Down);
+        for (int i = 0; i < 4; ++i) m.Feed(Input::Down); // past Display, Resolution, Rebuild the menu art
         CHECK(Focused(m.BuildView()) == RowId::CheckPc, "check row");
         CHECK(m.Feed(Input::Confirm) == Action::RunDoctor && m.GetPage() == Page::Doctor, "runs the checks");
         View v = m.BuildView();
