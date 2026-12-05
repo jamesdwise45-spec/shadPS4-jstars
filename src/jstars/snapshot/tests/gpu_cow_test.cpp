@@ -344,6 +344,75 @@ void EpochsOnMemory() {
     arb.SetAllowed(ProtectionArbiter::Gpu, g_lo, size, kAccessReadWrite);
     VirtualFree(mem, 0, MEM_RELEASE);
 }
+
+// A page the GPU thread writes first in a frame (a label), then the game (a list link): the rewind
+// keeps the GPU's bytes and puts the game's back. Before, the whole page was kept, so the game's
+// writes of the undone frame stayed next to restored pages (a torn intrusive list, a main thread
+// walking a cycle: the 01:41 pair hang at eboot+0x527cdd).
+void GpuFirstThenGame() {
+    constexpr size_t P = 4096;
+    const size_t size = 4 * P;
+    u8* mem = static_cast<u8*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    for (size_t i = 0; i < size; ++i) {
+        mem[i] = u8(i * 7 + 1);
+    }
+    GuestArbiter arb(&RealOs, 48);
+    g_arb = &arb;
+    g_lo = g_hi = 0; // no fake GPU page manager here
+    CowJournal journal(arb, 1 << 20);
+    void* veh = AddVectoredExceptionHandler(1, Veh);
+    g_journal = &journal;
+    const std::vector<u8> at1(mem, mem + size);
+    journal.ArmEpochs({{reinterpret_cast<uintptr_t>(mem), reinterpret_cast<uintptr_t>(mem) + size}}, 1);
+    auto gpu_write = [&](size_t off, u64 v) {
+        tl_gpu_thread = true;
+        std::atomic_signal_fence(std::memory_order_seq_cst); // the fault handler reads the flag
+        std::memcpy(mem + off, &v, 8);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        tl_gpu_thread = false;
+        journal.OnOtherWritesDone(); // the packet ends
+    };
+    auto game_write = [&](size_t off, u64 v) { std::memcpy(mem + off, &v, 8); };
+    // frame 1: GPU label on page 0, then the game relinks a node on page 0 and writes page 1
+    gpu_write(0x10, 0x1111111111111111ull);
+    game_write(0x200, 0xaaaaaaaaaaaaaaaaull);
+    game_write(P + 0x40, 0xbbbbbbbbbbbbbbbbull);
+    journal.NewEpoch(2);
+    // frame 2: a second GPU label on page 0, then two game writes there; on page 2 the game first,
+    // then the GPU (the page is writable after the game's fault: counted as the game's, put back)
+    gpu_write(0x18, 0x2222222222222222ull);
+    game_write(0x208, 0xddddddddddddddddull);
+    game_write(0x300, 0xccccccccccccccccull);
+    game_write(2 * P + 0x300, 0xeeeeeeeeeeeeeeeeull);
+    gpu_write(2 * P + 0x20, 0x3333333333333333ull);
+    CowJournal::RestoreResult rr;
+    CHECK(journal.RestoreToEpoch(1, false, &rr));
+    u64 v = 0;
+    std::memcpy(&v, mem + 0x10, 8);
+    CHECK(v == 0x1111111111111111ull); // GPU label of frame 1 kept
+    std::memcpy(&v, mem + 0x18, 8);
+    CHECK(v == 0x2222222222222222ull); // GPU label of frame 2 kept
+    CHECK(std::memcmp(mem + 0x200, at1.data() + 0x200, 16) == 0); // the game's links put back
+    CHECK(std::memcmp(mem + 0x300, at1.data() + 0x300, 8) == 0);
+    CHECK(std::memcmp(mem + P, at1.data() + P, P) == 0);
+    CHECK(std::memcmp(mem + 2 * P, at1.data() + 2 * P, P) == 0); // page 2: game first, whole page back
+    // every other byte of page 0 is frame 1's
+    size_t other_bytes = 0;
+    for (size_t x = 0; x < P; ++x) {
+        if ((x < 0x10 || x >= 0x20) && mem[x] != at1[x]) {
+            ++other_bytes;
+        }
+    }
+    CHECK(other_bytes == 0);
+    CHECK(rr.skipped_other == 1);
+    std::printf("  gpu-first page: %llu pages restored, %llu with GPU bytes kept\n",
+                (unsigned long long)rr.restored, (unsigned long long)rr.skipped_other);
+    journal.Disarm();
+    g_journal = nullptr;
+    RemoveVectoredExceptionHandler(veh);
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
 #endif
 
 } // namespace
@@ -354,6 +423,7 @@ int main() {
     JournalOnMemory(false);
     JournalOnMemory(true);
     EpochsOnMemory();
+    GpuFirstThenGame();
 #endif
     return JStars::Snapshot::Test::Finish("gpu_cow_test");
 }

@@ -14,6 +14,7 @@
 #include "core/libraries/videoout/driver.h"
 #include "core/memory/kernel.h"
 #include "core/platform.h"
+#include "jstars/snapshot/gpu_cow.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderdoc.h"
@@ -963,6 +964,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb,
             // The size read before running the packet: a flip or an EOP interrupt lets the guest
             // reuse this buffer while we are still on it, so the header may be gone by now.
             dcb = NextPacket(dcb, count + 1);
+            // Resim: pages this packet wrote through the guest view are watched again (gpu_cow.h).
+            JStars::Snapshot::GuestGpuWritesDone();
             break;
         }
     }
@@ -1251,6 +1254,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             *queue.read_addr += next_dw_off;
             *queue.read_addr %= queue.ring_size_dw;
         }
+        JStars::Snapshot::GuestGpuWritesDone(); // resim: see gpu_cow.h
     }
 
     FIBER_EXIT;
