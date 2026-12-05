@@ -392,7 +392,7 @@ namespace {
 const std::vector<Net::SyncItem>& FightItems() {
     static const std::vector<Net::SyncItem> items = [] {
         std::vector<Net::SyncItem> v = Net::DefaultItemsV102();
-        for (int f = 0; f < BattleCamera::kFighters; ++f) {
+        for (int f = 0; BattleCamera::kInFightHash && f < BattleCamera::kFighters; ++f) {
             Net::SyncItem it;
             it.name = BattleCamera::ItemName(f);
             it.chain = BattleCamera::ItemChain(f);

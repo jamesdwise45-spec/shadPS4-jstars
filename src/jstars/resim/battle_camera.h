@@ -40,6 +40,10 @@ inline constexpr uint64_t kFrom = 0x90, kTo = 0x3b0; // hashed bytes
 inline constexpr uint64_t kSkipQword = 0x1c8;        // left out (ctor sets 0; may be a pointer)
 inline constexpr int kFighters = 9;                  // battle+0xd0 .. +0x110 (the fighter roots)
 inline constexpr uint32_t kMaxCameras = 512;         // sanity bound on the table
+/// Off: Find() walks the whole camera table for every item on every checksum, through guest reads that query the
+/// host page map; nine items cost ~140 ms per frame in a linked fight (7 fps). Back on once the camera addresses
+/// are cached per fight.
+inline constexpr bool kInFightHash = false;
 
 /// Item chain text: "battlecam:<f>" (not a sync-item chain; rewind_common resolves it here).
 inline constexpr const char* kChainPrefix = "battlecam:";

@@ -2170,7 +2170,8 @@ void OpenDiverge(State& s, u64 frame) {
         const size_t blocks = size_t(std::count_if(fight.begin(), fight.end(), [](const auto& r) {
             return r.name.find(".o") == std::string::npos && r.name.rfind("cam2_f", 0) != 0;
         }));
-        if (blocks + size_t(Resim::BattleCamera::kFighters) < Resim::Rewind::FightItemCount()) {
+        if (blocks + size_t(Resim::BattleCamera::kInFightHash ? Resim::BattleCamera::kFighters : 0) <
+            Resim::Rewind::FightItemCount()) {
             return;
         }
     }
