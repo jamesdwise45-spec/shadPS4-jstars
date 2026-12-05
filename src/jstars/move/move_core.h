@@ -120,7 +120,9 @@ struct FighterState {
     std::uint32_t events;       // count of rule events (debug, also hashed)
     std::int32_t last_event;    // kEv* of the last event
     std::uint32_t last_event_tick;
-    std::uint32_t reserved[9];
+    float slide_x, slide_z;     // carried slide / skid velocity for the next tick (u/s), kept by us (kFlagSlide)
+    float slide_fric;           // its friction (per second)
+    std::uint32_t reserved[6];
 };
 static_assert(sizeof(FighterState) == 128);
 

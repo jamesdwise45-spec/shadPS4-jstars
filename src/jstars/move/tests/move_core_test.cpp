@@ -255,6 +255,16 @@ int main(int argc, char** argv) {
         PostIn p = After(600, kActGuard);
         PostOut o = Post(t, s, p, kActRun);
         CHECK(o.set_impulse && o.imp_x == 6.0f && o.decay == t.slide_friction, "run -> guard keeps the speed");
+        Pre(t, s, Idle(601, kActGuard));
+        o = Post(t, s, After(601, kActGuard), kActGuard);
+        CHECK(o.set_impulse && o.decay == 0 && std::fabs(o.imp_x - 6.0f * (1 - t.slide_friction / 30)) < 1e-4f,
+              "the slide is rewritten the next tick with our friction");
+        int n = 0;
+        for (std::uint32_t k = 602; k < 900 && (s.flags & kFlagSlide); ++k, ++n) {
+            Pre(t, s, Idle(k, kActGuard));
+            Post(t, s, After(k, kActGuard), kActGuard);
+        }
+        CHECK((s.flags & kFlagSlide) == 0 && n > 5 && n < 60, "the slide ends below the minimum speed");
         FighterState f = Fresh();
         PreIn st = Idle(700);
         st.stamina = 50000;

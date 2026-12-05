@@ -16,6 +16,7 @@ namespace JStars::Move {
 namespace {
 
 constexpr float kPi = 3.14159265358979f;
+constexpr float kTick = 1.0f / 30.0f; // one game tick (s); the impulse decay is a80 *= 1 - decay * be4
 
 float Rad(float deg) {
     return deg * (kPi / 180.0f);
@@ -377,31 +378,55 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
     if (changed) {
         const bool from_dash = pre_action == kActDash && (s.flags & kFlagDash) != 0;
         const bool from_run = pre_action == kActRun;
-        const bool from_skid = pre_action == kActStand && (s.flags & kFlagSlide) != 0;
+        const bool from_skid = (pre_action == kActStand || pre_action == kActTurn) && (s.flags & kFlagSlide) != 0;
         float vx = s.vel_x, vz = s.vel_z;
         if (from_dash) {
             vx = std::sin(s.dash_yaw) * s.dash_spd;
             vz = std::cos(s.dash_yaw) * s.dash_spd;
         }
         const float speed = std::hypot(vx, vz);
+        float fric = -1;
         if (in.action == kActGuard && t.guard_slide && (from_dash || from_run || from_skid) &&
             speed >= t.slide_min_speed) {
-            out.set_impulse = true;
-            out.imp_x = vx;
-            out.imp_z = vz;
-            out.decay = t.slide_friction;
-            out.hold = 0;
-            s.flags |= kFlagSlide;
+            fric = t.slide_friction;
             Note(s, kEvSlide, tick);
         } else if (in.action == kActStand && from_dash && (s.flags & kFlagStopping) != 0) {
+            fric = t.dash_stop_friction;
+        } else if (in.action == kActTurn && t.guard_slide && (from_dash || from_run || from_skid) &&
+                   speed >= t.slide_min_speed) {
+            // R1 while running toward a target behind: the arbiter inserts its auto-turn (id 4, 3 ticks) before the
+            // guard (measured 12-05); the momentum rides through the turn into the guard-slide
+            fric = t.slide_friction;
+        }
+        if (fric >= 0) {
             out.set_impulse = true;
             out.imp_x = vx;
             out.imp_z = vz;
-            out.decay = t.dash_stop_friction;
+            out.decay = fric;
             out.hold = 0;
             s.flags |= kFlagSlide;
+            const float keep = std::max(0.0f, 1.0f - fric * kTick);
+            s.slide_x = vx * keep;
+            s.slide_z = vz * keep;
+            s.slide_fric = fric;
         } else {
             s.flags &= ~kFlagSlide;
+        }
+    } else if ((s.flags & kFlagSlide) != 0 &&
+               (in.action == kActStand || in.action == kActGuard || in.action == kActTurn)) {
+        // The game resets the impulse on the action's next phase (measured 12-05: the stand after a dash zeroes
+        // P+0xa80 one tick after the stop), so the slide is ours: rewrite it each tick and apply the friction here.
+        if (std::hypot(s.slide_x, s.slide_z) < t.slide_min_speed) {
+            s.flags &= ~kFlagSlide;
+        } else {
+            out.set_impulse = true;
+            out.imp_x = s.slide_x;
+            out.imp_z = s.slide_z;
+            out.decay = 0;
+            out.hold = 0;
+            const float keep = std::max(0.0f, 1.0f - s.slide_fric * kTick);
+            s.slide_x *= keep;
+            s.slide_z *= keep;
         }
     }
 

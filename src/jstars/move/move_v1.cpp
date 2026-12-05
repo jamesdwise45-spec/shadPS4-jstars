@@ -55,7 +55,7 @@ constexpr std::array<u8, 10> kSnapPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56
 // player wrapper (+0x28 = P), 6 status, 8 gravity, 9 ground.
 constexpr u32 kTfPos = 0x90, kTfVel = 0xb0, kTfYaw = 0xc4, kTfSetDirSlot = 0xa0;
 constexpr u32 kCtrl = 0x200, kCtrlSource = 0x14, kCtrlHeld = 0x1c, kCtrlPressed = 0x24, kCtrlLx = 0x2e8,
-              kCtrlRy = 0x2f4, kCtrlMasks = 0x2f8, kCtrlCamera = 0x37c;
+              kCtrlRy = 0x2f4, kCtrlCamera = 0x37c;
 constexpr u32 kCmdCross = 7, kCmdR1 = 8, kCmdR2 = 9;
 constexpr u32 kPIdx = 0x8, kPTarget = 0xc, kPAction = 0xb4, kPPhaseKind = 0x160, kPA70 = 0xa70, kPA80 = 0xa80,
               kPDecay = 0xad0, kPHold = 0xad4, kPBe4 = 0xbe4, kPTurn = 0xc04;
@@ -261,13 +261,13 @@ u32 Tick() {
     return battle ? static_cast<u32>(Rd<u64>(battle + 0x50)) : 0;
 }
 
+// The controller's held / pressed words are command bits (bit i = command i), already mapped from the pad through
+// the mask table at ctrl+0x2f8 (in game-bit space); measured 12-05: R2 held = bit 9, R1 = bit 8, Cross = bit 7.
 Buttons Btn(const Fighter& f, u32 cmd) {
-    const u32 mask = Rd<u32>(f.ctrl + kCtrlMasks + 4 * cmd);
+    const u32 bit = 1u << cmd;
     Buttons b;
-    if (mask != 0) {
-        b.held = (Rd<u32>(f.ctrl + kCtrlHeld) & mask) == mask;
-        b.pressed = b.held && (Rd<u32>(f.ctrl + kCtrlPressed) & mask) != 0;
-    }
+    b.held = (Rd<u32>(f.ctrl + kCtrlHeld) & bit) != 0;
+    b.pressed = b.held && (Rd<u32>(f.ctrl + kCtrlPressed) & bit) != 0;
     return b;
 }
 
@@ -380,7 +380,8 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         in.r2 = Btn(f, kCmdR2);
         in.lx = Rd<float>(f.ctrl + kCtrlLx);
         in.ly = Rd<float>(f.ctrl + kCtrlLx + 4);
-        in.ry = Rd<float>(f.ctrl + kCtrlRy);
+        // controller ry is up = +1 (measured 12-05: stick pushed down reads -1); the rules use down = +1
+        in.ry = -Rd<float>(f.ctrl + kCtrlRy);
         if (Rd<s32>(f.ctrl + kCtrlSource) == 1 && (Rd<u32>(f.ctrl + kCtrlCamera) & 2) != 0) {
             in.ry = -in.ry; // the local-pad path applied this player's camera invert
         }

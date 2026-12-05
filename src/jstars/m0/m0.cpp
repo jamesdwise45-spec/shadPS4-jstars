@@ -711,7 +711,13 @@ struct Poke {
 void MoveProbePokes(s64 script_frame) {
     static const std::vector<Poke> pokes = [] {
         std::vector<Poke> out;
-        std::stringstream all(Env("JSTARS_MOVEPROBE_POKE"));
+        // "@<path>": the list is in that file (a long list does not fit in an environment variable)
+        std::string text = Env("JSTARS_MOVEPROBE_POKE");
+        if (!text.empty() && text[0] == '@') {
+            std::ifstream in{text.substr(1)};
+            text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        std::stringstream all(text);
         std::string item;
         while (std::getline(all, item, ';')) {
             std::istringstream ls(item);
