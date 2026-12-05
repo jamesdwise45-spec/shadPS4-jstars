@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -394,6 +395,79 @@ size_t CowJournal::PagesSince(u64 tag) const {
         }
     }
     return 0;
+}
+
+bool CowJournal::ListSince(u64 tag, std::vector<PageNote>* out) const {
+    out->clear();
+    arbiter.Lock();
+    if (epochs.empty()) {
+        arbiter.Unlock();
+        return false;
+    }
+    size_t from = epochs.size();
+    if (tag == kNewestEpoch) {
+        from = epochs.size() - 1;
+    } else {
+        for (size_t i = 0; i < epochs.size(); ++i) {
+            if (epochs[i].tag == tag) {
+                from = i;
+                break;
+            }
+        }
+    }
+    if (from == epochs.size()) {
+        arbiter.Unlock();
+        return false;
+    }
+    for (size_t i = epochs[from].start; i < entries.size(); ++i) {
+        out->push_back({entries[i].page, entries[i].other});
+    }
+    for (const uintptr_t pg : dropped_pages) {
+        out->push_back({pg, false});
+    }
+    arbiter.Unlock();
+    return true;
+}
+
+std::string CowJournal::DescribePage(uintptr_t addr) const {
+    const uintptr_t pg = addr & ~(static_cast<uintptr_t>(page) - 1);
+    std::string out;
+    arbiter.Lock();
+    if (!InRanges(addr)) {
+        arbiter.Unlock();
+        return "not in the journaled ranges";
+    }
+    out = armed.load(std::memory_order_relaxed) ? "journaled range" : "journaled range (DISARMED)";
+    const bool prot = (arbiter.AllowedLocked(ProtectionArbiter::Snapshot, pg) & kAccessWrite) == 0;
+    out += prot ? ", write-protected now (not written since the newest epoch began)"
+                : ", writable now (written since the newest epoch began)";
+    u32 shown = 0;
+    for (size_t i = entries.size(); i-- > live_start && shown < 6;) {
+        if (entries[i].page != pg) {
+            continue;
+        }
+        u64 tag = 0;
+        for (const Epoch& e : epochs) {
+            if (e.start <= i) {
+                tag = e.tag;
+            }
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%s epoch %llu%s", shown == 0 ? "; journaled in" : ",",
+                      static_cast<unsigned long long>(tag), entries[i].other ? " (GPU thread first)" : "");
+        out += buf;
+        ++shown;
+    }
+    if (shown == 0) {
+        out += "; not journaled in any live epoch";
+    }
+    for (const uintptr_t d : dropped_pages) {
+        if (d == pg) {
+            out += "; DROPPED (store full)";
+        }
+    }
+    arbiter.Unlock();
+    return out;
 }
 
 bool CowJournal::RestoreToEpoch(u64 tag, bool include_other, RestoreResult* out) {

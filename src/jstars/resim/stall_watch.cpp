@@ -35,6 +35,7 @@ std::atomic<u64> g_last_beat_ms{0}; // 0 = not armed yet
 std::atomic<u64> g_boundary{0};
 std::atomic<ExtraFn> g_extra{nullptr};
 std::atomic<void*> g_ctx{nullptr};
+std::atomic<DescribeFn> g_describe{nullptr};
 #ifndef JSTARS_STALL_WATCH_HOST_TEST
 std::atomic<bool> g_started{false};
 #endif
@@ -167,6 +168,125 @@ void CheckAttachmentList(const ThreadSample& t) {
     }
 }
 
+#ifdef _WIN32
+DWORD FindThread(const char* name) {
+    const DWORD pid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    DWORD found = 0;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    for (BOOL ok = Thread32First(snap, &te); ok && found == 0; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid) {
+            continue;
+        }
+        HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        if (h == nullptr) {
+            continue;
+        }
+        PWSTR desc = nullptr;
+        if (SUCCEEDED(GetThreadDescription(h, &desc)) && desc != nullptr) {
+            if (Narrow(desc) == name) {
+                found = te.th32ThreadID;
+            }
+            LocalFree(desc);
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(snap);
+    return found;
+}
+#endif
+
+std::string Describe(u64 addr) {
+    const DescribeFn fn = g_describe.load(std::memory_order_acquire);
+    return fn != nullptr ? fn(addr) : std::string("(no describe)");
+}
+
+// Hang diag (proposal 4): the main thread stopped beating for a second. Samples it until its rip is
+// inside the attachment walk eboot+0x6efa0..0x6f530 itself (not a callee), where r14 is the object
+// and r12 the current node, then walks [r14+0x1e8] and says for each node which saved set covers it.
+// Returns true when the main thread was found in the walk.
+bool CheckWalkLive() {
+#ifdef _WIN32
+    constexpr u64 kLo = 0x6efa0, kHi = 0x6f530, kHeadOff = 0x1e8, kNextOff = 0x8;
+    const u64 base = EbootBase();
+    const DWORD tid = FindThread("Game:Main");
+    if (base == 0 || tid == 0) {
+        return false;
+    }
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tid);
+    if (h == nullptr) {
+        return false;
+    }
+    bool got = false;
+    u64 rip = 0, r14 = 0, r12 = 0, in_callee = 0;
+    for (int i = 0; i < 4000 && !got; ++i) {
+        if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+            break;
+        }
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(h, &ctx)) {
+            if (ctx.Rip >= base + kLo && ctx.Rip < base + kHi) {
+                got = true;
+                rip = ctx.Rip;
+                r14 = ctx.R14;
+                r12 = ctx.R12;
+            } else if (ctx.Rip >= base && ctx.Rip < base + 0x1000000) {
+                ++in_callee;
+            }
+        }
+        ResumeThread(h);
+        if (!got) {
+            SwitchToThread();
+        }
+    }
+    CloseHandle(h);
+    if (!got) {
+        LOG_WARNING(Lib_Pad,
+                    "jstars hang diag: main thread silent for 1 s; not seen inside the attachment walk in 4000 samples "
+                    "({} in other eboot code)",
+                    in_callee);
+        return false;
+    }
+    u64 head = 0;
+    const bool head_ok = ReadQword(r14 + kHeadOff, &head);
+    const ListWalk w = WalkList(head, kNextOff, &ReadQword);
+    LOG_WARNING(Lib_Pad,
+                "jstars hang diag: main thread is inside the attachment walk (rip eboot+{:#x}): object r14 {:#x}, "
+                "node r12 {:#x}, head {}; walk from the head: {}",
+                rip - base, r14, r12, head_ok ? fmt::format("{:#x}", head) : std::string("NOT READABLE"),
+                w.cycle ? fmt::format("CYCLE of {} entered at {:#x} after {} nodes", w.cycle_len, w.entry, w.nodes)
+                        : (w.unreadable ? fmt::format("node {:#x} not readable", w.bad)
+                                        : fmt::format("{} nodes, ends{}", w.nodes, w.capped ? " (capped)" : "")));
+    LOG_WARNING(Lib_Pad, "jstars hang diag: object {:#x}: {}", r14, Describe(r14));
+    LOG_WARNING(Lib_Pad, "jstars hang diag: head slot {:#x}: {}", r14 + kHeadOff, Describe(r14 + kHeadOff));
+    LOG_WARNING(Lib_Pad, "jstars hang diag: node r12 {:#x}: {}", r12, Describe(r12));
+    // Every node from the head until NULL, a repeat (the cycle closes) or 64 nodes.
+    std::vector<u64> seen;
+    u64 n = head;
+    for (int i = 0; i < 64 && n != 0; ++i) {
+        const bool repeat = std::find(seen.begin(), seen.end(), n) != seen.end();
+        u64 next = 0, w10 = 0;
+        const bool ok = ReadQword(n + kNextOff, &next) && ReadQword(n + 0x10, &w10);
+        LOG_WARNING(Lib_Pad, "jstars hang diag: node {} {:#x}{}: next {:#x}, type {:#x}, [+0x14] {:#x}; {}", i, n,
+                    repeat ? " (SEEN BEFORE: the cycle closes here)" : "", ok ? next : 0, w10 & 0xffffffff,
+                    w10 >> 32, Describe(n));
+        if (repeat || !ok) {
+            break;
+        }
+        seen.push_back(n);
+        n = next;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 void Dump(u64 silent_ms) {
     const u64 boundary = g_boundary.load(std::memory_order_relaxed);
     LOG_WARNING(Lib_Pad,
@@ -195,6 +315,8 @@ void Dump(u64 silent_ms) {
 void Watch() {
     bool dumped = false;
     u64 dumped_boundary = 0;
+    bool walk_checked = false;
+    u64 walk_boundary = 0;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const u64 limit = static_cast<u64>(ThresholdSeconds()) * 1000;
@@ -207,6 +329,14 @@ void Watch() {
             dumped = false; // frames came back: a later stall dumps again
         }
         const u64 now = NowMs();
+        if (walk_checked && boundary != walk_boundary) {
+            walk_checked = false;
+        }
+        if (!walk_checked && now > last && now - last >= 1000) {
+            walk_checked = true;
+            walk_boundary = boundary;
+            CheckWalkLive();
+        }
         if (!dumped && now > last && now - last >= limit) {
             dumped = true;
             dumped_boundary = boundary;
@@ -246,6 +376,10 @@ void Start(ExtraFn extra, void* ctx) {
                       "(JSTARS_STALL_DUMP_S, 0 = off)",
              ThresholdSeconds());
 #endif
+}
+
+void SetDescribe(DescribeFn fn) {
+    g_describe.store(fn, std::memory_order_release);
 }
 
 void Beat(u64 boundary) {

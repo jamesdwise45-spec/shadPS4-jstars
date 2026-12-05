@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 #include "jstars/snapshot/page_tracker.h"
 
@@ -142,6 +143,19 @@ public:
     }
     /// Pages journaled since epoch `tag` began (0 if there is no such epoch).
     size_t PagesSince(u64 tag) const;
+
+    // ---- diagnostics (hang lane: list cycles after a rewind) ----
+    struct PageNote {
+        uintptr_t page;
+        bool other;
+    };
+    static constexpr u64 kNewestEpoch = ~u64{0};
+    /// The pages journaled since epoch `tag` began (kNewestEpoch: the newest epoch), plus the
+    /// pages made writable without a pre-image (store full) as other=false. False: no such epoch.
+    bool ListSince(u64 tag, std::vector<PageNote>* out) const;
+    /// One line about the page holding `addr`: in the armed ranges, the epochs that journaled it
+    /// (newest first, with the GPU-thread flag), and whether the Snapshot client protects it now.
+    std::string DescribePage(uintptr_t addr) const;
 
     // Counters of the current arm (reset by Arm()).
     u64 armed_pages = 0;  // pages write-protected at Arm()

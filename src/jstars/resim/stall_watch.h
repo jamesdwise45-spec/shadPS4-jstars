@@ -24,6 +24,10 @@ void Start(ExtraFn extra, void* ctx);
 /// A frame boundary was reached (any thread, cheap).
 void Beat(u64 boundary);
 
+/// Hang diag: one line about a guest address (which saved set covers it), for the list walk below.
+using DescribeFn = std::string (*)(u64 addr);
+void SetDescribe(DescribeFn fn);
+
 /// Seconds without a beat before a dump (JSTARS_STALL_DUMP_S); 0 = off.
 u32 ThresholdSeconds();
 

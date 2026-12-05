@@ -12,6 +12,7 @@
 #include "core/memory/kernel.h"
 #include "core/tls.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "jstars/resim/hang_diag.h"
 #include "jstars/m0/m0.h"
 #include "jstars/snapshot/dirty_hint.h"
 
@@ -110,6 +111,7 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
             // only otherwise).
             JStars::Snapshot::GuestBackingWritten(reinterpret_cast<const void*>(virtual_addr),
                                                   copy_size);
+            JStars::Resim::HangDiag::NoteBacking(reinterpret_cast<const void*>(virtual_addr), copy_size);
         }
         size -= copy_size;
         virtual_addr += copy_size;

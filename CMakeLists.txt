@@ -767,6 +767,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/resim/park.cpp
             src/jstars/resim/stall_watch.cpp
             src/jstars/resim/stall_watch.h
+            src/jstars/resim/hang_diag.cpp
+            src/jstars/resim/hang_diag.h
             src/jstars/resim/park.h
             src/jstars/resim/resim_driver.cpp
             src/jstars/resim/resim_driver.h

@@ -39,6 +39,7 @@
 #include "jstars/pad_script.h"
 #include "jstars/resim/present_gate.h"
 #include "jstars/resim/fight_clock.h"
+#include "jstars/resim/hang_diag.h"
 #include "jstars/resim/park.h"
 #include "jstars/resim/resim_driver.h"
 #include "jstars/resim/resim_link.h"
@@ -406,6 +407,9 @@ Status OnSave(State& s, Snapshot::Frame frame, const Snapshot::Quiescence::Token
         s.side.pop_back();
     }
     if (s.gpu && s.opt.gpu) {
+        // Hang diag: window page hashes of this frame, before the journal starts its epoch.
+        HangDiag::OnSave(static_cast<u64>(frame),
+                         oldest == Snapshot::kNoFrame ? ~u64{0} : static_cast<u64>(oldest));
         if (oldest != Snapshot::kNoFrame) {
             s.gpu->DiscardEpochsBefore(static_cast<u64>(oldest));
         }
@@ -530,11 +534,13 @@ Status OnLoad(State& s, Snapshot::Frame frame) {
         // The only write that can still fail (a GPU-thread page dropped since the check): first.
         s.gpu_peak = std::max<u64>(s.gpu_peak, s.gpu->PagesSince(static_cast<u64>(frame)));
         Snapshot::CowJournal::RestoreResult rr;
+        HangDiag::BeforeRestore(static_cast<u64>(frame));
         if (!s.gpu->RestoreToEpoch(static_cast<u64>(frame), false, &rr)) {
             LOG_ERROR(Lib_Pad, "jstars resim: rewind to frame {}: GPU-mapped memory changed during the check",
                       frame);
             return Status::FrameNotSaved;
         }
+        HangDiag::AfterRestore(static_cast<u64>(frame));
         s.gpu_restored += rr.restored;
         s.gpu_skipped_other += rr.skipped_other;
     }
@@ -666,6 +672,11 @@ bool Configure(State& s, u64 boundary_rsp) {
         }
         s.gpu->Disarm();
         s.gpu_ranges = Rewind::GpuRanges(&s.gpu_range_bytes);
+        std::vector<HangDiag::CpuRegion> cpu;
+        for (const auto& r : s.regions.Regions()) {
+            cpu.push_back({r.name, reinterpret_cast<u64>(r.base), r.size});
+        }
+        HangDiag::Configure(std::move(cpu), s.gpu_ranges, s.gpu.get());
     } else if (s.opt.gpu) {
         LOG_ERROR(Lib_Pad, "jstars resim: the GPU page manager has no arbiter; GPU-mapped memory is NOT rewound");
         s.opt.gpu = false;
@@ -949,6 +960,9 @@ void LogStats(State& s, bool force) {
                     "thread waited elsewhere ({} tried)",
                     st.skipped_saves, st.unsettled_refused, st.replays, st.replayed_frames, st.site_fallbacks,
                     st.site_fallback_tries);
+    }
+    if (HangDiag::Enabled()) {
+        LOG_INFO(Lib_Pad, "jstars resim: {}", HangDiag::Stats());
     }
     // Stale pointer chains (fight 2 load): equal on both copies when the guest bytes are equal.
     LOG_INFO(Lib_Pad,
@@ -1938,6 +1952,7 @@ void RegisterPadRead(Core::Loader::SymbolsResolver* sym, const PadReadFns& fns) 
     SetPresentGateEnabled(s.opt.gate);
     s.snap.SetParkedHook(&ParkedHook, &s);
     StallWatch::Start(&StallState, &s);
+    StallWatch::SetDescribe([](u64 addr) { return HangDiag::Describe(addr); });
     if (s.opt.park) {
         // Before any guest thread starts: every one registers itself for parking.
         s.snap.Workers().EnableGate(true);
