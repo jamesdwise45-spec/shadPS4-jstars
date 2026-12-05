@@ -271,7 +271,9 @@ constexpr int kSlowSaveCap = 4;
 constexpr double kFrameMs = 1000.0 / 60.0;
 
 int PredictionCap(const State& s, int window) {
-    if (s.save_samples >= 20 && s.save_ewma <= kFrameMs) {
+    // 1 ms either side of the frame time, so a save cost near 16.7 ms does not flip the cap back and forth
+    const bool capped = s.pred_applied < window; // also before prediction is on (-1)
+    if (s.save_samples >= 20 && s.save_ewma <= (capped ? kFrameMs - 1.0 : kFrameMs + 1.0)) {
         return window;
     }
     return std::min(window, kSlowSaveCap);
