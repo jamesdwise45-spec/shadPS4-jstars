@@ -18,7 +18,9 @@
 #include <string>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #endif
 
@@ -333,7 +335,8 @@ void LogEvent(const FighterState& s, int fighter, u32 tick, int action, u32 even
              fighter, action, s.last_event, s.dash_spd, s.dash_yaw * 57.2958f, s.dash_age);
 }
 
-thread_local int t_depth = 0;
+// Nesting of the pick (it re-enters itself through 0x51c40); only the battle tick (the game's main thread) runs it.
+int t_depth = 0;
 
 PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     Fighter f;
