@@ -16,7 +16,6 @@
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
-#include "core/debug_state.h"
 #include "core/devtools/layer.h"
 #include "jstars/overlay/hub_art.h"
 #include "jstars/overlay/hub_painter.h"
@@ -1100,7 +1099,7 @@ std::string FpsText() {
     if (!::Overlay::SimpleFpsShown()) {
         return {};
     }
-    const float fps = DebugState.Framerate;
+    const float fps = ::Overlay::SimpleFpsRate();
     return std::to_string(fps > 0.0f ? static_cast<int>(std::lround(fps)) : 0) + " FPS";
 }
 

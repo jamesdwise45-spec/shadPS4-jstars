@@ -538,6 +538,10 @@ bool SimpleFpsShown() {
     return show_simple_fps;
 }
 
+float SimpleFpsRate() {
+    return DebugState.Framerate;
+}
+
 void SetSimpleFps(bool enabled) {
     show_simple_fps = enabled;
     visibility_toggled = true;

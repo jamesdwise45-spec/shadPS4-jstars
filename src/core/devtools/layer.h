@@ -32,6 +32,8 @@ void ToggleSimpleFps();
 void SetSimpleFps(bool enabled);
 /// True while the FPS counter is on (a linked match's status strip then shows the frame rate in place of its box).
 bool SimpleFpsShown();
+/// The frame rate the FPS counter shows.
+float SimpleFpsRate();
 void ToggleQuitWindow();
 void ShowVolume();
 
