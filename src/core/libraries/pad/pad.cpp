@@ -25,6 +25,7 @@
 #include "jstars/net/game_link.h"
 #include "jstars/net/glue/autostart_glue.h"
 #include "jstars/net/host_effects.h"
+#include "jstars/net/solo_screen.h"
 #include "jstars/resim/present_gate.h"
 #include "jstars/resim/resim_link.h"
 #include "jstars/resim/synctest_glue.h"
@@ -569,6 +570,7 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     if (boundary) {
         JStars::M0::OnBoundary();
     }
+    JStars::Net::SoloScreen::OnPadRead(boundary); // JSTARS_NETPLAY_NATIVE_SCREEN=1: one-view screen
     JStars::Telemetry::OnPadRead();
     return result;
 }
