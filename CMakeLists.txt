@@ -798,6 +798,13 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/audio_probe.h
             src/jstars/net/voice_agree.cpp
             src/jstars/net/voice_agree.h
+            src/jstars/net/native_addresses.h
+            src/jstars/net/native_local.cpp
+            src/jstars/net/native_local.h
+            src/jstars/net/native_online.cpp
+            src/jstars/net/native_online.h
+            src/jstars/net/native_patch.cpp
+            src/jstars/net/native_patch.h
             src/jstars/voice_hook.cpp
             src/jstars/net/online_mode_addr.h
             src/jstars/net/solo_screen.cpp
@@ -814,6 +821,8 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
             src/jstars/net/glue/autostart_glue.h
             src/jstars/net/glue/match_glue.cpp
             src/jstars/net/glue/match_glue.h
+            src/jstars/net/glue/native_glue.cpp
+            src/jstars/net/glue/native_glue.h
             src/jstars/net/handshake.cpp
             src/jstars/net/handshake.h
             src/jstars/net/host_effects.cpp

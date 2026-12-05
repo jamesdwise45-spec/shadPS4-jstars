@@ -49,6 +49,8 @@
 #include "jstars/net/join_code.h"
 #include "jstars/net/load_sync.h"
 #include "jstars/net/glue/match_glue.h"
+#include "jstars/net/glue/native_glue.h"
+#include "jstars/net/native_local.h"
 #include "jstars/net/match_files.h"
 #include "jstars/net/netplay_profile.h"
 #include "jstars/net/no_pause.h"
@@ -653,6 +655,24 @@ bool GuestWrite(u64 addr, const void* src, size_t n) {
     (void)n;
     return false;
 #endif
+}
+
+// The delay-based sync's view of guest memory: this PC's per-PC bytes (native_local.h; none unless native online is on)
+// read as 0 for the sync check, and a seed from the other PC never overwrites them.
+bool SyncRead(u64 addr, void* dst, size_t n) {
+    if (!GuestRead(addr, dst, n)) {
+        return false;
+    }
+    NativeLocal::MaskCurrent(addr, static_cast<u8*>(dst), n);
+    return true;
+}
+
+bool SyncWrite(u64 addr, const void* src, size_t n) {
+    const auto set = NativeLocal::Current();
+    if (set->Empty()) {
+        return GuestWrite(addr, src, n);
+    }
+    return NativeLocal::PreservingWrite(*set, &GuestRead, &GuestWrite, addr, src, n);
 }
 
 bool ModuleBase(const std::string& mod, u64& base) {
@@ -1545,8 +1565,8 @@ bool SetupLink(State& s) {
             sc.check_interval = s.opt.sync_every;
             GuestAccess g;
             g.module_base = &ModuleBase;
-            g.read = &GuestRead;
-            g.write = &GuestWrite;
+            g.read = &SyncRead;
+            g.write = &SyncWrite;
             s.sync = std::make_unique<StateSync>(std::move(sc), s.udp, std::move(g), &SyncLog);
             hooks.sync = s.sync.get();
         }
@@ -1800,6 +1820,7 @@ void Finish(State& s) {
         e = s.loop->End();
     }
     LOG_WARNING(Lib_Pad, "jstars netplay: match ended at frame {}: {}", e.frame, e.message);
+    NativeGlue::OnEnd();
     Pace::Global().Clear();
     LogLatency(s, true);
     Voice::LogStats();
@@ -2360,6 +2381,7 @@ void Step(State& s) {
         case TickKind::Run:
             s.current = r.inputs;
             s.have_frame = true;
+            NativeGlue::OnFrame(r.frame, r.inputs);
             LogLatency(s, false);
             Voice::Install();
             CriClock::Install();
@@ -2665,6 +2687,7 @@ void ReplayStep(State& s) {
     ReplaySeeds(s, f);
     s.current = in;
     s.have_frame = true;
+    NativeGlue::OnFrame(f, in);
     Voice::Install();
     CriClock::Install();
     Voice::OnFrame(f, in[0].aux, in[1].aux, s.opt.role == Role::Host ? 0 : 1);
@@ -2743,8 +2766,14 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
     if (s.opt.no_pause && boundary && s.phase == Phase::Linked && !Resim::InResim()) {
         UpdatePauseGate(s);
     }
+    if (boundary && s.phase == Phase::Linked && !Resim::InResim() && NativeGlue::On()) {
+        // native Online Battle (native_online.h): the scene, the sink's slots, the takeover, the ownership line
+        NativeGlue::OnBoundary(JStars::FrameClock::Frame(), s.opt.role == Role::Host ? 0 : 1, 2);
+    }
     if (player == 0 && count > 0) {
-        s.local = ToInput(data[count - 1]);
+        // native online: rx / ry inverted per this PC's camera options before anything reads s.local (sent, run and
+        // recorded post-invert, as the game's own online sender does); unchanged otherwise
+        s.local = NativeGlue::SenderInput(ToInput(data[count - 1]));
         if (s.opt.no_pause) {
             // Before anything reads s.local (delay-based Tick, resim LocalInput, suggestions): the input is sent, run
             // and recorded masked, so both PCs see the same value.
@@ -2786,7 +2815,7 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
             tl_player = player;
         }
         if (s.phase == Phase::Linked && s.have_frame && count > 0 && (player == 0 || player == 1)) {
-            Apply(s.current[player], data, count);
+            ApplyRead(s.current, player, data, count);
         }
         return;
     }
@@ -2803,7 +2832,7 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
             AfterBoundary(s, JStars::FrameClock::Frame());
         }
         if (s.phase == Phase::Linked && s.have_frame && count > 0 && (player == 0 || player == 1)) {
-            Apply(s.current[player], data, count);
+            ApplyRead(s.current, player, data, count);
         }
         return;
     }
@@ -2821,7 +2850,7 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
         AfterBoundary(s, JStars::FrameClock::Frame());
     }
     if (s.phase == Phase::Linked && s.have_frame && count > 0 && (player == 0 || player == 1)) {
-        Apply(s.current[player], data, count);
+        ApplyRead(s.current, player, data, count);
     }
 }
 
@@ -2981,6 +3010,7 @@ void SetFrameInputs(const Netcore::InputFrame& inputs) {
     auto& s = Get();
     s.current = inputs;
     s.have_frame = true;
+    NativeGlue::OnFrame(Netcore::Frame(s.resim_run_frame), inputs);
     // Resim: OnResimRun stored the frame just before (re-runs included: a lower frame is a rewind).
     // The agreement reads the aux bytes of a frame far enough back to be confirmed on both PCs (the
     // prediction never runs more than the window ahead of the confirmed frame), so a predicted aux
@@ -3006,6 +3036,13 @@ void SetFrameInputs(const Netcore::InputFrame& inputs) {
         } else {
             Voice::OnFrameUnknown(s.resim_run_frame);
         }
+    }
+}
+
+void ApplyRead(const Netcore::InputFrame& inputs, int reader, OrbisPadData* data, int count) {
+    Netcore::Input8 in;
+    if (data != nullptr && count > 0 && NativeGlue::PadRead(reader, inputs, &in)) {
+        Apply(in, data, count);
     }
 }
 

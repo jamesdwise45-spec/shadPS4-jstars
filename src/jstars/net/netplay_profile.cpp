@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include "fightstate_v102.h"
+#include "native_online.h"
 
 namespace JStars::Net::Profile {
 
@@ -270,6 +271,12 @@ std::string ConfigText(const GetEnvFn& get, const std::string& mode, const std::
         // would still run alike, but one player could pause both games; refuse the link instead. Only when on, so
         // the texts (digests) of sessions without it stay as they were.
         add("no_pause", "1");
+    }
+    if (const std::string w = NativeOnline::ConfigWord(g(NativeOnline::kEnvVar)); !w.empty()) {
+        // Native Online Battle (native_online.h): both PCs must run the same fight mode and address table. Only the
+        // table version; per-PC values (me, slots, local ranges) are never part of the text. Only when on, so every
+        // other text stays as it was.
+        add("native", w);
     }
     if (Set(g("JSTARS_NETPLAY_SAVE_ID"))) {
         // The session save both PCs boot from (online/session_save.h SaveId; the launcher sets it for every linked

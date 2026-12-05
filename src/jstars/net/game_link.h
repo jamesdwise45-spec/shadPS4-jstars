@@ -122,6 +122,9 @@ bool TakeBoundary(int* player);
 Netcore::Input8 LocalInput();
 /// Inputs of the frame the game runs now: every later read of this frame returns them.
 void SetFrameInputs(const Netcore::InputFrame& inputs);
+/// What pad read `reader` (0 = pad 1) returns this frame, written into its samples: session player `reader`'s input
+/// (two local pads), or with JSTARS_NETPLAY_NATIVE_ONLINE=1 this PC's own input on pad 1 (glue/native_glue.h).
+void ApplyRead(const Netcore::InputFrame& inputs, int reader, Libraries::Pad::OrbisPadData* data, int count);
 /// Writes one player's input into a read's samples (what every netplay read returns).
 void ApplyInput(const Netcore::Input8& in, Libraries::Pad::OrbisPadData* data, int count);
 
