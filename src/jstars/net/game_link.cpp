@@ -28,6 +28,8 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/linker.h"
 #include "input/controller.h"
+#include "jstars/net/readable_cache.h"
+#include "jstars/net/perf_steps.h"
 #include "jstars/frame_clock.h"
 #include "jstars/m0/m0_internal.h"
 #include "jstars/m0/safe_copy.h"
@@ -568,7 +570,7 @@ Options ParseOptions() {
 bool HostAccessible(u64 addr, u64 size, bool write) {
     while (size != 0) {
         MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) == 0 ||
+        if (ReadableCache::Query(addr, &mbi) == 0 ||
             mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
             return false;
         }
@@ -607,6 +609,17 @@ bool GuestRead(u64 addr, void* dst, size_t n) {
     };
     thread_local u64 cache_frame = UINT64_MAX;
     thread_local std::vector<Readable> cache;
+    if (ReadableCache::On()) {
+        // Readable ranges kept across frames, dropped by MapEpoch (readable_cache.h): the same answer as a fresh
+        // VirtualQuery. Ranges spanning regions and pages protected for tracking take the paths below.
+        if (ReadableCache::Readable(addr, n)) {
+            if (JStars::M0::SafeCopy(dst, reinterpret_cast<const void*>(addr), n)) {
+                return true;
+            }
+            ReadableCache::Forget(); // unmapped since it was cached: ask again below
+        }
+        cache_frame = UINT64_MAX;
+    }
     const u64 frame = JStars::FrameClock::Frame();
     if (frame != cache_frame) {
         cache_frame = frame;
@@ -624,7 +637,7 @@ bool GuestRead(u64 addr, void* dst, size_t n) {
     }
     if (HostAccessible(addr, n, false)) {
         MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) != 0) {
+        if (ReadableCache::Query(addr, &mbi) != 0) {
             const u64 lo = reinterpret_cast<u64>(mbi.BaseAddress);
             const u64 hi = lo + mbi.RegionSize;
             if (addr + n <= hi) {
@@ -679,6 +692,7 @@ bool SyncWrite(u64 addr, const void* src, size_t n) {
 }
 
 bool ModuleBase(const std::string& mod, u64& base) {
+    const PerfSteps::Scope ps(PerfSteps::kModuleBase);
     auto* linker = Common::Singleton<Core::Linker>::Instance();
     for (s32 i = 0;; ++i) {
         Core::Module* m = linker->GetModule(i);
@@ -2745,17 +2759,34 @@ bool Enabled() {
 }
 
 // No pause in online fights: this boundary's fight facts (no_pause.h Sample), guest reads only.
+// JSTARS_NETPLAY_FAST_PAUSE_SAMPLE=0: search the fight clock owner in every scene and look the eboot base up every
+// boundary (as before). Default: the owner only in the battle scene (the gate ignores it elsewhere: same decision) and
+// the eboot base cached once found (the main module never moves).
+bool FastPauseSample() {
+    static const bool on = [] {
+        const char* v = std::getenv("JSTARS_NETPLAY_FAST_PAUSE_SAMPLE");
+        return v == nullptr || *v != '0';
+    }();
+    return on;
+}
+
 NoPause::Sample PauseSample() {
-    u64 eboot = 0;
-    if (!ModuleBase("eboot", eboot)) {
-        return {};
+    static u64 cached_eboot = 0;
+    u64 eboot = FastPauseSample() ? cached_eboot : 0;
+    if (eboot == 0) {
+        if (!ModuleBase("eboot", eboot)) {
+            return {};
+        }
+        if (FastPauseSample()) {
+            cached_eboot = eboot;
+        }
     }
     return NoPause::ReadSample(
         [](u64 addr, u64* v) {
             *v = 0;
             return GuestRead(addr, v, sizeof(*v));
         },
-        eboot);
+        eboot, !FastPauseSample());
 }
 
 // First-run boundaries of a linked match: battle scene and fight state (no_pause.h Gate). Changes are logged (64 at
@@ -2783,10 +2814,12 @@ void OnPadRead(int player, bool boundary, OrbisPadData* data, int count) {
     }
     auto& s = Get();
     if (s.opt.no_pause && boundary && s.phase == Phase::Linked && !Resim::InResim()) {
+        const PerfSteps::Scope ps(PerfSteps::kPauseGate);
         UpdatePauseGate(s);
     }
     if (boundary && s.phase == Phase::Linked && !Resim::InResim() && NativeGlue::On()) {
         // native Online Battle (native_online.h): the scene, the sink's slots, the takeover, the ownership line
+        const PerfSteps::Scope ps(PerfSteps::kNativeBound);
         NativeGlue::OnBoundary(JStars::FrameClock::Frame(), s.opt.role == Role::Host ? 0 : 1, 2);
     }
     if (player == 0 && count > 0) {
@@ -2879,6 +2912,7 @@ namespace {
 class LinkSource final : public Resim::RequestSource {
 public:
     Kind Next(const Netcore::Input8& local, std::vector<Netcore::Request>& out) override {
+        const PerfSteps::Scope ps_next(PerfSteps::kNext);
         auto& s = Get();
         out.clear();
         if (s.phase == Phase::Setup) {
@@ -2895,16 +2929,19 @@ public:
         }
         TickKind k;
         {
+            const PerfSteps::Scope ps(PerfSteps::kTick);
             std::lock_guard lk(s.loop_mutex);
             k = s.loop->TickRequests(local, out);
             ApplyPace(s);
         }
         s.last_game_call_us.store(NowUs(), std::memory_order_relaxed);
         switch (k) {
-        case TickKind::Run:
+        case TickKind::Run: {
+            const PerfSteps::Scope ps(PerfSteps::kStatus);
             LinkStatus(s);
             RecordFrames(s);
             return Kind::Requests;
+        }
         case TickKind::Wait:
             return Kind::Wait;
         case TickKind::Handshaking:
@@ -3050,6 +3087,7 @@ void SetFrameInputs(const Netcore::InputFrame& inputs) {
             a0 = in[0];
             a1 = in[1];
         }
+        const PerfSteps::Scope ps(PerfSteps::kVoice);
         if (known) {
             Voice::OnFrame(s.resim_run_frame, a0.aux, a1.aux, s.opt.role == Role::Host ? 0 : 1);
         } else {
@@ -3170,19 +3208,27 @@ void OnResimRun(Netcore::Frame frame, bool resim, bool predicting) {
         s.resim_run_predicting = predicting;
     }
     // Session frame f runs as boundary f + 1 of the frame-derived clock (equal on both PCs, re-runs included).
-    DetTime::OnBoundary(static_cast<u64>(frame) + 1);
+    {
+        const PerfSteps::Scope ps(PerfSteps::kDetTime);
+        DetTime::OnBoundary(static_cast<u64>(frame) + 1);
+    }
     if (resim) {
         return;
     }
-    LogLatency(s, false);
+    {
+        const PerfSteps::Scope ps(PerfSteps::kLatency);
+        LogLatency(s, false);
+    }
     if (!s.det_time_logged && DetTime::DeterministicReads() != 0) {
         s.det_time_logged = true;
         LOG_INFO(Lib_Pad, "jstars netplay: first frame-derived time read answered (frame {})", frame);
     }
     if (!predicting && s.load_barrier && s.phase == Phase::Linked) {
         // Lockstep (no prediction): the load gate as in delay-based play.
+        const PerfSteps::Scope ps(PerfSteps::kLoadGate);
         LoadGate(s, static_cast<s32>(frame), tl_player);
     }
+    const PerfSteps::Scope ps_after(PerfSteps::kAfter);
     AfterBoundary(s, static_cast<u64>(frame) + 1, !predicting || s.opt.replay); // the replay: every frame final
 }
 

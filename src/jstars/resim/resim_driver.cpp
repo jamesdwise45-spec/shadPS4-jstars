@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 J-Stars Victory VS+ PC contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "jstars/net/perf_steps.h"
 #include "jstars/resim/resim_driver.h"
 
 #include <algorithm>
@@ -228,6 +229,7 @@ Status Driver::DoSave(Snapshot::BoundaryFrame* f, Frame frame, uint64_t* checksu
         return Status::Ok;
     }
     Snapshot::SaveResult res;
+    const Net::PerfSteps::Scope ps(Net::PerfSteps::kSave);
     const Status st = snap_.Save(frame, &res, &f->ctx);
     if (st != Status::Ok) {
         return st;
@@ -293,6 +295,7 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
         if (q.frame + 1 != guest_) {
             return order("checksum");
         }
+        const Net::PerfSteps::Scope ps(Net::PerfSteps::kChecksum);
         uint64_t value = 0;
         std::array<uint64_t, Netcore::kMaxRegions> regions{};
         int nreg = 0;
@@ -312,6 +315,7 @@ bool Driver::RunOne(Snapshot::BoundaryFrame* f, const Request& q, bool* advanced
         return true;
     }
     case RequestKind::Load: {
+        const Net::PerfSteps::Scope ps(Net::PerfSteps::kLoad);
         if (q.slot < 0 || q.slot >= int(slots_.size()) || slots_[size_t(q.slot)] != q.frame) {
             return order("load");
         }

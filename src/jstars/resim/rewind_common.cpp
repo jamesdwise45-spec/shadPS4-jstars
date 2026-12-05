@@ -20,6 +20,8 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/threads/thread_state.h"
 #include "core/linker.h"
+#include "jstars/net/readable_cache.h"
+#include "jstars/net/perf_steps.h"
 #include "jstars/net/native_local.h"
 #include "jstars/m0/fight_root.h"
 #include "jstars/m0/m0_internal.h"
@@ -52,6 +54,7 @@ bool MainStack(u64 rsp, u64* addr, u64* size) {
 }
 
 bool ModuleBase(std::string_view mod, u64* out) {
+    const Net::PerfSteps::Scope ps(Net::PerfSteps::kModuleBase);
     auto* linker = Common::Singleton<Core::Linker>::Instance();
     for (s32 i = 0;; ++i) {
         Core::Module* m = linker->GetModule(i);
@@ -423,13 +426,25 @@ bool FightRead(u64 addr, void* dst, size_t n) {
     }
 #ifdef _WIN32
     bool known = false;
+    if (Net::ReadableCache::On()) {
+        // Readable ranges kept across frames, dropped by MapEpoch (net/readable_cache.h): the same answer as a fresh
+        // VirtualQuery, without paying one per item per frame.
+        if (!Net::ReadableCache::Readable(addr, n)) {
+            return false;
+        }
+        known = true;
+    }
     for (const auto& r : tl_readable) {
+        if (known) {
+            break;
+        }
         if (addr >= r.lo && addr + n <= r.hi) {
             known = true;
             break;
         }
     }
     if (!known) {
+        const Net::PerfSteps::Scope ps(Net::PerfSteps::kVQuery);
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof mbi) == 0 ||
             mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
@@ -446,6 +461,9 @@ bool FightRead(u64 addr, void* dst, size_t n) {
     // The range was readable when cached; a loader thread can unmap it before the copy.
     if (!M0::SafeCopy(dst, reinterpret_cast<const void*>(addr), n)) {
         tl_readable.clear();
+#ifdef _WIN32
+        Net::ReadableCache::Forget();
+#endif
         return false;
     }
     return true;
@@ -528,6 +546,16 @@ std::vector<u64> FightHashes() {
     for (const auto& it : FightItems()) {
         u64 a = 0;
         bytes.resize(it.size);
+        const bool cam = BattleCamera::ParseChain(it.chain) >= 0;
+        const s64 cam_t0 = cam && Net::PerfSteps::On() ? Net::PerfSteps::NowNs() : 0;
+        struct CamTime {
+            s64 t0;
+            ~CamTime() {
+                if (t0 != 0) {
+                    Net::PerfSteps::Add(Net::PerfSteps::kCamItem, Net::PerfSteps::NowNs() - t0);
+                }
+            }
+        } cam_time{cam_t0};
         if (!ItemAddress(it, &a) || !FightRead(a, bytes.data(), bytes.size())) {
             out.push_back(0);
             continue;
