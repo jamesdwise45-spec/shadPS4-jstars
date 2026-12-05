@@ -118,6 +118,8 @@ struct Tuning {
     float dash_start_drive = 14.0f; // loop drive the dash adds after the pick when H9 skips the start phase (14 u/s)
     bool dash_rm_comp = true;       // dash start phase: subtract the dash-in animation's own motion (run e: it ramps
                                     // 0.48 -> 1.39 u/tick over the last 5 start ticks on top of our speed)
+    bool dash_in_anim_skip = false; // H9 test: on the dash start tick (phase 1) move the playing animation to its last
+                                    // tick, for a phase branch on "animation finished" (op 1) / frame (op 16) [R]
     bool dash_in_skip = false;      // H9 (off: run e, the timer write did not end the start phase; the first-tick drive does the work): push the dash's script phase timer past the dash-in on the start tick
     float dash_in_seconds = 0.54f;  // dash-in length (16 ticks) [R: run c 0.54 cut phase 1 to 9 ticks, run d 2.0 did nothing]; the timer is *(P+0x150) +0x10 (state +0x18, s +0x1c)
     bool ls_hud_swap = true;        // H11: swap the player objects' fighter (HUD face / name / bars follow the switch)

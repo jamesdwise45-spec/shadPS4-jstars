@@ -51,6 +51,8 @@ constexpr std::array<u8, 13> kHitCopyPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0
                                                  0x56, 0x53, 0x50, 0x48, 0x89, 0xfb};
 constexpr u64 kRequest = 0x2eea0; // request(P, kind, kind, prio): msg 0x17 to the arbiter
 constexpr std::array<u8, 11> kRequestPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53};
+constexpr u64 kAnimHolder = 0x3cec0; // animation holder of a fighter index (probe reads only)
+constexpr std::array<u8, 12> kAnimHolderPrologue = {0x55, 0x48, 0x89, 0xe5, 0x89, 0xf8, 0x83, 0xf8, 0xff, 0x74, 0x39, 0x48};
 constexpr u64 kSnap = 0x2e680; // snap facing to a stick (P, &stick): the game's camera-relative direction
 constexpr std::array<u8, 10> kSnapPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec};
 
@@ -71,12 +73,14 @@ using PickFn = u64(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64);
 using RequestFn = u32(PS4_SYSV_ABI*)(u64, u32, u32, float);
 using SnapFn = void(PS4_SYSV_ABI*)(u64, u64);
 using SetDirFn = void(PS4_SYSV_ABI*)(u64, u64);
+using AnimHolderFn = u64(PS4_SYSV_ABI*)(s32);
 
 u64 g_base = 0;
 u64 g_block = 0; // absolute address of the Block
 PickFn g_pick = nullptr;
 PickFn g_hit = nullptr;
 RequestFn g_request = nullptr;
+AnimHolderFn g_anim_holder = nullptr; // 0x3cec0(fighter index): the motion's animation holder (read-only lookup)
 SnapFn g_snap = nullptr;
 std::atomic<bool> g_tried{false};
 std::atomic<bool> g_active{false};
@@ -615,6 +619,19 @@ void ProbePhaseTimer(const Fighter& f, u32 tick, bool start) {
 // H9: the action's script phase timer is *(P+0x150) +0x10 (found by the run b probe: elapsed +0x1c went 0 -> 0.167 s in
 // 5 dash ticks, state +0x18 = 1). Pushing elapsed past the dash-in length lets the script's phase-time branch (op 6,
 // 0x26450) move to the dash loop on the next update. Only below `below` (a fresh timer), never backwards.
+// The fighter's playing animation, as the motion component's getters reach it (0x4c000 / 0x4c080 / 0x4c0c0):
+// anim = *( *(0x3cec0(idx) + 0x30) + 0x20 ): +0x10 time (float), +0x60 bit 0 finished, +0x64 frame, *(+0) + 0x38
+// length. The script's phase branches test it: op 1 = finished (motion vslot +0x28), op 16 = frame (vslot +0x38),
+// op 6 = the phase timer (ctx + 0x10, run e: not what ends the dash-in).
+u64 AnimOf(u32 idx) {
+    if (g_anim_holder == nullptr) {
+        return 0;
+    }
+    const u64 h = g_anim_holder(s32(idx));
+    const u64 m = h ? Rd<u64>(h + 0x30) : 0;
+    return m ? Rd<u64>(m + 0x20) : 0;
+}
+
 bool SkipDashIn(const Fighter& f, const Tuning& t, float below) {
     const u64 ctx = Rd<u64>(f.P + 0x150);
     if (ctx < 0x10000) {
@@ -752,9 +769,15 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
             ProbePhaseTimer(f, tick, false);
             if (in.action == kActDash && s->dash_age < 24) {
                 const u64 ctx = Rd<u64>(f.P + 0x150);
-                LOG_INFO(Lib_Pad, "jstars move: H9 dash t{} age {} phase {} row {} timer st {} el {:.3f}", tick,
-                         s->dash_age, Rd<s32>(f.P + kPPhaseKind), Rd<s32>(f.P + 0x16c), Rd<u32>(ctx + 0x18),
-                         Rd<float>(ctx + 0x1c, -1.0f));
+                const u64 anim = AnimOf(f.idx);
+                const u64 adata = anim ? Rd<u64>(anim) : 0;
+                LOG_INFO(Lib_Pad,
+                         "jstars move: H9 dash t{} age {} phase {} row {} timer st {} el {:.3f} anim {:#x} t {:.3f} "
+                         "fin {} frame {} len {:.3f}",
+                         tick, s->dash_age, Rd<s32>(f.P + kPPhaseKind), Rd<s32>(f.P + 0x16c), Rd<u32>(ctx + 0x18),
+                         Rd<float>(ctx + 0x1c, -1.0f), anim, anim ? Rd<float>(anim + 0x10) : -1.0f,
+                         anim ? (Rd<u32>(anim + 0x60) & 1) : 9u, anim ? Rd<s32>(anim + 0x64) : -1,
+                         adata ? Rd<float>(adata + 0x38) : -1.0f);
             }
         }
         bool suppress = out.suppress_l2;
@@ -864,6 +887,16 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         if (t.dash_in_skip && t.dash && in.action == kActDash && in.action != pre_action) {
             in.dash_in_skipped = SkipDashIn(f, t, 1e9f);
         }
+        if (t.dash_in_anim_skip && t.dash && in.action == kActDash && in.action != pre_action &&
+            in.phase_kind == 1) {
+            const u64 anim = AnimOf(f.idx);
+            const u64 adata = anim ? Rd<u64>(anim) : 0;
+            const float len = adata ? Rd<float>(adata + 0x38) : 0.0f;
+            if (len > 0.05f && len < 10.0f) {
+                Wr<float>(anim + 0x10, len - 1.0f / 30.0f); // finishes on the motion's next update
+                LOG_INFO(Lib_Pad, "jstars move: H9 anim skip t{} f{} len {:.3f}", tick, f.idx, len);
+            }
+        }
         const PostOut out = Post(t, *s, in, pre_action);
         if (t.probe_phase_timer && s->last_event == kEvDashStart && s->last_event_tick == tick) {
             ProbePhaseTimer(f, tick, true);
@@ -941,6 +974,8 @@ void Install() {
         return;
     }
     g_request = reinterpret_cast<RequestFn>(g_base + kRequest);
+    g_anim_holder = Matches(kAnimHolder, kAnimHolderPrologue) ? reinterpret_cast<AnimHolderFn>(g_base + kAnimHolder)
+                                                              : nullptr;
     g_snap = reinterpret_cast<SnapFn>(g_base + kSnap);
     LoadTuning(true);
     if (!EntryHook(kHitCopy, kHitCopyPrologue, reinterpret_cast<void*>(&HitHook), &g_hit, "hit record copy") ||

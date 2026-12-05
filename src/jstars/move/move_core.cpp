@@ -118,6 +118,7 @@ void ForEachField(Tuning& t, F&& f) {
     f("dash_start_drive", t.dash_start_drive);
     f("dash_in_skip", t.dash_in_skip);
     f("dash_rm_comp", t.dash_rm_comp);
+    f("dash_in_anim_skip", t.dash_in_anim_skip);
     f("ls_hud_swap", t.ls_hud_swap);
     f("dash_in_seconds", t.dash_in_seconds);
     f("ls_suppress_l2", t.ls_suppress_l2);
