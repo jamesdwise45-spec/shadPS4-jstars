@@ -225,23 +225,31 @@ int main(int argc, char** argv) {
               "skid turn: yaw moved %.3f", AngleDiff(k.dash_yaw, 1.0f));
     }
 
-    { // dash cancel: only after a connect in the current action, never in hitstun
+    { // H6 (owner revision 12-05): R2 straight out of an attack does not cancel; direct_dash_cancel brings it back
         Tuning t;
         FighterState s = Fresh(23);
         s.action_tick = 400;
+        OnConnect(s, 402, 23);
         PreIn in = Idle(405, 23);
         in.r2 = {true, true};
-        PreOut o = Pre(t, s, in);
-        CHECK(o.request < 0, "no connect yet: no cancel");
-        OnConnect(s, 406, 23);
-        in.tick = 407;
-        in.r2 = {false, false};
-        o = Pre(t, s, in);
-        CHECK(o.request == kActDash, "buffered R2 cancels after the connect");
+        CHECK(Pre(t, s, in).request < 0, "R2 out of an attack: no cancel");
+        Tuning d;
+        d.direct_dash_cancel = true;
+        d.cancel_on_whiff = false;
+        FighterState e = Fresh(23);
+        e.action_tick = 400;
+        PreIn ei = Idle(401, 23);
+        ei.r2 = {true, true};
+        CHECK(Pre(d, e, ei).request < 0, "direct (comparison switch): no connect yet");
+        OnConnect(e, 402, 23);
+        ei.tick = 403;
+        ei.r2 = {false, false};
+        CHECK(Pre(d, e, ei).request == kActDash, "direct (comparison switch): buffered R2 after the connect");
         FighterState h = Fresh(56);
         OnConnect(h, 500, 56);
         PreIn hs = Idle(501, 56); // 56: hitstun (MOVEMENT_BASELINE.md)
-        hs.r2 = {true, true};
+        hs.r1 = {true, true};
+        hs.cross = {true, true};
         CHECK(Pre(t, h, hs).request < 0, "never in hitstun");
     }
 
@@ -304,6 +312,128 @@ int main(int argc, char** argv) {
         st.r1 = {true, true};
         st.target_ok = true;
         CHECK(Pre(t, n, st).request < 0, "standing R1 stays the game's own guard");
+    }
+
+    { // H6: block cancel (R1) on a whiff -> guard; R2 buffered on that tick dashes on the guard's first tick
+        Tuning t;
+        FighterState s = Fresh(23);
+        s.action_tick = 900;
+        PreIn w = Idle(902, 23);
+        w.r1 = {true, true};
+        CHECK(Pre(t, s, w).request < 0, "whiff: not before cancel_delay_whiff");
+        PreIn in = Idle(904, 23);
+        in.r1 = {true, false};
+        in.r2 = {true, true};
+        in.vel_x = 5.0f;
+        in.target_ok = true;
+        PreOut o = Pre(t, s, in);
+        CHECK(o.request == kActGuard && (s.flags & kFlagBlockCancel) && (s.flags & kFlagPreset),
+              "R1 (buffered) cancels the attack into guard, moving = slide");
+        PostOut po = Post(t, s, After(904, kActGuard), 23);
+        CHECK(po.set_impulse && std::fabs(po.imp_x - 5.0f) < 1e-3f, "the guard slides with the current speed");
+        PreIn g = Idle(905, kActGuard);
+        g.r1 = {true, false};
+        o = Pre(t, s, g);
+        CHECK(o.request == kActDash, "R2 from the block-cancel guard on its first tick");
+        Post(t, s, After(905, kActDash), kActGuard);
+        CHECK((s.flags & kFlagBlockCancel) == 0 && s.dash_spd == t.dash_burst_speed, "dash at full burst speed");
+        FighterState f = Fresh(23);
+        f.action_tick = 900;
+        PreIn fi = Idle(904, 23);
+        fi.r1 = {true, true};
+        Pre(t, f, fi);
+        Post(t, f, After(904, kActGuard), 23);
+        PreIn fl = Idle(905, kActGuard);
+        fl.r1 = {true, false};
+        fl.lx = 1.0f;
+        CHECK(Pre(t, f, fl).request == kActStep, "R1 + flick from the block-cancel guard = step");
+        FighterState j = Fresh(24);
+        j.action_tick = 950;
+        PreIn ji = Idle(960, 24);
+        ji.cross = {true, true};
+        CHECK(Pre(t, j, ji).request == kActJump, "Cross cancels into a jump");
+        FighterState m = Fresh(kActDash);
+        m.flags |= kFlagDash;
+        m.dash_yaw = 0;
+        m.dash_spd = 16;
+        m.flags |= kFlagSlide;
+        m.slide_z = 12;
+        m.slide_fric = 3;
+        PreIn sq = Idle(970, kActGuard);
+        sq.square = {true, true};
+        CHECK(Pre(t, m, sq).request == t.followup_attack, "Square out of a guard-slide = follow-up attack");
+        po = Post(t, m, After(970, t.followup_attack), kActGuard);
+        CHECK(po.set_impulse && po.imp_z > 10.0f, "the follow-up attack keeps the slide");
+    }
+
+    { // H7: a dash jump carries the speed; drift bends it with limited acceleration; landing keeps it
+        Tuning t;
+        FighterState s = Fresh(kActDash);
+        s.flags |= kFlagDash;
+        s.dash_yaw = 0;
+        s.dash_spd = 16;
+        PreIn in = Idle(1000, kActDash);
+        Pre(t, s, in);
+        PostOut po = Post(t, s, After(1000, kActJump), kActDash);
+        CHECK((s.flags & kFlagAir) && std::fabs(s.slide_z - 16) < 1e-3f && po.set_impulse, "jump carries the dash");
+        PreIn a = Idle(1001, kActJump);
+        a.grounded = false;
+        a.phase_kind = 4;
+        a.stick_yaw_ok = true;
+        a.stick_yaw = pi / 2;
+        a.lx = 1;
+        Pre(t, s, a);
+        CHECK(s.slide_x > 1.0f && s.slide_x <= t.air_accel + 1e-3f && s.slide_z < 16 && s.slide_z > 15,
+              "drift adds air_accel sideways, friction slows the carry");
+        Post(t, s, After(1001, kActJump), kActJump);
+        PreIn l = Idle(1030, kActJump);
+        l.phase_kind = 5;
+        l.r1 = {true, false};
+        PreOut lo = Pre(t, s, l);
+        CHECK(lo.request == kActGuard && (s.flags & kFlagPreset) && !(s.flags & kFlagAir),
+              "landing with R1 held = guard-slide with the air speed");
+    }
+
+    { // H8: wavedash in the squat = straight into a guard-slide at wd speed; airborne = forced down first
+        Tuning t;
+        FighterState s = Fresh(kActStand);
+        Post(t, s, After(1100, kActJump), kActStand);
+        PreIn q = Idle(1101, kActJump);
+        q.phase_kind = 0;
+        q.r1 = {true, true};
+        q.stick_yaw_ok = true;
+        q.stick_yaw = 0;
+        q.ly = 1;
+        PreOut o = Pre(t, s, q);
+        CHECK(o.request == kActGuard && std::fabs(s.preset_z - t.wd_speed) < 1e-3f, "squat wavedash");
+        FighterState a = Fresh(kActStand);
+        Post(t, a, After(1200, kActJump), kActStand);
+        PreIn air = q;
+        air.tick = 1203;
+        air.grounded = false;
+        air.phase_kind = 4;
+        o = Pre(t, a, air);
+        CHECK(o.request < 0 && o.kick_gravity_t && (a.flags & kFlagWavedash), "airborne wavedash goes down first");
+        PreIn land = Idle(1204, kActJump);
+        land.phase_kind = 5;
+        o = Pre(t, a, land);
+        CHECK(o.request == kActGuard && (a.flags & kFlagPreset), "and slides on landing");
+    }
+
+    { // H10: a reversal changes the velocity at once, the facing over face_smooth_ticks
+        Tuning t;
+        FighterState s = Fresh(kActDash);
+        s.flags |= kFlagDash;
+        s.dash_yaw = s.face_yaw = 0;
+        s.dash_spd = 16;
+        s.dash_age = 1;
+        PreIn in = Idle(1300, kActDash);
+        in.r2 = {true, true};
+        in.stick_yaw_ok = true;
+        in.stick_yaw = pi;
+        PreOut o = Pre(t, s, in);
+        CHECK(std::fabs(std::fabs(s.dash_yaw) - pi) < 1e-3f && std::fabs(o.yaw) > 0.9f && std::fabs(o.yaw) < 1.2f,
+              "reversal: dash yaw flips, facing turns a third (%.2f)", o.yaw);
     }
 
     return Check::Finish("move_core_test");

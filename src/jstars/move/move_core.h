@@ -53,7 +53,7 @@ struct Tuning {
     float dash_burst_speed = 16.0f;    // speed of the burst (first dash_burst_ticks ticks)
     float dash_run_speed = 14.0f;      // speed while R2 stays held after the burst (stock dash loop: 14)
     int dash_burst_ticks = 6;          // length of the burst
-    int dash_rhythm_ticks = 3;         // last ticks of the burst where a re-dash keeps top speed
+    int dash_rhythm_ticks = 4;         // last ticks of the burst where a re-dash keeps top speed
     float dash_turn_slow = 30.0f;      // turn rate (deg/tick) at speed 0
     float dash_turn_fast = 6.0f;       // turn rate (deg/tick) at burst speed
     float dash_skid_angle = 100.0f;    // stick this far from the dash direction = skid turn
@@ -64,8 +64,18 @@ struct Tuning {
     float dash_settle_decel = 1.0f;    // speed lost per tick from burst to run speed
     float dash_stop_friction = 6.0f;   // skid after release: the game's impulse decay (per second, P+0xad0)
 
-    // 4. dash cancel (R2 during an attack after it connected)
-    std::vector<int> cancel_actions; // action ids that may be cancelled; empty = the built-in list (23..46, 88..97)
+    // 4. combo cancels (H6, owner revision 12-05): out of an attack of cancel_actions, from the window start through
+    // the end of the action, only R1 (block cancel: straight into guard, a moving fighter slides) and Cross (jump
+    // cancel) cancel directly. Movement comes out of the block-cancel guard: R2 = dash, R1 + flick = step.
+    std::vector<int> cancel_actions; // empty = the built-in list (23..46, 88..133; hitstun and 83 never)
+    int cancel_delay_hit = 1;        // window opens this many ticks after the attack connected (hit hook)
+    int cancel_delay_block = 1;      // same after a guarded hit (needs a block event: not separated yet, see notes)
+    bool cancel_on_whiff = true;     // owner 12-05: whiffs cancel too ...
+    int cancel_delay_whiff = 4;      // ... this many ticks after the attack started (active frames not read yet)
+    bool direct_dash_cancel = false; // the earlier rule (R2 straight out of an attack), kept for comparison
+    int bc_move_delay_ticks = 0;     // the block-cancel guard takes R2 / step this many ticks after it started
+    float step_flick = 0.7f;         // left stick flick (from below stick_deadzone to this within 2 ticks) = step
+    int followup_attack = 23;        // Square out of a dash / slide requests this action (-1 = off; 23 = rush 1)
 
     // 5. movement is free: no stamina spent by these action ids
     std::vector<int> free_actions; // empty = the built-in list (8, 9, 10, 11, 16, 22)
@@ -73,6 +83,25 @@ struct Tuning {
     // 6. guard-slide (R1 during a dash or run keeps the speed)
     float slide_friction = 3.0f; // impulse decay while sliding (per second, P+0xad0)
     float slide_min_speed = 1.0f; // slower than this: no slide (stock dead stop)
+
+    // 7. air movement (H7): ground speed carried into the jump, stick drift with acceleration, landing keeps it
+    bool air_carry = true;
+    float air_friction = 0.6f;   // per second, on the carried horizontal speed
+    float air_accel = 1.2f;      // u/s gained per tick toward the stick (full tilt)
+    float air_max_speed = 8.2f;  // drift alone accelerates up to this (stock run jump carry 8.2); faster carry decays
+    bool land_carry = true;      // landing keeps the horizontal speed (skid, or guard-slide with R1 held)
+
+    // 8. wavedash (H8): R1 + stick in the jump squat or low / early in the air = down into a guard-slide
+    bool wavedash = true;
+    int wd_window = 6;           // airborne ticks after takeoff that still count
+    float wd_height = 1.5f;      // or: lower than this above the takeoff height
+    float wd_speed = 18.0f;      // slide speed at full stick tilt (scaled by tilt)
+    float wd_friction = 4.0f;    // slide friction (per second)
+    float wd_fall_t = 8.0f;      // gravity time forced on an airborne wavedash (lands in about 1 tick)
+
+    // 10. direction changes (H10)
+    int face_smooth_ticks = 3;   // the facing turns to a new dash direction over this many ticks (1 = snap);
+                                 // the velocity changes on the input tick
 
     bool InHitstun(int action) const {
         return action >= hitstun_lo && action <= hitstun_hi;
@@ -96,7 +125,7 @@ inline constexpr int kActStand = 0, kActGuard = 1, kActTurn = 4, kActJump = 8, k
 
 // ---- per-fighter state (guest memory, fixed layout) -----------------------------------------------------------------
 
-inline constexpr std::uint32_t kStateMagic = 0x3156534du; // "MSV1"
+inline constexpr std::uint32_t kStateMagic = 0x3256534du; // "MSV2" (192-byte layout)
 
 struct FighterState {
     std::uint32_t magic;
@@ -124,14 +153,29 @@ struct FighterState {
     float slide_fric;           // its friction (per second)
     std::uint32_t guard_until;  // R1 (guard-slide) buffered until this tick + 1
     float keep_yaw;             // facing kept through a guard-slide start (kFlagKeepYaw)
-    std::uint32_t reserved[4];
+    std::uint32_t xjump_until;  // Cross buffered (cancel / dash / skid jump)
+    std::uint32_t step_until;   // left stick flick buffered (step out of R1)
+    float lmag1, lmag2;         // left stick magnitude one and two ticks ago
+    std::uint32_t sq_until;     // Square buffered (follow-up attack out of a dash / slide)
+    float face_yaw;             // shown facing while our dash runs (smoothed toward dash_yaw)
+    std::int32_t air_ticks;     // airborne ticks of the current jump
+    float takeoff_y;            // height at the jump start
+    float preset_x, preset_z;   // slide velocity for the next guard start (kFlagPreset)
+    float preset_fric;
+    float pos_y_pre;            // height seen in this tick's Pre
+    std::uint32_t reserved[8];
 };
-static_assert(sizeof(FighterState) == 128);
+static_assert(sizeof(FighterState) == 192);
 
 inline constexpr std::uint32_t kFlagFastFall = 1u << 0;
 inline constexpr std::uint32_t kFlagDash = 1u << 1;    // our dash model runs this action
 inline constexpr std::uint32_t kFlagSlide = 1u << 2;   // guard-slide (or dash skid) carried into the action
 inline constexpr std::uint32_t kFlagStopping = 1u << 3; // we requested the end of the dash
+inline constexpr std::uint32_t kFlagPreset = 1u << 5;      // the next guard start slides with preset_x/z
+inline constexpr std::uint32_t kFlagAir = 1u << 6;         // we own the horizontal air velocity (slide_x/z)
+inline constexpr std::uint32_t kFlagBlockJumped = 1u << 7; // this jump came from a block jump
+inline constexpr std::uint32_t kFlagWavedash = 1u << 8;    // airborne wavedash: down now, guard-slide on landing
+inline constexpr std::uint32_t kFlagBlockCancel = 1u << 9; // this guard came from a block cancel (R1 out of an attack)
 inline constexpr std::uint32_t kFlagKeepYaw = 1u << 4;  // guard-slide start: facing pointed at the target for the
                                                         // pick (no auto-turn), put back to keep_yaw after it
 
@@ -150,6 +194,15 @@ enum Event : std::int32_t {
     kEvStaminaKept = 11,
     kEvDashRequest = 12,
     kEvGuardRequest = 13, // R1 in a run / dash / skid: guard requested natively, facing kept
+    kEvCancelGuard = 14,  // R1 out of an attack (block cancel)
+    kEvCancelStep = 15,
+    kEvCancelJump = 16,
+    kEvFollowup = 17,     // Square out of a dash / slide
+    kEvAirCarry = 18,     // jump started with the ground speed
+    kEvLand = 19,         // landing kept the air speed
+    kEvWavedash = 20,
+    kEvSlideStep = 21,
+    kEvMoveJump = 22,     // Cross out of a dash / skid
 };
 
 inline constexpr std::uint32_t kBlockMagic = 0x564f4d4au; // "JMOV"
@@ -163,7 +216,7 @@ struct Block {
     std::uint32_t reserved[11];
     FighterState f[kMaxFighters];
 };
-static_assert(sizeof(Block) == 64 + 128 * kMaxFighters);
+static_assert(sizeof(Block) == 64 + 192 * kMaxFighters); // 1792 B: fits the 2048 B tail (eboot+0x82f800)
 
 // ---- per-tick rules -----------------------------------------------------------------------------------------------
 
@@ -177,10 +230,11 @@ struct PreIn {
     int action = 0;
     int phase_kind = 0;
     bool grounded = true;
-    Buttons cross, r1, r2;
+    Buttons cross, r1, r2, square;
     float lx = 0, ly = 0; // left stick (game floats, -1..1)
     float ry = 0;         // right stick y, down = +1 (camera invert undone)
     float yaw = 0;        // facing (rad)
+    float pos_y = 0;      // height (u)
     bool stick_yaw_ok = false;
     float stick_yaw = 0;  // world yaw of the left stick (the game's own camera math), valid if stick_yaw_ok
     bool target_ok = false;

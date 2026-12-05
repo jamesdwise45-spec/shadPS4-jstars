@@ -91,9 +91,29 @@ void ForEachField(Tuning& t, F&& f) {
     f("dash_settle_decel", t.dash_settle_decel);
     f("dash_stop_friction", t.dash_stop_friction);
     f("cancel_actions", t.cancel_actions);
+    f("cancel_delay_hit", t.cancel_delay_hit);
+    f("cancel_delay_block", t.cancel_delay_block);
+    f("cancel_on_whiff", t.cancel_on_whiff);
+    f("cancel_delay_whiff", t.cancel_delay_whiff);
+    f("direct_dash_cancel", t.direct_dash_cancel);
+    f("bc_move_delay_ticks", t.bc_move_delay_ticks);
+    f("step_flick", t.step_flick);
+    f("followup_attack", t.followup_attack);
     f("free_actions", t.free_actions);
     f("slide_friction", t.slide_friction);
     f("slide_min_speed", t.slide_min_speed);
+    f("air_carry", t.air_carry);
+    f("air_friction", t.air_friction);
+    f("air_accel", t.air_accel);
+    f("air_max_speed", t.air_max_speed);
+    f("land_carry", t.land_carry);
+    f("wavedash", t.wavedash);
+    f("wd_window", t.wd_window);
+    f("wd_height", t.wd_height);
+    f("wd_speed", t.wd_speed);
+    f("wd_friction", t.wd_friction);
+    f("wd_fall_t", t.wd_fall_t);
+    f("face_smooth_ticks", t.face_smooth_ticks);
 }
 
 } // namespace
@@ -104,7 +124,9 @@ float AngleDiff(float a, float b) {
 
 bool Tuning::CancelAllowed(int action) const {
     if (cancel_actions.empty()) {
-        return (action >= 23 && action <= 46) || (action >= 88 && action <= 97);
+        // ground strings, dash attack and other attacks (23..46), finishers / specials (88..133); never hitstun /
+        // reactions (47..82) or the charge (83). Ids above 97 are not individually confirmed (MOVEMENT_V1_RESULTS 8).
+        return ((action >= 23 && action <= 46) || (action >= 88 && action <= 133)) && !InHitstun(action);
     }
     return std::find(cancel_actions.begin(), cancel_actions.end(), action) != cancel_actions.end();
 }
@@ -217,6 +239,51 @@ void OnConnect(FighterState& s, std::uint32_t tick, int action) {
     s.hit_action = action;
 }
 
+namespace {
+
+bool Airborne(int action) {
+    return action == kActJump || action == 9 || action == kActFreeFall;
+}
+
+// Direction (rad) for a slide out of an attack / wavedash: the stick, else the current velocity, else the facing.
+float SlideYaw(const Tuning& t, const FighterState& s, const PreIn& in) {
+    if (in.stick_yaw_ok) {
+        return in.stick_yaw;
+    }
+    if (std::hypot(in.vel_x, in.vel_z) >= t.slide_min_speed) {
+        return std::atan2(in.vel_x, in.vel_z);
+    }
+    return in.yaw;
+}
+
+void Preset(FighterState& s, float yaw, float speed, float fric) {
+    s.preset_x = std::sin(yaw) * speed;
+    s.preset_z = std::cos(yaw) * speed;
+    s.preset_fric = fric;
+    s.flags |= kFlagPreset;
+}
+
+// Guard requested natively with the facing kept (no auto-turn): for the pick the facing points at the target.
+void RequestGuard(PreOut& out, FighterState& s, const PreIn& in, float keep) {
+    out.request = kActGuard;
+    s.flags |= kFlagKeepYaw;
+    s.keep_yaw = keep;
+    if (in.target_ok) {
+        out.set_yaw = true;
+        out.yaw = in.target_yaw;
+    }
+}
+
+// Turn the shown facing toward `want`, finishing a change over about face_smooth_ticks ticks (min 15 deg/tick).
+float Smooth(const Tuning& t, float face, float want) {
+    const float d = AngleDiff(want, face);
+    const int n = std::max(1, t.face_smooth_ticks);
+    const float step = std::max(std::fabs(d) / float(n), Rad(15.0f));
+    return Wrap(face + std::clamp(d, -step, step));
+}
+
+} // namespace
+
 PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
     PreOut out;
     const std::uint32_t tick = in.tick;
@@ -224,10 +291,30 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
     s.stamina_pre = in.stamina;
     const int buf = std::max(1, t.buffer_ticks);
     const bool hitstun = t.InHitstun(in.action);
+    const bool our_dash = in.action == kActDash && (s.flags & kFlagDash) != 0;
+    const bool sliding = (s.flags & kFlagSlide) != 0 &&
+                         (in.action == kActStand || in.action == kActGuard || in.action == kActTurn);
+
+    // ---- input buffers ----------------------------------------------------------------------------------------------
     if (in.r2.pressed) {
         s.dash_until = tick + buf;
         s.cancel_until = tick + buf;
     }
+    if (in.r1.pressed) {
+        s.guard_until = tick + buf;
+    }
+    if (in.cross.pressed) {
+        s.xjump_until = tick + buf;
+    }
+    if (in.square.pressed) {
+        s.sq_until = tick + buf;
+    }
+    const float mag = std::hypot(in.lx, in.ly);
+    if (mag >= t.step_flick && std::min(s.lmag1, s.lmag2) < t.stick_deadzone) {
+        s.step_until = tick + buf;
+    }
+    s.lmag2 = s.lmag1;
+    s.lmag1 = mag;
 
     // ---- 1. fast fall -------------------------------------------------------------------------------------------
     {
@@ -262,6 +349,7 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
             if (s.cross_tick != 0 && tick + 1 - s.cross_tick <= std::uint32_t(t.bj_window)) {
                 s.jump_until = tick + buf;
                 s.cross_tick = 0;
+                s.flags |= kFlagBlockJumped;
                 Note(s, kEvBlockJump, tick);
             } else {
                 s.cross_tick = tick + 1;
@@ -275,21 +363,55 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
         }
     }
 
-    // ---- 4. dash cancel ---------------------------------------------------------------------------------------------
-    if (t.dash_cancel && out.request < 0 && Live(s.cancel_until, tick) && !hitstun && t.CancelAllowed(in.action) &&
-        s.hit_tick != 0 && s.hit_action == in.action && s.hit_tick - 1 >= s.action_tick && !in.queue_full) {
-        out.request = kActDash;
-        s.cancel_until = 0;
-        s.dash_until = 0;
-        Note(s, kEvDashCancel, tick);
-        if (in.stick_yaw_ok) {
-            out.set_yaw = true;
-            out.yaw = in.stick_yaw;
+    // ---- 4. combo movement cancels (H6) ---------------------------------------------------------------------------
+    // Window: after a connect (hit hook, cancel_delay_hit) or, with cancel_on_whiff, cancel_delay_whiff ticks after
+    // the attack started; through the end of the action. Guarded hits: the hook does not tell hit from block, so they
+    // use the hit delay when the hook fires and the whiff rule otherwise.
+    const bool attack = t.dash_cancel && t.CancelAllowed(in.action) && !hitstun;
+    const bool connected = s.hit_tick != 0 && s.hit_action == in.action && s.hit_tick - 1 >= s.action_tick;
+    bool window = false;
+    if (attack) {
+        if (connected && tick + 1 >= s.hit_tick + std::uint32_t(std::max(0, t.cancel_delay_hit))) {
+            window = true;
+        }
+        if (t.cancel_on_whiff && tick >= s.action_tick + std::uint32_t(std::max(0, t.cancel_delay_whiff))) {
+            window = true;
         }
     }
+    if (window && out.request < 0 && in.grounded && !in.queue_full) {
+        if (t.direct_dash_cancel && Live(s.cancel_until, tick)) {
+            out.request = kActDash;
+            Note(s, kEvDashCancel, tick);
+            if (in.stick_yaw_ok) {
+                out.set_yaw = true;
+                out.yaw = in.stick_yaw;
+            } else if (in.target_ok) {
+                out.set_yaw = true;
+                out.yaw = in.target_yaw;
+            }
+            s.cancel_until = s.dash_until = 0;
+        } else if (!in.r1.held && Live(s.xjump_until, tick)) {
+            out.request = kActJump; // jump cancel: the momentum goes into the air (Post, H7)
+            s.xjump_until = 0;
+            Note(s, kEvCancelJump, tick);
+        } else if (in.r1.held && Live(s.guard_until, tick)) {
+            // block cancel: guard with the facing kept; a moving fighter slides with its current speed. R2 / a flick
+            // stay buffered for the guard's first tick (attack -> R1 -> R2 is the combo extender).
+            RequestGuard(out, s, in, in.yaw);
+            s.flags |= kFlagBlockCancel;
+            const float v = std::hypot(in.vel_x, in.vel_z);
+            if (t.guard_slide && v >= t.slide_min_speed) {
+                Preset(s, std::atan2(in.vel_x, in.vel_z), v, t.slide_friction);
+            }
+            s.guard_until = 0;
+            Note(s, kEvCancelGuard, tick);
+        }
+    }
+    const bool bc_guard = in.action == kActGuard && (s.flags & kFlagBlockCancel) != 0;
+    const bool bc_ready = bc_guard && tick >= s.action_tick + std::uint32_t(std::max(0, t.bc_move_delay_ticks));
 
     // ---- 3. ground dash ---------------------------------------------------------------------------------------------
-    if (t.dash && in.action == kActDash && (s.flags & kFlagDash) != 0) {
+    if (t.dash && our_dash) {
         ++s.dash_age;
         const int b = std::max(1, t.dash_burst_ticks);
         const int w = std::clamp(t.dash_rhythm_ticks, 0, b);
@@ -327,15 +449,16 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
         } else if (s.dash_spd > target && target > 0) {
             s.dash_spd = std::max(target, s.dash_spd - t.dash_settle_decel);
         }
+        s.face_yaw = Smooth(t, s.face_yaw, s.dash_yaw);
         if (!in.r2.held && s.dash_age >= b && (s.flags & kFlagStopping) == 0 && out.request < 0 && !in.queue_full) {
             out.request = kActStand;
             s.flags |= kFlagStopping;
             Note(s, kEvDashStop, tick);
         }
         out.set_yaw = true;
-        out.yaw = s.dash_yaw;
+        out.yaw = s.face_yaw;
     } else if (t.dash && out.request < 0 && Live(s.dash_until, tick) && in.grounded && !hitstun &&
-               Startable(in.action) && !in.queue_full) {
+               Startable(in.action) && (!bc_guard || bc_ready) && !in.queue_full) {
         out.request = kActDash;
         Note(s, kEvDashRequest, tick);
         // face the dash direction first, so the arbiter has no reason to insert a turn
@@ -351,32 +474,117 @@ PreOut Pre(const Tuning& t, FighterState& s, const PreIn& in) {
         s.dash_until = 0;
     }
 
+    // ---- moves out of a dash or a slide: jump (Cross), follow-up attack (Square), step (R1 + flick) ----------------
+    if ((our_dash || sliding) && out.request < 0 && in.grounded && !in.queue_full) {
+        if (!in.r1.held && Live(s.xjump_until, tick)) {
+            out.request = kActJump;
+            s.xjump_until = 0;
+            Note(s, kEvMoveJump, tick);
+        } else if (t.followup_attack >= 0 && Live(s.sq_until, tick)) {
+            out.request = t.followup_attack;
+            s.sq_until = 0;
+            Note(s, kEvFollowup, tick);
+        }
+    }
+    // step: R1 held + a stick flick in a guard-slide or the block-cancel guard
+    if (out.request < 0 && in.action == kActGuard && (sliding || bc_ready) && in.r1.held && Live(s.step_until, tick) &&
+        in.grounded && !in.queue_full) {
+        out.request = kActStep;
+        s.step_until = 0;
+        Note(s, kEvSlideStep, tick);
+    }
+
     // ---- 6. guard-slide start (owner 12-05: skip the auto-turn) -------------------------------------------------------
     // R1 in a run, our dash or a skid goes straight into guard with the current facing. The arbiter inserts its
     // auto-turn (id 4) when the facing is far from the lock target, so for the pick the facing points at the target
     // (out.set_yaw) and Post puts the old facing back (kFlagKeepYaw).
-    if (in.r1.pressed) {
-        s.guard_until = tick + buf;
-    }
     if (in.action == kActGuard) {
         s.guard_until = 0;
     }
-    const bool moving = in.action == kActRun || (in.action == kActDash && (s.flags & kFlagDash) != 0) ||
+    const bool moving = in.action == kActRun || our_dash ||
                         ((in.action == kActStand || in.action == kActTurn) && (s.flags & kFlagSlide) != 0);
     if (t.guard_slide && moving && Live(s.guard_until, tick) && in.r1.held && in.grounded && !hitstun &&
         out.request < 0 && !in.queue_full) {
-        out.request = kActGuard;
-        s.flags |= kFlagKeepYaw;
-        s.keep_yaw = in.action == kActDash && (s.flags & kFlagDash) != 0 ? s.dash_yaw : in.yaw;
-        if (in.target_ok) {
-            out.set_yaw = true;
-            out.yaw = in.target_yaw;
-        }
+        RequestGuard(out, s, in, our_dash ? s.face_yaw : in.yaw);
         Note(s, kEvGuardRequest, tick);
+    }
+
+    // ---- 8. wavedash: R1 + stick in the squat or low / early in the air --------------------------------------------
+    const bool squat = in.action == kActJump && in.phase_kind == 0 && in.grounded;
+    if (in.action == kActJump && !in.grounded) {
+        ++s.air_ticks;
+    }
+    if (t.wavedash && (s.flags & kFlagWavedash) == 0 && !hitstun && in.stick_yaw_ok && in.r1.held &&
+        (in.r1.pressed || Live(s.step_until, tick) || (s.flags & kFlagBlockJumped) != 0)) {
+        const bool low = !in.grounded && Airborne(in.action) &&
+                         (s.air_ticks <= t.wd_window || in.pos_y - s.takeoff_y < t.wd_height);
+        if (squat || low) {
+            const float norm = std::clamp((mag - t.stick_deadzone) / std::max(1e-3f, 1 - t.stick_deadzone), 0.f, 1.f);
+            const float speed = t.wd_speed * (0.5f + 0.5f * norm);
+            Preset(s, in.stick_yaw, speed, t.wd_friction);
+            Note(s, kEvWavedash, tick);
+            if (squat && !in.queue_full && (out.request < 0 || out.request == kActJump)) {
+                RequestGuard(out, s, in, in.yaw); // still on the ground: straight into the slide
+                s.jump_until = 0;
+                s.flags &= ~(kFlagAir | kFlagBlockJumped);
+            } else if (low) {
+                s.flags |= kFlagWavedash; // down now; the slide starts on landing
+                s.slide_x = s.preset_x;
+                s.slide_z = s.preset_z;
+            }
+        }
+    }
+    if (s.flags & kFlagWavedash) {
+        out.kick_gravity_t = true;
+        out.gravity_t = t.wd_fall_t;
+    }
+
+    // ---- 7. air: carried speed + drift; landing keeps it ---------------------------------------------------------
+    if ((s.flags & kFlagAir) != 0) {
+        if (hitstun) {
+            s.flags &= ~(kFlagAir | kFlagWavedash | kFlagBlockJumped);
+        } else if (in.grounded && !(in.action == kActJump && in.phase_kind == 0)) {
+            // landed (the landing action, or the jump's last tick on the ground)
+            const float vx = s.slide_x, vz = s.slide_z;
+            const bool wd = (s.flags & kFlagWavedash) != 0;
+            s.flags &= ~(kFlagAir | kFlagWavedash | kFlagBlockJumped);
+            if (t.land_carry || wd) {
+                if ((wd || in.r1.held) && t.guard_slide && !in.queue_full &&
+                    (out.request < 0 || out.request == kActJump)) {
+                    if (!wd) {
+                        Preset(s, std::atan2(vx, vz), std::hypot(vx, vz), t.slide_friction);
+                    }
+                    RequestGuard(out, s, in, in.yaw);
+                } else if (std::hypot(vx, vz) >= t.slide_min_speed) {
+                    s.flags |= kFlagSlide; // skid in the landing (stand), dash stop friction
+                    s.slide_x = vx;
+                    s.slide_z = vz;
+                    s.slide_fric = t.dash_stop_friction;
+                }
+                Note(s, kEvLand, tick);
+            }
+        } else if (!in.grounded && (s.flags & kFlagWavedash) == 0) {
+            const float keep = std::max(0.0f, 1.0f - t.air_friction * kTick);
+            float vx = s.slide_x * keep, vz = s.slide_z * keep;
+            const float cap = std::max(t.air_max_speed, std::hypot(vx, vz));
+            if (in.stick_yaw_ok) {
+                const float a = t.air_accel * std::min(1.0f, mag);
+                vx += std::sin(in.stick_yaw) * a;
+                vz += std::cos(in.stick_yaw) * a;
+            }
+            const float sp = std::hypot(vx, vz);
+            if (sp > cap && sp > 0) {
+                vx *= cap / sp;
+                vz *= cap / sp;
+            }
+            s.slide_x = vx;
+            s.slide_z = vz;
+        }
     }
 
     s.vel_x = in.vel_x;
     s.vel_z = in.vel_z;
+    s.pos_y_pre = in.pos_y;
     return out;
 }
 
@@ -398,29 +606,46 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         }
     }
 
-    // ---- 6. momentum out of a dash or run -----------------------------------------------------------------------------
+    // ---- 6. momentum out of a dash, run, slide or attack cancel -------------------------------------------------------
     if (changed) {
         const bool from_dash = pre_action == kActDash && (s.flags & kFlagDash) != 0;
         const bool from_run = pre_action == kActRun;
-        const bool from_skid = (pre_action == kActStand || pre_action == kActTurn) && (s.flags & kFlagSlide) != 0;
+        const bool from_skid = (pre_action == kActStand || pre_action == kActTurn || pre_action == kActGuard ||
+                                pre_action == t.followup_attack) &&
+                               (s.flags & kFlagSlide) != 0;
         float vx = s.vel_x, vz = s.vel_z;
         if (from_dash) {
             vx = std::sin(s.dash_yaw) * s.dash_spd;
             vz = std::cos(s.dash_yaw) * s.dash_spd;
+        } else if (from_skid) {
+            vx = s.slide_x;
+            vz = s.slide_z;
         }
         const float speed = std::hypot(vx, vz);
         float fric = -1;
-        if (in.action == kActGuard && t.guard_slide && (from_dash || from_run || from_skid) &&
-            speed >= t.slide_min_speed) {
+        if (in.action == kActGuard && (s.flags & kFlagPreset) != 0) {
+            vx = s.preset_x; // attack cancel or wavedash: the preset slide
+            vz = s.preset_z;
+            fric = s.preset_fric;
+            Note(s, kEvSlide, tick);
+        } else if (in.action == kActGuard && t.guard_slide && (from_dash || from_run || from_skid) &&
+                   speed >= t.slide_min_speed) {
             fric = t.slide_friction;
             Note(s, kEvSlide, tick);
         } else if (in.action == kActStand && from_dash && (s.flags & kFlagStopping) != 0) {
             fric = t.dash_stop_friction;
+        } else if (in.action == kActStand && (s.flags & kFlagSlide) != 0 && pre_action != kActStand) {
+            fric = s.slide_fric; // landing skid (set in Pre)
+            vx = s.slide_x;
+            vz = s.slide_z;
         } else if (in.action == kActTurn && t.guard_slide && (from_dash || from_run || from_skid) &&
                    speed >= t.slide_min_speed) {
-            // R1 while running toward a target behind: the arbiter inserts its auto-turn (id 4, 3 ticks) before the
-            // guard (measured 12-05); the momentum rides through the turn into the guard-slide
-            fric = t.slide_friction;
+            fric = t.slide_friction; // fallback if the arbiter still inserts its auto-turn
+        } else if (in.action == t.followup_attack && (from_dash || from_skid) && speed >= t.slide_min_speed) {
+            fric = t.slide_friction; // a moving attack that keeps the slide
+        }
+        if (in.action != kActGuard) {
+            s.flags &= ~(kFlagPreset | kFlagBlockCancel);
         }
         if (fric >= 0) {
             out.set_impulse = true;
@@ -429,6 +654,7 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
             out.decay = fric;
             out.hold = 0;
             s.flags |= kFlagSlide;
+            s.flags &= ~kFlagPreset;
             const float keep = std::max(0.0f, 1.0f - fric * kTick);
             s.slide_x = vx * keep;
             s.slide_z = vz * keep;
@@ -436,8 +662,18 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         } else {
             s.flags &= ~kFlagSlide;
         }
+        // jump start: the ground speed goes into the air (H7)
+        if (in.action == kActJump && t.air_carry) {
+            s.flags |= kFlagAir;
+            s.air_ticks = 0;
+            s.takeoff_y = s.pos_y_pre;
+            s.slide_x = vx;
+            s.slide_z = vz;
+            Note(s, kEvAirCarry, tick);
+        }
     } else if ((s.flags & kFlagSlide) != 0 &&
-               (in.action == kActStand || in.action == kActGuard || in.action == kActTurn)) {
+               (in.action == kActStand || in.action == kActGuard || in.action == kActTurn ||
+                in.action == t.followup_attack)) {
         // The game resets the impulse on the action's next phase (measured 12-05: the stand after a dash zeroes
         // P+0xa80 one tick after the stop), so the slide is ours: rewrite it each tick and apply the friction here.
         if (std::hypot(s.slide_x, s.slide_z) < t.slide_min_speed) {
@@ -454,6 +690,20 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         }
     }
 
+    // ---- 7. air velocity (carried + drift), written every airborne tick (also the squat: no dead stop) -------------
+    if ((s.flags & kFlagAir) != 0 && Airborne(in.action)) {
+        out.set_impulse = true;
+        out.imp_x = s.slide_x - in.a70_x;
+        out.imp_z = s.slide_z - in.a70_z;
+        out.decay = 0;
+        out.hold = 0;
+    } else if ((s.flags & kFlagAir) != 0 && !Airborne(in.action) && in.action != kActGuard) {
+        // the jump did not happen or ended without a landing seen in Pre
+        if (changed && pre_action == kActJump) {
+            s.flags &= ~(kFlagAir | kFlagWavedash | kFlagBlockJumped);
+        }
+    }
+
     // ---- 3. ground dash: start and per-tick velocity ----------------------------------------------------------------
     if (t.dash && in.action == kActDash && (changed || (s.flags & kFlagDash) == 0)) {
         s.flags |= kFlagDash;
@@ -463,6 +713,7 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
         s.cancel_until = 0;
         s.dash_spd = t.dash_burst_speed;
         s.dash_yaw = in.stick_yaw_ok ? in.stick_yaw : in.target_ok ? in.target_yaw : in.yaw;
+        s.face_yaw = s.dash_yaw; // the start snaps (the arbiter saw this facing); later changes are smoothed
         Note(s, kEvDashStart, tick);
     }
     if (in.action != kActDash) {
@@ -470,7 +721,7 @@ PostOut Post(const Tuning& t, FighterState& s, const PostIn& in, int pre_action)
     } else if (s.flags & kFlagDash) {
         const float dx = std::sin(s.dash_yaw), dz = std::cos(s.dash_yaw);
         out.set_yaw = true;
-        out.yaw = s.dash_yaw;
+        out.yaw = s.face_yaw;
         out.set_impulse = true;
         // the game adds its own drive speed (stock loop: 14 along the facing); the impulse makes up the rest
         out.imp_x = dx * s.dash_spd - in.a70_x;

@@ -56,7 +56,7 @@ constexpr std::array<u8, 10> kSnapPrologue = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56
 constexpr u32 kTfPos = 0x90, kTfVel = 0xb0, kTfYaw = 0xc4, kTfSetDirSlot = 0xa0;
 constexpr u32 kCtrl = 0x200, kCtrlSource = 0x14, kCtrlHeld = 0x1c, kCtrlPressed = 0x24, kCtrlLx = 0x2e8,
               kCtrlRy = 0x2f4, kCtrlCamera = 0x37c;
-constexpr u32 kCmdCross = 7, kCmdR1 = 8, kCmdR2 = 9;
+constexpr u32 kCmdSquare = 4, kCmdCross = 7, kCmdR1 = 8, kCmdR2 = 9;
 constexpr u32 kPIdx = 0x8, kPTarget = 0xc, kPAction = 0xb4, kPPhaseKind = 0x160, kPA70 = 0xa70, kPA80 = 0xa80,
               kPDecay = 0xad0, kPHold = 0xad4, kPBe4 = 0xbe4, kPTurn = 0xc04;
 constexpr u32 kStStamina = 0xb8, kStCost = 0x118, kStDrain = 0x11c;
@@ -352,7 +352,7 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         if (b->magic != kBlockMagic) {
             std::memset(b, 0, sizeof(Block));
             b->magic = kBlockMagic;
-            b->version = 1;
+            b->version = 2;
         }
         if (b->tuning_digest != g_digest) {
             b->tuning_digest = g_digest;
@@ -378,6 +378,8 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         in.cross = Btn(f, kCmdCross);
         in.r1 = Btn(f, kCmdR1);
         in.r2 = Btn(f, kCmdR2);
+        in.square = Btn(f, kCmdSquare);
+        in.pos_y = Rd<float>(f.tf + kTfPos + 4);
         in.lx = Rd<float>(f.ctrl + kCtrlLx);
         in.ly = Rd<float>(f.ctrl + kCtrlLx + 4);
         // controller ry is up = +1 (measured 12-05: stick pushed down reads -1); the rules use down = +1
@@ -386,17 +388,10 @@ PS4_SYSV_ABI u64 PickHook(u64 arb, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
             in.ry = -in.ry; // the local-pad path applied this player's camera invert
         }
         in.yaw = Yaw(f);
-        // The stick's world yaw only when a dash rule may use it (finding it turns the facing; put back below).
-        const bool dash_now = in.action == kActDash && (s->flags & kFlagDash) != 0;
-        const bool wants =
-            (t.dash || t.dash_cancel) && (dash_now || in.r2.pressed || (s->dash_until && tick < s->dash_until) ||
-                                          (s->cancel_until && tick < s->cancel_until));
-        if (wants) {
-            in.stick_yaw_ok = StickYaw(f, t, &in.stick_yaw);
-            in.target_ok = TargetYaw(f, &in.target_yaw);
-        } else if (t.guard_slide && (in.r1.pressed || (s->guard_until && tick < s->guard_until))) {
-            in.target_ok = TargetYaw(f, &in.target_yaw); // guard-slide start: face the target for the pick only
-        }
+        // The stick's world yaw (the game's own camera math; finding it turns the facing, put back below) and the
+        // target direction: every tick, the rules use them in the dash, cancels, slides, air drift and wavedash.
+        in.stick_yaw_ok = StickYaw(f, t, &in.stick_yaw);
+        in.target_ok = TargetYaw(f, &in.target_yaw);
         const float be4 = Rd<float>(f.P + kPBe4);
         if (be4 > 1e-6f) {
             in.vel_x = Rd<float>(f.tf + kTfVel) / be4;
